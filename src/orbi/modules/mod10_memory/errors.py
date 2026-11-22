@@ -1,0 +1,51 @@
+"""MOD-10: Memory Manager domain exceptions."""
+
+from __future__ import annotations
+
+
+class MemoryError(RuntimeError):
+    """Base error for MOD-10 Memory Manager operations."""
+
+
+class MemoryNotFoundError(MemoryError):
+    """Raised when a requested memory_unit_id or entity does not exist."""
+
+
+class MemoryTenantMismatchError(MemoryError):
+    """Raised when a memory operation attempts to cross tenant boundaries."""
+
+
+class MemoryAuthorizationError(MemoryError):
+    """Raised when OpenFGA denies a memory read, share, curate, or delete operation."""
+
+
+class MemoryAuthorizationUnavailableError(MemoryAuthorizationError):
+    """Raised fail-closed when OpenFGA is unavailable or not bootstrapped."""
+
+
+class MemorySharingConfirmationRequiredError(MemoryError):
+    """Raised when SHARED_TENANT visibility is requested without confirmation or an approved rule."""
+
+
+class MemoryResolutionError(MemoryError):
+    """Raised when a memory resolution transition violates governance or bitemporal invariants."""
+
+
+class MemoryClarificationBindingError(MemoryError):
+    """Raised when a clarification decision does not match the bound user, task, interaction, or operation."""
+
+
+class MemoryDeletionError(MemoryError):
+    """Raised when a memory deletion request cannot proceed or fails verification."""
+
+
+class EmbeddingError(MemoryError):
+    """Base error for MOD-10 memory embedding adapters and persistence."""
+
+
+class EmbeddingUnavailableError(EmbeddingError):
+    """Raised when an embedding provider is unreachable, times out, or returns transient HTTP errors."""
+
+
+class EmbeddingValidationError(EmbeddingError):
+    """Raised when an embedding vector fails strict dimensionality, finiteness, or space validation."""

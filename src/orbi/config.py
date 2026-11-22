@@ -1,0 +1,555 @@
+"""Typed application settings for Orbi."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Literal, get_args
+
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ModelProvider = Literal[
+    "stub",
+    "ollama",
+    "google_genai",
+    "cohere",
+    "groq",
+    "openai",
+    "anthropic",
+]
+
+EmbeddingProvider = Literal["stub", "ollama", "cohere"]
+MemoryExtractionMode = Literal["model", "deterministic"]
+MemoryExtractionSensitivePolicy = Literal["skip"]
+
+DEFAULT_COHERE_MODEL_NAME = "command-a-plus-05-2026"
+DEFAULT_EMBEDDING_DIMENSIONS = 1024
+
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+LogRotationMode = Literal["size", "time"]
+
+HOSTED_KEY_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
+    {"google_genai", "cohere", "groq", "openai", "anthropic"}
+)
+
+
+class OrbiSettings(BaseSettings):
+    """Configuration loaded from environment variables (prefixed with ``ORBI_``) and `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="ORBI_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    database_url: str = Field(
+        default="postgresql://orbi:orbi_dev_pass@127.0.0.1:54329/orbi",
+        description="Primary PostgreSQL connection URI for the `orbi` database.",
+    )
+    db_pool_min_size: int = Field(default=1, ge=1)
+    db_pool_max_size: int = Field(default=10, ge=1)
+    memory_pool_min_size: int = Field(default=1, ge=1)
+    memory_pool_max_size: int = Field(default=5, ge=1)
+    checkpoint_pool_min_size: int = Field(default=1, ge=1)
+    checkpoint_pool_max_size: int = Field(default=5, ge=1)
+
+    openfga_api_url: str = Field(
+        default="http://127.0.0.1:8080",
+        description="OpenFGA HTTP API base URL.",
+    )
+    openfga_store_name: str = Field(
+        default="orbi",
+        description="Logical OpenFGA store name managed by MOD-09 bootstrap.",
+    )
+    openfga_store_id: str | None = Field(default=None)
+    openfga_model_id: str | None = Field(default=None)
+    openfga_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0.0,
+        description="Strict HTTP timeout in seconds for OpenFGA authorization checks.",
+    )
+
+    model_provider: ModelProvider = Field(
+        default="stub",
+        description="Free-first model provider (`stub` default for tests; `ollama` for local).",
+    )
+    model_name: str = Field(default="stub-deterministic-v1")
+    ollama_base_url: str = Field(default="http://127.0.0.1:11434")
+    model_api_key: SecretStr | None = Field(default=None)
+    cohere_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ORBI_COHERE_API_KEY", "COHERE_API_KEY", "cohere_api_key"),
+        description="Dedicated Cohere API key (alternative to ORBI_MODEL_API_KEY).",
+    )
+    model_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=300.0,
+        description="Per-request HTTP timeout in seconds for hosted model API calls.",
+    )
+    model_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description="Bounded retry attempts for transient/rate-limit model errors.",
+    )
+    model_retry_base_delay_seconds: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=30.0,
+        description="Base exponential backoff delay in seconds between model retries.",
+    )
+    model_retry_max_delay_seconds: float = Field(
+        default=20.0,
+        gt=0.0,
+        le=120.0,
+        description="Maximum capped backoff or Retry-After delay in seconds for a single retry.",
+    )
+    allowed_models: str | None = Field(
+        default=None,
+        description=(
+            "Optional comma-separated backend allowlist of selectable '<provider>:<model_name>' entries."
+        ),
+    )
+    core_system_prompt_path: str | None = Field(
+        default=None,
+        description=(
+            "Optional filesystem path overriding the default version-controlled core system prompt Markdown file."
+        ),
+    )
+
+    # M6.3: Provider-independent memory embeddings (standardized to vector(1024))
+    embedding_provider: EmbeddingProvider = Field(
+        default="stub",
+        description="Memory embedding provider (`stub` offline default, `ollama`, or `cohere`).",
+    )
+    embedding_model: str = Field(
+        default="stub-hash-v1",
+        description="Embedding model identifier scoped into memory_embeddings space identity.",
+    )
+    embedding_dimensions: int = Field(
+        default=DEFAULT_EMBEDDING_DIMENSIONS,
+        ge=1,
+        description="Embedding vector dimensionality (strictly 1024 for M6.3 vector(1024)).",
+    )
+    embedding_config_version: str = Field(
+        default="v1",
+        min_length=1,
+        description="Version tag mixed into embedding_config_hash to prevent cross-space collisions.",
+    )
+    embedding_timeout_seconds: float = Field(
+        default=15.0,
+        gt=0.0,
+        le=120.0,
+        description="Per-request HTTP timeout in seconds for embedding provider calls.",
+    )
+    embedding_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description="Bounded retries for transient embedding provider errors.",
+    )
+
+    # M6.4: Agent Runtime Memory Integration & Bounded Memory Context
+    memory_tools_enabled: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in flag (ORBI_MEMORY_TOOLS_ENABLED) enabling memory tools on the "
+            "default live Telegram agent and runtime container."
+        ),
+    )
+    memory_context_max_results: int = Field(
+        default=5,
+        ge=1,
+        le=25,
+        description="Maximum number of retrieved memory items injected into model context per search.",
+    )
+    memory_context_max_chars: int = Field(
+        default=3000,
+        ge=256,
+        le=32000,
+        description="Hard total character limit for formatted memory-search context supplied to the model.",
+    )
+    memory_context_max_approx_tokens: int = Field(
+        default=750,
+        ge=64,
+        le=8000,
+        description="Approximate token budget (1 token ~= 4 chars) enforced alongside memory_context_max_chars.",
+    )
+    memory_context_max_item_chars: int = Field(
+        default=600,
+        ge=80,
+        le=4000,
+        description="Maximum character length for a single memory item's text inside model context.",
+    )
+
+    # M6.5: Automatic Post-Turn Memory Extraction (disabled by default; strictly bounded)
+    memory_extraction_enabled: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in flag (ORBI_MEMORY_EXTRACTION_ENABLED) enabling asynchronous post-turn "
+            "memory extraction after COMPLETED tasks. Requires memory_tools_enabled=True."
+        ),
+    )
+    memory_extraction_mode: MemoryExtractionMode = Field(
+        default="model",
+        description=(
+            "Extractor backend (`model` reusing configured ModelAdapterPort, or `deterministic` "
+            "for offline/testing deployments)."
+        ),
+    )
+    memory_extraction_sensitive_policy: MemoryExtractionSensitivePolicy = Field(
+        default="skip",
+        description=(
+            "Policy for Tier-B sensitive personal data during automatic extraction "
+            "(locked to `skip`: never auto-persisted)."
+        ),
+    )
+    memory_extraction_auto_supersede: bool = Field(
+        default=False,
+        description=(
+            "Must remain False in M6.5: all automatic corrections, refinements, successions, "
+            "and conflicts must route to NEEDS_CLARIFICATION with zero silent overwrites."
+        ),
+    )
+    memory_extraction_max_input_chars: int = Field(
+        default=4000,
+        ge=256,
+        le=4000,
+        description="Maximum character length of authenticated user turn text sent to the extractor.",
+    )
+    memory_extraction_max_snapshot_chars: int = Field(
+        default=4000,
+        ge=256,
+        le=4000,
+        description="Hard maximum character length of temporary pre-scrubbed extraction snapshots.",
+    )
+    memory_extraction_max_output_tokens: int = Field(
+        default=800,
+        ge=128,
+        le=2048,
+        description="Maximum output token budget for a single model extraction call.",
+    )
+    memory_extraction_timeout_seconds: float = Field(
+        default=15.0,
+        gt=0.0,
+        le=60.0,
+        description="Strict per-call timeout in seconds for model extraction requests.",
+    )
+    memory_extraction_max_candidates_per_turn: int = Field(
+        default=5,
+        ge=1,
+        le=10,
+        description="Hard ceiling on extracted candidate memories processed per completed turn.",
+    )
+    memory_extraction_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=5,
+        description="Maximum extraction retry attempts before transitioning to DEAD_LETTERED + scrub.",
+    )
+    memory_extraction_snapshot_ttl_seconds: int = Field(
+        default=3600,
+        ge=60,
+        le=86400,
+        description=(
+            "Maximum lifetime (in seconds, measured from original job creation) of temporary "
+            "turn snapshots before forced EXPIRED scrub."
+        ),
+    )
+    memory_extraction_terminal_retention_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+        description="Retention window in days for scrubbed terminal extraction job metadata rows.",
+    )
+
+    enable_langsmith_tracing: bool = Field(default=False)
+
+    approval_hmac_secret: SecretStr = Field(
+        default=SecretStr("orbi-dev-local-hmac-secret-change-in-production"),
+        description="HMAC-SHA256 secret used to sign and verify ADR-004 ApprovalRequest bindings.",
+    )
+    worker_lease_ttl_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        description="Default worker lease duration in seconds for MOD-03 task claims.",
+    )
+    default_approval_ttl_seconds: int = Field(
+        default=900,
+        ge=1,
+        description="Default TTL in seconds for newly issued ADR-004 approval requests.",
+    )
+    default_max_steps_per_task: int = Field(
+        default=8,
+        ge=1,
+        description="Default maximum model reasoning steps per task when unset on agent/task.",
+    )
+    default_max_tokens_per_task: int = Field(
+        default=16000,
+        ge=1,
+        description="Default cumulative token limit per task when unset on agent/task.",
+    )
+    default_max_execution_seconds: float = Field(
+        default=120.0,
+        gt=0.0,
+        description="Default wall-clock runtime budget in seconds per task.",
+    )
+    max_inference_spend_usd_per_task: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Maximum configured inference spend (USD) allowed per task (0.0 for free tiers).",
+    )
+    model_input_cost_per_1k_usd: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Configured USD price per 1k input tokens (0.0 for stub/local/free tiers).",
+    )
+    model_output_cost_per_1k_usd: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Configured USD price per 1k output tokens (0.0 for stub/local/free tiers).",
+    )
+
+    # M5: Runtime Identity, Owner Bootstrap, Telegram Channel & FastAPI Entry Point
+    instance_id: str = Field(
+        default="orbi-core-local",
+        min_length=1,
+        description="Logical Orbi Core instance identifier used in OpenFGA checks.",
+    )
+    default_agent_id: str = Field(
+        default="orbi_assistant",
+        min_length=1,
+        description="Default MOD-06 agent_id bound to Telegram ingress tasks.",
+    )
+    owner_tenant_slug: str = Field(
+        default="personal-owner",
+        min_length=1,
+        description="Initial owner tenant slug created idempotently on startup.",
+    )
+    owner_user_handle: str = Field(
+        default="owner",
+        min_length=1,
+        description="Initial owner handle created idempotently on startup.",
+    )
+    owner_display_name: str = Field(
+        default="Orbi Owner",
+        min_length=1,
+        description="Display name for the initial owner account.",
+    )
+    telegram_enabled: bool = Field(
+        default=False,
+        description="Enable live Telegram Bot API adapter on startup.",
+    )
+    telegram_bot_token: SecretStr | None = Field(
+        default=None,
+        description="Backend-only Telegram Bot API token.",
+    )
+    telegram_mode: Literal["polling", "webhook", "manual"] = Field(
+        default="polling",
+        description="Telegram update ingestion mode when telegram_enabled=True.",
+    )
+    telegram_webhook_secret: SecretStr | None = Field(
+        default=None,
+        description="Optional X-Telegram-Bot-Api-Secret-Token expected on webhook requests.",
+    )
+    telegram_owner_user_id: int | None = Field(
+        default=None,
+        gt=0,
+        description="Numeric Telegram sender ID (from.id) bound idempotently to the owner.",
+    )
+    worker_poll_interval_seconds: float = Field(
+        default=0.25,
+        gt=0.0,
+        description="Polling interval in seconds for background worker and delivery loops.",
+    )
+    reconcile_interval_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        description="Interval in seconds for MOD-03 stale lease & TTL reconciliation.",
+    )
+    delivery_max_attempts: int = Field(
+        default=5,
+        ge=1,
+        description="Maximum MOD-18 delivery attempts per outbox notification event.",
+    )
+    enable_background_workers: bool = Field(
+        default=True,
+        description="Run background MOD-03/MOD-04 worker and MOD-18 delivery loops inside FastAPI.",
+    )
+    allow_sensitive_tool_approvals: bool = Field(
+        default=False,
+        description="Keep False in v0.1 so SENSITIVE_WRITE and IRREVERSIBLE remain blocked in MOD-08.",
+    )
+    api_host: str = Field(default="127.0.0.1")
+    api_port: int = Field(default=8000, ge=1, le=65535)
+
+    # Operational JSON Logging (separate from MOD-15 security audit log)
+    log_level: LogLevel = Field(
+        default="INFO",
+        description="Operational log level (DEBUG, INFO, WARNING, ERROR, CRITICAL).",
+    )
+    log_dir: str = Field(
+        default="logs",
+        min_length=1,
+        description="Directory for persistent operational JSONL logs.",
+    )
+    log_file_name: str = Field(
+        default="orbi.jsonl",
+        min_length=1,
+        description="Operational log file name inside log_dir.",
+    )
+    log_rotation_mode: LogRotationMode = Field(
+        default="size",
+        description="Log rotation strategy ('size' or 'time').",
+    )
+    log_max_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        ge=1024,
+        description="Max bytes per log file before size rotation.",
+    )
+    log_backup_count: int = Field(
+        default=7,
+        ge=1,
+        le=100,
+        description="Number of rotated log files retained.",
+    )
+    log_to_console: bool = Field(
+        default=True,
+        description="Emit structured JSON logs to console (stderr).",
+    )
+    log_to_file: bool = Field(
+        default=True,
+        description="Emit structured JSON logs to rotating file in log_dir.",
+    )
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @model_validator(mode="after")
+    def _validate_consistency(self) -> OrbiSettings:
+        if not self.model_name.strip():
+            raise ValueError("model_name must not be empty")
+        if not self.embedding_model.strip():
+            raise ValueError("embedding_model must not be empty")
+        if self.embedding_dimensions != DEFAULT_EMBEDDING_DIMENSIONS:
+            raise ValueError(
+                f"embedding_dimensions must equal {DEFAULT_EMBEDDING_DIMENSIONS} for M6.3 vector(1024)"
+            )
+        if self.embedding_provider == "cohere":
+            generic_key = self.model_api_key.get_secret_value().strip() if self.model_api_key else ""
+            dedicated_key = (
+                self.cohere_api_key.get_secret_value().strip() if self.cohere_api_key else ""
+            )
+            if not (generic_key or dedicated_key):
+                raise ValueError(
+                    "Cohere API key is required when embedding_provider='cohere' "
+                    "(set ORBI_COHERE_API_KEY, COHERE_API_KEY, or ORBI_MODEL_API_KEY)"
+                )
+        if self.model_retry_max_delay_seconds < self.model_retry_base_delay_seconds:
+            raise ValueError(
+                "model_retry_max_delay_seconds must be >= model_retry_base_delay_seconds"
+            )
+        if self.db_pool_max_size < self.db_pool_min_size:
+            raise ValueError("db_pool_max_size must be >= db_pool_min_size")
+        if self.memory_pool_max_size < self.memory_pool_min_size:
+            raise ValueError("memory_pool_max_size must be >= memory_pool_min_size")
+        if self.checkpoint_pool_max_size < self.checkpoint_pool_min_size:
+            raise ValueError("checkpoint_pool_max_size must be >= checkpoint_pool_min_size")
+        if not self.approval_hmac_secret.get_secret_value().strip():
+            raise ValueError("approval_hmac_secret must not be empty")
+        if self.allow_sensitive_tool_approvals:
+            raise ValueError(
+                "allow_sensitive_tool_approvals=True is not supported in Orbi v0.1: "
+                "SENSITIVE_WRITE and IRREVERSIBLE tools must remain hard-blocked until "
+                "the v0.2 Telegram approval UI is implemented"
+            )
+        if self.memory_extraction_auto_supersede:
+            raise ValueError(
+                "memory_extraction_auto_supersede=True is not permitted in M6.5: "
+                "automatic corrections, refinements, successions, and conflicts must route "
+                "to NEEDS_CLARIFICATION with zero silent overwrites"
+            )
+        if self.memory_extraction_enabled and not self.memory_tools_enabled:
+            raise ValueError(
+                "memory_extraction_enabled=True requires memory_tools_enabled=True"
+            )
+        if self.telegram_enabled:
+            token = (
+                self.telegram_bot_token.get_secret_value().strip()
+                if self.telegram_bot_token
+                else ""
+            )
+            bot_id, sep, secret_part = token.partition(":")
+            if not token or not sep or not bot_id.isdigit() or not secret_part:
+                raise ValueError(
+                    "telegram_bot_token must be a valid '<numeric_id>:<secret>' token when telegram_enabled=True"
+                )
+        if self.model_provider == "cohere":
+            generic_key = self.model_api_key.get_secret_value().strip() if self.model_api_key else ""
+            dedicated_key = (
+                self.cohere_api_key.get_secret_value().strip() if self.cohere_api_key else ""
+            )
+            if not (generic_key or dedicated_key):
+                raise ValueError(
+                    "model_api_key is required when model_provider='cohere' "
+                    "(set ORBI_MODEL_API_KEY or COHERE_API_KEY)"
+                )
+        elif self.model_provider in HOSTED_KEY_REQUIRED_PROVIDERS:
+            key = self.model_api_key.get_secret_value().strip() if self.model_api_key else ""
+            if not key:
+                raise ValueError(
+                    f"model_api_key is required when model_provider={self.model_provider!r}"
+                )
+        if self.allowed_models is not None and self.allowed_models.strip():
+            valid_providers = set(get_args(ModelProvider))
+            parsed_count = 0
+            for raw_entry in self.allowed_models.split(","):
+                entry = raw_entry.strip()
+                if not entry:
+                    continue
+                parsed_count += 1
+                provider_part, sep, model_part = entry.partition(":")
+                provider_clean = provider_part.strip()
+                model_clean = model_part.strip()
+                if not sep or provider_clean not in valid_providers or not model_clean:
+                    raise ValueError(
+                        f"Invalid allowed_models entry {entry!r}; expected '<provider>:<model_name>' "
+                        f"with provider in {sorted(valid_providers)}"
+                    )
+            if parsed_count == 0:
+                raise ValueError(
+                    "allowed_models must contain at least one '<provider>:<model_name>' entry when set"
+                )
+        return self
+
+    @property
+    def psycopg_database_url(self) -> str:
+        """Return a libpq-compatible PostgreSQL URI for psycopg/psycopg_pool."""
+        if self.database_url.startswith("postgresql+psycopg://"):
+            return "postgresql://" + self.database_url.removeprefix("postgresql+psycopg://")
+        if self.database_url.startswith("postgres://"):
+            return "postgresql://" + self.database_url.removeprefix("postgres://")
+        return self.database_url
+
+    @property
+    def sqlalchemy_database_url(self) -> str:
+        """Return a SQLAlchemy 2.0 psycopg3 URL derived from ``database_url``."""
+        if self.database_url.startswith("postgresql+psycopg://"):
+            return self.database_url
+        if self.database_url.startswith("postgresql://"):
+            return "postgresql+psycopg://" + self.database_url.removeprefix("postgresql://")
+        if self.database_url.startswith("postgres://"):
+            return "postgresql+psycopg://" + self.database_url.removeprefix("postgres://")
+        return self.database_url
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> OrbiSettings:
+    """Return cached application settings loaded from the environment."""
+    return OrbiSettings()

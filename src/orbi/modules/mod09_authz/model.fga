@@ -1,0 +1,86 @@
+model
+  schema 1.1
+
+type user
+
+type tenant
+  relations
+    define admin: [user]
+    define member: [user] or admin
+
+type instance
+  relations
+    define tenant: [tenant]
+    define operator: [user, tenant#admin] or admin from tenant
+    define member_user: [user, tenant#member] or operator or member from tenant
+
+type agent
+  relations
+    define tenant: [tenant]
+    define owner: [user]
+    define allowed_user: [user, tenant#member] or owner or admin from tenant
+    define configured_tool: [tool]
+
+type tool
+  relations
+    define owner: [user]
+    define tenant: [tenant]
+    define allowed_agent: [agent]
+    define allowed_user: [user, tenant#member] or owner
+    define allowed_instance: [instance]
+
+type skill
+  relations
+    define owner: [user]
+    define tenant: [tenant]
+    define published_reader: [user, agent, tenant#member] or owner
+    define invoker: [user, agent] or owner
+
+type resource
+  relations
+    define owner: [user]
+    define tenant: [tenant]
+    define approver: [user, tenant#admin] or owner
+    define writer: [user, agent, tenant#member] or owner
+    define reader: [user, agent, tenant#member] or writer or owner
+
+type memory_unit
+  relations
+    define owner_principal: [user]
+    define tenant: [tenant]
+    define shared_tenant: [tenant]
+    define reader: [user] or owner_principal or member from shared_tenant
+    define curator: [user] or owner_principal or admin from shared_tenant
+    define deleter: [user] or owner_principal or admin from shared_tenant
+
+type interaction_request
+  relations
+    define owner_principal: [user]
+    define tenant: [tenant]
+    define responder: [user, tenant#member] or owner_principal
+    define approver: [user, tenant#admin] or owner_principal
+    define session_controller: [user] or owner_principal
+    define canceller: [user, tenant#admin] or owner_principal
+
+type approval_request
+  relations
+    define owner: [user]
+    define tenant: [tenant]
+    define approver: [user, tenant#admin] or owner
+
+type responsibility
+  relations
+    define owner_principal: [user]
+    define tenant: [tenant]
+    define primary_target: [agent]
+    define delegated_creator: [user, agent]
+    define manager: [user, tenant#admin] or owner_principal
+
+type automation
+  relations
+    define owner_principal: [user]
+    define creator_principal: [user, agent]
+    define execution_target: [agent]
+    define scoped_resource: [resource]
+    define modifier: [user, agent] or owner_principal
+    define executor: [user, agent] or owner_principal

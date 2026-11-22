@@ -1,0 +1,63 @@
+services:
+  orbi-postgres:
+    image: orbi-postgres:16-alpine-pgvector-0.8.0
+    build:
+      context: ./infra/postgres
+      dockerfile: Dockerfile
+    container_name: orbi-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-orbi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-orbi_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-orbi}
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - orbi_pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init-databases.sql:/docker-entrypoint-initdb.d/01-init-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-orbi} -d ${POSTGRES_DB:-orbi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  orbi-openfga-migrate:
+    image: openfga/openfga:v1.22.1
+    container_name: orbi-openfga-migrate
+    depends_on:
+      orbi-postgres:
+        condition: service_healthy
+    command: migrate
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgres://openfga:openfga_dev_pass@orbi-postgres:5432/openfga?sslmode=disable
+    restart: "no"
+
+  orbi-openfga:
+    image: openfga/openfga:v1.22.1
+    container_name: orbi-openfga
+    depends_on:
+      orbi-postgres:
+        condition: service_healthy
+      orbi-openfga-migrate:
+        condition: service_completed_successfully
+    command: run
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgres://openfga:openfga_dev_pass@orbi-postgres:5432/openfga?sslmode=disable
+      OPENFGA_HTTP_ADDR: 0.0.0.0:8080
+      OPENFGA_GRPC_ADDR: 0.0.0.0:8081
+      OPENFGA_PLAYGROUND_ENABLED: "false"
+      OPENFGA_REQUEST_TIMEOUT: 10s
+      OPENFGA_HTTP_UPSTREAM_TIMEOUT: 10s
+      OPENFGA_MAX_CONCURRENT_CHECKS_PER_BATCH_CHECK: 15
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/grpc_health_probe", "-addr=:8081"]
+      interval: 5s
+      timeout: 10s
+      retries: 10
+
+volumes:
+  orbi_pgdata:

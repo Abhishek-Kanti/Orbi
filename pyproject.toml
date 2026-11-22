@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orbi"
+version = "0.1.0"
+description = "Orbi personal AI operating system (v0.1 foundation)"
+requires-python = ">=3.12"
+dependencies = [
+    "aiogram>=3.13.0",
+    "alembic>=1.14.0",
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "jsonschema>=4.23.0",
+    "langchain>=1.0.0",
+    "langchain-cohere>=0.6.0",
+    "langchain-core>=1.0.0",
+    "langchain-google-genai>=2.1.0",
+    "langchain-ollama>=0.3.0",
+    "langgraph>=1.0.0",
+    "langgraph-checkpoint-postgres>=3.0.0",
+    "psycopg[binary,pool]>=3.2.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "rfc8785>=0.1.4",
+    "sqlalchemy>=2.0.36",
+    "uvicorn>=0.32.0",
+]
+
+[project.scripts]
+orbi = "orbi.app.main:main"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+orbi = ["prompts/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"

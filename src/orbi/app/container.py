@@ -1,0 +1,955 @@
+"""Application lifecycle container orchestrating M0–M5 subsystems without Redis."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+from typing import Any
+from uuid import UUID, uuid4
+
+from aiogram import Bot, Dispatcher
+
+from orbi.config import OrbiSettings
+from orbi.db.pool import DatabasePools
+from orbi.logging_config import log_event, register_log_secrets
+from orbi.modules.mod01_telegram import (
+    AiogramTelegramSender,
+    ChannelBindingRepository,
+    OwnerBootstrapResult,
+    TelegramIngressService,
+    bootstrap_initial_owner,
+    build_aiogram_dispatcher,
+    resolve_telegram_bot_token,
+    validate_telegram_bot,
+)
+from orbi.modules.mod03_tasks import PostgresTaskStateStore, TaskManager
+from orbi.modules.mod04_runtime import (
+    AgentRuntime,
+    ModelAdapterPort,
+    ModelSelector,
+    OrbiPostgresCheckpointer,
+    resolve_cohere_api_key,
+    resolve_gemini_api_key,
+)
+from orbi.modules.mod06_agent_registry import AgentRegistry
+from orbi.modules.mod07_tool_registry import ToolRegistry
+from orbi.modules.mod08_gateway import ToolExecutionGateway
+from orbi.modules.mod09_authz import AuthorizationService, OpenFGAClient, ToolDiscoveryService
+from orbi.modules.mod10_memory import (
+    BranchAuthzFilter,
+    EmbeddingPort,
+    EntityResolver,
+    HybridMemoryRetriever,
+    MemoryExtractionWorker,
+    MemoryExtractorPort,
+    MemoryFoundationStore,
+    MemoryResolutionEngine,
+    build_embedding_adapter,
+    build_memory_extractor,
+)
+from orbi.modules.mod15_audit import AuditOutcome, AuditService
+from orbi.modules.mod18_delivery import ChannelSenderPort, DeliveryService, DeliveryStatus
+
+_LOGGER = logging.getLogger("orbi.app")
+
+
+class OrbiRuntimeContainer:
+    """Single-process lifecycle owner for FastAPI, DB pools, OpenFGA, workers, and MOD-01/18."""
+
+    def __init__(
+        self,
+        settings: OrbiSettings,
+        *,
+        model_adapter: ModelAdapterPort | None = None,
+        channel_sender: ChannelSenderPort | None = None,
+        embedding_adapter: EmbeddingPort | None = None,
+        memory_extractor: MemoryExtractorPort | None = None,
+    ) -> None:
+        self.settings = settings
+        self._injected_model_adapter = model_adapter
+        self._injected_channel_sender = channel_sender
+        self._injected_embedding_adapter = embedding_adapter
+        self._injected_memory_extractor = memory_extractor
+
+        self.pools: DatabasePools | None = None
+        self.checkpointer: OrbiPostgresCheckpointer | None = None
+        self.openfga_client: OpenFGAClient | None = None
+        self.audit_service: AuditService | None = None
+        self.authz_service: AuthorizationService | None = None
+        self.tool_registry: ToolRegistry | None = None
+        self.agent_registry: AgentRegistry | None = None
+        self.discovery_service: ToolDiscoveryService | None = None
+        self.task_store: PostgresTaskStateStore | None = None
+        self.task_manager: TaskManager | None = None
+        self.gateway: ToolExecutionGateway | None = None
+        self.embedding_adapter: EmbeddingPort | None = None
+        self.memory_store: MemoryFoundationStore | None = None
+        self.memory_resolution_engine: MemoryResolutionEngine | None = None
+        self.memory_retriever: HybridMemoryRetriever | None = None
+        self.entity_resolver: EntityResolver | None = None
+        self.memory_extractor: MemoryExtractorPort | None = None
+        self.memory_extraction_worker: MemoryExtractionWorker | None = None
+        self.binding_repo: ChannelBindingRepository | None = None
+        self.owner_bootstrap: OwnerBootstrapResult | None = None
+        self.model_selector: ModelSelector | None = None
+        self.model_adapter: ModelAdapterPort | None = None
+        self.agent_runtime: AgentRuntime | None = None
+        self.delivery_service: DeliveryService | None = None
+        self.telegram_ingress: TelegramIngressService | None = None
+        self.bot: Bot | None = None
+        self.dispatcher: Dispatcher | None = None
+        self.bot_info: dict[str, Any] | None = None
+
+        self._started = False
+        self._stop_event: asyncio.Event | None = None
+        self._bg_tasks: list[asyncio.Task[None]] = []
+        self._polling_task: asyncio.Task[None] | None = None
+        self._worker_id = f"orbi-worker-{uuid4().hex[:8]}"
+        self._memory_reconcile_lock = threading.Lock()
+        self._memory_extraction_lock = threading.Lock()
+
+    @property
+    def is_started(self) -> bool:
+        """Return ``True`` while runtime container is initialized and running."""
+        return self._started
+
+    async def start(self) -> None:
+        """Initialize pools, OpenFGA, checkpointer, registries, owner bootstrap, and workers."""
+        if self._started:
+            if self.settings.allow_sensitive_tool_approvals:
+                raise RuntimeError(
+                    "Refusing to run Orbi v0.1 with allow_sensitive_tool_approvals=True"
+                )
+            if self.gateway is not None and getattr(
+                self.gateway, "_allow_sensitive_tool_execution", False
+            ):
+                raise RuntimeError(
+                    "Refusing to run Orbi v0.1 with gateway._allow_sensitive_tool_execution=True"
+                )
+            return
+        if self.settings.allow_sensitive_tool_approvals:
+            raise RuntimeError(
+                "Refusing to start Orbi v0.1 with allow_sensitive_tool_approvals=True: "
+                "SENSITIVE_WRITE and IRREVERSIBLE tools are unconditionally blocked until v0.2"
+            )
+        try:
+            self.pools = DatabasePools(self.settings)
+            await asyncio.to_thread(self.pools.open, wait=True, timeout=15.0)
+            if not await asyncio.to_thread(self.pools.healthcheck):
+                raise RuntimeError("PostgreSQL pool healthcheck failed during startup")
+
+            self.checkpointer = OrbiPostgresCheckpointer(self.pools)
+            await asyncio.to_thread(self.checkpointer.setup_once)
+
+            self.audit_service = AuditService(self.pools)
+            self.openfga_client = OpenFGAClient(
+                self.settings.openfga_api_url,
+                timeout_seconds=self.settings.openfga_timeout_seconds,
+            )
+            self.authz_service = AuthorizationService(
+                self.pools,
+                self.openfga_client,
+                store_name=self.settings.openfga_store_name,
+                audit_service=self.audit_service,
+            )
+            if not await asyncio.to_thread(self.authz_service.healthcheck):
+                raise RuntimeError(
+                    f"OpenFGA is not serving at {self.settings.openfga_api_url}"
+                )
+            await asyncio.to_thread(self.authz_service.bootstrap, actor="system:app_startup")
+
+            self.tool_registry = ToolRegistry(self.pools, audit_service=self.audit_service)
+            self.agent_registry = AgentRegistry(self.pools, audit_service=self.audit_service)
+            self.discovery_service = ToolDiscoveryService(
+                self.agent_registry,
+                self.tool_registry,
+                self.authz_service,
+            )
+
+            hmac_secret = self.settings.approval_hmac_secret.get_secret_value()
+            self.task_store = PostgresTaskStateStore(
+                self.pools, audit_service=self.audit_service
+            )
+            extraction_enabled = bool(
+                self.settings.memory_tools_enabled and self.settings.memory_extraction_enabled
+            )
+            self.task_manager = TaskManager(
+                self.pools,
+                authz_service=self.authz_service,
+                audit_service=self.audit_service,
+                approval_hmac_secret=hmac_secret,
+                lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                default_approval_ttl_seconds=self.settings.default_approval_ttl_seconds,
+                emit_memory_extraction_events=extraction_enabled,
+            )
+            self.gateway = ToolExecutionGateway(
+                pools=self.pools,
+                tool_registry=self.tool_registry,
+                authz_service=self.authz_service,
+                task_state=self.task_store,
+                audit_service=self.audit_service,
+                approval_hmac_secret=hmac_secret,
+                allow_sensitive_tool_execution=False,
+            )
+
+            if self.settings.memory_tools_enabled:
+                if self._injected_embedding_adapter is not None:
+                    self.embedding_adapter = self._injected_embedding_adapter
+                else:
+                    try:
+                        self.embedding_adapter = build_embedding_adapter(self.settings)
+                    except Exception as exc:
+                        self.embedding_adapter = None
+                        log_event(
+                            _LOGGER,
+                            logging.WARNING,
+                            "memory.embedding_adapter.init_failed",
+                            f"Proceeding without embedding adapter ({type(exc).__name__})",
+                            module="APP",
+                            metadata={
+                                "embedding_provider": self.settings.embedding_provider,
+                                "error_type": type(exc).__name__,
+                            },
+                        )
+                self.memory_store = MemoryFoundationStore(
+                    self.pools,
+                    authz_service=self.authz_service,
+                    audit_service=self.audit_service,
+                    embedding_adapter=self.embedding_adapter,
+                )
+                self.memory_resolution_engine = MemoryResolutionEngine(
+                    self.pools,
+                    store=self.memory_store,
+                    authz_service=self.authz_service,
+                    audit_service=self.audit_service,
+                )
+                self.memory_retriever = HybridMemoryRetriever.from_store(
+                    self.pools,
+                    store=self.memory_store,
+                    embedding_adapter=self.embedding_adapter,
+                )
+
+            self.binding_repo = ChannelBindingRepository(self.pools)
+            self.owner_bootstrap = await asyncio.to_thread(
+                bootstrap_initial_owner,
+                pools=self.pools,
+                settings=self.settings,
+                authz_service=self.authz_service,
+                agent_registry=self.agent_registry,
+                tool_registry=self.tool_registry,
+                gateway=self.gateway,
+                binding_repo=self.binding_repo,
+                audit_service=self.audit_service,
+                memory_retriever=self.memory_retriever,
+            )
+
+            self.model_selector = ModelSelector(self.settings)
+            self.model_adapter = self._injected_model_adapter or self.model_selector.get_adapter()
+
+            if (
+                extraction_enabled
+                and self.memory_store is not None
+                and self.memory_resolution_engine is not None
+            ):
+                self.entity_resolver = EntityResolver(
+                    self.pools,
+                    authz_filter=BranchAuthzFilter(
+                        self.pools,
+                        authz_service=self.authz_service,
+                    ),
+                )
+                if self._injected_memory_extractor is not None:
+                    self.memory_extractor = self._injected_memory_extractor
+                else:
+                    extraction_model_adapter: ModelAdapterPort | None = None
+                    if self.settings.memory_extraction_mode == "model":
+                        if self._injected_model_adapter is not None:
+                            extraction_model_adapter = self._injected_model_adapter
+                        else:
+                            # Reuse existing ModelSelector/ModelAdapterPort with effective
+                            # provider-level HTTP timeout <= memory_extraction_timeout_seconds
+                            # and zero inner retries (durable worker handles backoff retries).
+                            extraction_settings = self.settings.model_copy(
+                                update={
+                                    "model_timeout_seconds": min(
+                                        self.settings.model_timeout_seconds,
+                                        self.settings.memory_extraction_timeout_seconds,
+                                    ),
+                                    "model_max_retries": 0,
+                                }
+                            )
+                            extraction_model_adapter = ModelSelector(
+                                extraction_settings
+                            ).get_adapter()
+                    self.memory_extractor = build_memory_extractor(
+                        self.settings,
+                        model_adapter=extraction_model_adapter,
+                    )
+                self.memory_extraction_worker = MemoryExtractionWorker(
+                    self.pools,
+                    task_manager=self.task_manager,
+                    extractor=self.memory_extractor,
+                    entity_resolver=self.entity_resolver,
+                    resolution_engine=self.memory_resolution_engine,
+                    audit_service=self.audit_service,
+                    max_snapshot_chars=self.settings.memory_extraction_max_snapshot_chars,
+                    snapshot_ttl_seconds=self.settings.memory_extraction_snapshot_ttl_seconds,
+                    max_attempts=self.settings.memory_extraction_max_attempts,
+                    lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                    terminal_retention_days=self.settings.memory_extraction_terminal_retention_days,
+                    sensitive_policy=self.settings.memory_extraction_sensitive_policy,
+                )
+
+            self.agent_runtime = AgentRuntime(
+                pools=self.pools,
+                settings=self.settings,
+                task_manager=self.task_manager,
+                task_state=self.task_store,
+                agent_registry=self.agent_registry,
+                tool_registry=self.tool_registry,
+                discovery_service=self.discovery_service,
+                gateway=self.gateway,
+                model_adapter=self.model_adapter,
+                model_selector=None if self._injected_model_adapter is not None else self.model_selector,
+                audit_service=self.audit_service,
+                instance_id=self.settings.instance_id,
+                checkpointer=self.checkpointer,
+                allow_approval_interrupts=False,
+            )
+
+            tg_token = resolve_telegram_bot_token(self.settings)
+            model_key = (
+                self.settings.model_api_key.get_secret_value()
+                if self.settings.model_api_key
+                else None
+            )
+            cohere_key = resolve_cohere_api_key(self.settings)
+            gemini_key = resolve_gemini_api_key(self.settings)
+            webhook_secret = (
+                self.settings.telegram_webhook_secret.get_secret_value()
+                if self.settings.telegram_webhook_secret
+                else None
+            )
+            extra_secrets = tuple(
+                dict.fromkeys(
+                    s
+                    for s in (
+                        tg_token,
+                        model_key,
+                        cohere_key,
+                        gemini_key,
+                        webhook_secret,
+                        hmac_secret,
+                    )
+                    if s
+                )
+            )
+            register_log_secrets(extra_secrets)
+
+            self.delivery_service = DeliveryService(
+                self.pools,
+                task_manager=self.task_manager,
+                audit_service=self.audit_service,
+                max_attempts=self.settings.delivery_max_attempts,
+                extra_secrets=extra_secrets,
+            )
+            if self._injected_channel_sender is not None:
+                self.delivery_service.register_sender(self._injected_channel_sender)
+
+            self.telegram_ingress = TelegramIngressService(
+                self.pools,
+                binding_repo=self.binding_repo,
+                authz_service=self.authz_service,
+                task_manager=self.task_manager,
+                audit_service=self.audit_service,
+                default_agent_id=self.settings.default_agent_id,
+                instance_id=self.settings.instance_id,
+                memory_tools_enabled=self.settings.memory_tools_enabled,
+            )
+
+            if self.settings.telegram_enabled:
+                if not tg_token:
+                    raise RuntimeError(
+                        "telegram_enabled=True requires ORBI_TELEGRAM_BOT_TOKEN"
+                    )
+                self.bot = Bot(token=tg_token)
+                self.bot_info = await validate_telegram_bot(self.bot)
+                if self._injected_channel_sender is None:
+                    self.delivery_service.register_sender(
+                        AiogramTelegramSender(
+                            self.bot,
+                            bot_token=tg_token,
+                            loop=asyncio.get_running_loop(),
+                        )
+                    )
+                self.dispatcher = build_aiogram_dispatcher(self.telegram_ingress)
+
+            if self.settings.enable_background_workers:
+                self._stop_event = asyncio.Event()
+                self._bg_tasks = [
+                    asyncio.create_task(self._worker_loop(), name="orbi-task-worker"),
+                    asyncio.create_task(self._delivery_loop(), name="orbi-delivery-worker"),
+                    asyncio.create_task(self._reconcile_loop(), name="orbi-reconciler"),
+                ]
+                if (
+                    self.settings.telegram_enabled
+                    and self.settings.telegram_mode == "polling"
+                    and self.bot is not None
+                    and self.dispatcher is not None
+                ):
+                    self._polling_task = asyncio.create_task(
+                        self._run_telegram_polling(),
+                        name="orbi-telegram-polling",
+                    )
+
+            self._started = True
+            start_corr_id = uuid4()
+            await asyncio.to_thread(
+                self.audit_service.record_event,
+                correlation_id=start_corr_id,
+                tenant_id=self.owner_bootstrap.tenant_id,
+                event_type="app.started",
+                actor="system:app_lifecycle",
+                outcome=AuditOutcome.SUCCESS,
+                details={
+                    "instance_id": self.settings.instance_id,
+                    "telegram_enabled": self.settings.telegram_enabled,
+                    "telegram_mode": self.settings.telegram_mode,
+                    "model_provider": self.settings.model_provider,
+                    "memory_tools_enabled": self.settings.memory_tools_enabled,
+                    "memory_extraction_enabled": extraction_enabled,
+                },
+            )
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "app.started",
+                "Orbi v0.1 runtime started",
+                module="APP",
+                correlation_id=start_corr_id,
+                metadata={
+                    "instance_id": self.settings.instance_id,
+                    "telegram_enabled": self.settings.telegram_enabled,
+                    "telegram_mode": self.settings.telegram_mode,
+                    "model_provider": self.settings.model_provider,
+                    "model_name": self.settings.model_name,
+                    "memory_tools_enabled": self.settings.memory_tools_enabled,
+                    "memory_extraction_enabled": extraction_enabled,
+                    "memory_extraction_mode": (
+                        self.settings.memory_extraction_mode if extraction_enabled else None
+                    ),
+                    "embedding_provider": (
+                        self.settings.embedding_provider
+                        if self.settings.memory_tools_enabled
+                        else None
+                    ),
+                    "prompt_version": self.agent_runtime.core_prompt.version,
+                    "prompt_content_hash": self.agent_runtime.core_prompt.content_hash,
+                    "background_workers": self.settings.enable_background_workers,
+                },
+            )
+        except Exception:
+            await self.stop()
+            raise
+
+    async def stop(self) -> None:
+        """Gracefully shut down background workers, Telegram sessions, OpenFGA client, and DB pools."""
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+        if self.dispatcher is not None and self._polling_task is not None and not self._polling_task.done():
+            try:
+                await self.dispatcher.stop_polling()
+            except Exception:
+                _LOGGER.debug("Ignoring stop_polling error during shutdown", exc_info=True)
+
+        tasks_to_cancel = list(self._bg_tasks)
+        if self._polling_task is not None:
+            tasks_to_cancel.append(self._polling_task)
+        for task in tasks_to_cancel:
+            if not task.done():
+                task.cancel()
+        if tasks_to_cancel:
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+
+        self._bg_tasks = []
+        self._polling_task = None
+
+        if self.bot is not None:
+            try:
+                await self.bot.session.close()
+            except Exception:
+                _LOGGER.debug("Ignoring Bot session close error during shutdown", exc_info=True)
+            self.bot = None
+
+        if self.memory_extractor is not None:
+            close_ext_fn = getattr(self.memory_extractor, "close", None)
+            if callable(close_ext_fn):
+                try:
+                    await asyncio.to_thread(close_ext_fn)
+                except Exception:
+                    _LOGGER.debug("Ignoring MemoryExtractor close error", exc_info=True)
+            self.memory_extractor = None
+        self.memory_extraction_worker = None
+        self.entity_resolver = None
+
+        if self.embedding_adapter is not None:
+            close_fn = getattr(self.embedding_adapter, "close", None)
+            if callable(close_fn):
+                try:
+                    await asyncio.to_thread(close_fn)
+                except Exception:
+                    _LOGGER.debug("Ignoring EmbeddingAdapter close error", exc_info=True)
+            self.embedding_adapter = None
+        self.memory_retriever = None
+        self.memory_resolution_engine = None
+        self.memory_store = None
+
+        if self.openfga_client is not None:
+            try:
+                await asyncio.to_thread(self.openfga_client.close)
+            except Exception:
+                _LOGGER.debug("Ignoring OpenFGAClient close error", exc_info=True)
+            self.openfga_client = None
+
+        if self.pools is not None:
+            try:
+                await asyncio.to_thread(self.pools.close, timeout=5.0)
+            except Exception:
+                _LOGGER.debug("Ignoring DatabasePools close error", exc_info=True)
+            self.pools = None
+
+        self._started = False
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "app.stopped",
+            "Orbi v0.1 runtime stopped",
+            module="APP",
+            metadata={"instance_id": self.settings.instance_id},
+        )
+
+    def reconcile_memory_once(self, *, batch_size: int = 10) -> dict[str, Any]:
+        """Run one bounded, non-overlapping pass of ACL, embedding, and deletion reconciliation.
+
+        Each reconciler fails independently: errors are logged without memory content or
+        embeddings and retried on subsequent passes without blocking task execution or ingress.
+        """
+        if self.memory_store is None:
+            return {"enabled": False}
+        if not self._memory_reconcile_lock.acquire(blocking=False):
+            return {"enabled": True, "skipped_busy": True}
+        try:
+            summary: dict[str, Any] = {
+                "enabled": True,
+                "skipped_busy": False,
+                "acl": None,
+                "embeddings": None,
+                "deletions": None,
+                "errors": [],
+            }
+            # 1. ACL outbox reconciliation (independent failure boundary).
+            try:
+                summary["acl"] = self.memory_store.reconcile_pending_acl_sync(
+                    worker_id=f"{self._worker_id}-acl",
+                    batch_size=batch_size,
+                    lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                )
+            except Exception as exc:
+                summary["errors"].append(f"acl:{type(exc).__name__}")
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory.reconcile.acl_failed",
+                    f"Memory ACL reconciliation failed ({type(exc).__name__}); will retry",
+                    module="APP",
+                    metadata={
+                        "worker_id": self._worker_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+
+            # 2. Embedding outbox reconciliation (independent failure boundary).
+            if self.embedding_adapter is not None:
+                try:
+                    emb = self.memory_store.reconcile_pending_embeddings(
+                        embedding_adapter=self.embedding_adapter,
+                        worker_id=f"{self._worker_id}-emb",
+                        batch_size=batch_size,
+                        lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                    )
+                    summary["embeddings"] = {
+                        "claimed": emb.claimed,
+                        "indexed": emb.indexed,
+                        "skipped_stale_or_deleted": emb.skipped_stale_or_deleted,
+                        "failed": emb.failed,
+                        "dead_lettered": emb.dead_lettered,
+                    }
+                except Exception as exc:
+                    summary["errors"].append(f"embeddings:{type(exc).__name__}")
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "memory.reconcile.embeddings_failed",
+                        f"Memory embedding reconciliation failed ({type(exc).__name__}); will retry",
+                        module="APP",
+                        metadata={
+                            "worker_id": self._worker_id,
+                            "embedding_provider": self.settings.embedding_provider,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+
+            # 3. Pending memory deletion reconciliation (independent failure boundary).
+            try:
+                dels = self.memory_store.reconcile_pending_deletions(
+                    worker_id=f"{self._worker_id}-del",
+                    batch_size=batch_size,
+                    lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                )
+                summary["deletions"] = {
+                    "advanced_from_requested": dels.advanced_from_requested,
+                    "claimed": dels.claimed,
+                    "completed": dels.completed,
+                    "retried": dels.retried,
+                    "failed_reconciliation": dels.failed_reconciliation,
+                }
+            except Exception as exc:
+                summary["errors"].append(f"deletions:{type(exc).__name__}")
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory.reconcile.deletions_failed",
+                    f"Memory deletion reconciliation failed ({type(exc).__name__}); will retry",
+                    module="APP",
+                    metadata={
+                        "worker_id": self._worker_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+
+            return summary
+        finally:
+            self._memory_reconcile_lock.release()
+
+    def reconcile_memory_extraction_once(self, *, batch_size: int = 5) -> dict[str, Any]:
+        """Run one bounded, non-overlapping pass of post-turn memory extraction & snapshot cleanup."""
+        if self.memory_extraction_worker is None:
+            return {"enabled": False}
+        if not self._memory_extraction_lock.acquire(blocking=False):
+            return {"enabled": True, "skipped_busy": True}
+        try:
+            summary = self.memory_extraction_worker.reconcile_once(
+                worker_id=f"{self._worker_id}-extract",
+                batch_size=batch_size,
+            )
+            return {
+                "enabled": True,
+                "skipped_busy": False,
+                "outbox_drained": summary.outbox_drained,
+                "jobs_created": summary.jobs_created,
+                "jobs_skipped_at_enqueue": summary.jobs_skipped_at_enqueue,
+                "jobs_claimed": summary.jobs_claimed,
+                "jobs_completed": summary.jobs_completed,
+                "jobs_skipped": summary.jobs_skipped,
+                "jobs_retried": summary.jobs_retried,
+                "jobs_expired": summary.jobs_expired,
+                "jobs_dead_lettered": summary.jobs_dead_lettered,
+                "stale_leases_reclaimed": summary.stale_leases_reclaimed,
+                "terminal_rows_pruned": summary.terminal_rows_pruned,
+                "candidates_committed": summary.candidates_committed,
+                "candidates_clarification": summary.candidates_clarification,
+                "candidates_skipped_sensitive": summary.candidates_skipped_sensitive,
+            }
+        finally:
+            self._memory_extraction_lock.release()
+
+    def process_once(self, *, max_deliveries: int = 20) -> dict[str, int]:
+        """Run one synchronous pass of reconcile + worker turn + single delivery pass."""
+        if not self._started or self.task_manager is None or self.agent_runtime is None or self.delivery_service is None:
+            raise RuntimeError("OrbiRuntimeContainer is not started")
+
+        reconcile = self.task_manager.reconcile_stale_state()
+        if self.memory_store is not None:
+            try:
+                self.reconcile_memory_once()
+            except Exception as exc:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory.reconcile.pass_failed",
+                    f"Memory reconcile pass failed ({type(exc).__name__}); continuing task processing",
+                    module="APP",
+                    metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
+                )
+        executed = 0
+        while True:
+            outcome = self.agent_runtime.poll_and_run_once(
+                worker_id=self._worker_id,
+                lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+            )
+            if outcome is None:
+                break
+            executed += 1
+
+        delivered = 0
+        seen_outbox_events: set[UUID] = set()
+        for _ in range(max_deliveries):
+            receipt = self.delivery_service.deliver_next_pending(worker_id=f"{self._worker_id}-deliv")
+            if receipt is None:
+                break
+            delivered += 1
+            if receipt.outbox_event_id in seen_outbox_events:
+                break
+            seen_outbox_events.add(receipt.outbox_event_id)
+            if receipt.status == DeliveryStatus.PENDING:
+                # Yield before retrying an event that was just released back to PENDING
+                break
+
+        if self.memory_extraction_worker is not None:
+            try:
+                self.reconcile_memory_extraction_once()
+            except Exception as exc:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory.extraction.pass_failed",
+                    f"Memory extraction pass failed ({type(exc).__name__}); continuing",
+                    module="APP",
+                    metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
+                )
+
+        return {
+            "tasks_executed": executed,
+            "deliveries_processed": delivered,
+            "expired_tasks": reconcile.expired_tasks,
+            "released_leases": reconcile.released_stale_task_leases,
+        }
+
+    def check_readiness(self) -> dict[str, Any]:
+        """Inspect health of Postgres, checkpointer tables, OpenFGA, and workers cleanly."""
+        pg_ok = bool(self.pools is not None and self.pools.healthcheck())
+        ckpt_ok = False
+        if pg_ok and self.pools is not None:
+            try:
+                with self.pools.checkpoint_connection() as conn:
+                    row = conn.execute(
+                        "SELECT to_regclass('langgraph_checkpoints.checkpoints') AS tbl"
+                    ).fetchone()
+                    ckpt_ok = row is not None and row["tbl"] is not None
+            except Exception:
+                ckpt_ok = False
+
+        openfga_ok = bool(self.authz_service is not None and self.authz_service.healthcheck())
+        workers_ok = (
+            True
+            if not self.settings.enable_background_workers
+            else (bool(self._bg_tasks) and all(not t.done() for t in self._bg_tasks))
+        )
+        polling_expected = (
+            self.settings.enable_background_workers
+            and self.settings.telegram_enabled
+            and self.settings.telegram_mode == "polling"
+        )
+        polling_ok = (not polling_expected) or (
+            self._polling_task is not None and not self._polling_task.done()
+        )
+        ready = (
+            self._started
+            and pg_ok
+            and ckpt_ok
+            and openfga_ok
+            and workers_ok
+            and polling_ok
+        )
+        return {
+            "ready": ready,
+            "components": {
+                "started": self._started,
+                "postgres": pg_ok,
+                "checkpointer": ckpt_ok,
+                "openfga": openfga_ok,
+                "workers": workers_ok,
+                "telegram_enabled": self.settings.telegram_enabled,
+                "telegram_polling": polling_ok,
+                "memory_tools_enabled": self.settings.memory_tools_enabled,
+                "memory_retriever_ready": self.memory_retriever is not None,
+                "memory_extraction_enabled": bool(
+                    self.settings.memory_tools_enabled and self.settings.memory_extraction_enabled
+                ),
+                "memory_extraction_worker_ready": self.memory_extraction_worker is not None,
+            },
+        }
+
+    async def _run_telegram_polling(self) -> None:
+        assert self.dispatcher is not None and self.bot is not None
+        allowed_updates = self.dispatcher.resolve_used_update_types()
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "telegram.polling.started",
+            "Starting Telegram polling",
+            module="APP",
+            metadata={"allowed_updates": allowed_updates},
+        )
+        try:
+            await self.dispatcher.start_polling(
+                self.bot,
+                handle_signals=False,
+                allowed_updates=allowed_updates,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "telegram.polling.failed",
+                f"Telegram polling task failed: {type(exc).__name__}",
+                module="APP",
+                exc_info=True,
+            )
+            raise
+
+    async def _worker_loop(self) -> None:
+        assert self._stop_event is not None and self.agent_runtime is not None
+        while not self._stop_event.is_set():
+            try:
+                outcome = await asyncio.to_thread(
+                    self.agent_runtime.poll_and_run_once,
+                    worker_id=self._worker_id,
+                    lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                )
+                if outcome is not None:
+                    log_event(
+                        _LOGGER,
+                        logging.INFO,
+                        "worker.turn.finished",
+                        "Background worker finished task turn",
+                        module="APP",
+                        task_id=outcome.task_id,
+                        trace_id=outcome.trace_id,
+                        correlation_id=outcome.correlation_id,
+                        metadata={
+                            "worker_id": outcome.worker_id,
+                            "status": outcome.status.value,
+                            "error_code": outcome.error_code,
+                        },
+                    )
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "worker.iteration.failed",
+                    f"Background task worker iteration failed: {type(exc).__name__}",
+                    module="APP",
+                    metadata={"worker_id": self._worker_id},
+                    exc_info=True,
+                )
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self.settings.worker_poll_interval_seconds,
+                )
+            except TimeoutError:
+                pass
+
+    async def _delivery_loop(self) -> None:
+        assert self._stop_event is not None and self.delivery_service is not None
+        while not self._stop_event.is_set():
+            try:
+                receipt = await asyncio.to_thread(
+                    self.delivery_service.deliver_next_pending,
+                    worker_id=f"{self._worker_id}-delivery",
+                )
+                if receipt is not None:
+                    log_event(
+                        _LOGGER,
+                        logging.INFO,
+                        "delivery.iteration.finished",
+                        "Background delivery worker processed receipt",
+                        module="APP",
+                        task_id=receipt.task_id,
+                        trace_id=receipt.trace_id,
+                        correlation_id=receipt.correlation_id,
+                        metadata={
+                            "delivery_id": str(receipt.delivery_id),
+                            "status": receipt.status.value,
+                            "external_message_id": receipt.external_message_id,
+                        },
+                    )
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "delivery.iteration.failed",
+                    f"Background delivery worker iteration failed: {type(exc).__name__}",
+                    module="APP",
+                    exc_info=True,
+                )
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self.settings.worker_poll_interval_seconds,
+                )
+            except TimeoutError:
+                pass
+
+    async def _reconcile_loop(self) -> None:
+        assert self._stop_event is not None and self.task_manager is not None
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.to_thread(self.task_manager.reconcile_stale_state)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "reconciler.iteration.failed",
+                    f"Background reconciler iteration failed: {type(exc).__name__}",
+                    module="APP",
+                    exc_info=True,
+                )
+            if self.memory_store is not None:
+                try:
+                    await asyncio.to_thread(self.reconcile_memory_once)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "memory.reconcile.loop_failed",
+                        f"Memory reconciliation loop iteration failed: {type(exc).__name__}",
+                        module="APP",
+                        metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
+                    )
+            if self.memory_extraction_worker is not None:
+                try:
+                    await asyncio.to_thread(self.reconcile_memory_extraction_once)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "memory.extraction.loop_failed",
+                        f"Memory extraction loop iteration failed: {type(exc).__name__}",
+                        module="APP",
+                        metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
+                    )
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self.settings.reconcile_interval_seconds,
+                )
+            except TimeoutError:
+                pass

@@ -1,0 +1,710 @@
+"""MOD-18: Result & Delivery Manager consuming MOD-03 outbox reliably without duplicate sends."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import Any
+from uuid import UUID, uuid4
+
+from orbi.db.pool import DatabasePools
+from orbi.logging_config import log_context, log_event
+from orbi.modules.mod03_tasks import (
+    OutboxEventRecord,
+    OutboxEventType,
+    TaskManager,
+    TaskRecord,
+)
+from orbi.modules.mod15_audit import AuditOutcome, AuditService, sanitize_user_error_message
+from orbi.modules.mod18_delivery.models import (
+    ChannelDeliveryError,
+    ChannelSenderPort,
+    DeliveryReceipt,
+    DeliveryStatus,
+)
+
+_LOGGER = logging.getLogger("orbi.mod18_delivery")
+
+_DELIVERY_COLUMNS = """
+    delivery_id,
+    outbox_event_id,
+    task_id,
+    tenant_id,
+    user_id,
+    channel,
+    external_chat_id,
+    status,
+    attempt_count,
+    external_message_id,
+    rendered_text,
+    last_error,
+    dispatched_at,
+    sent_at,
+    created_at,
+    updated_at
+"""
+
+_TERMINAL_DELIVERY_EVENTS: tuple[OutboxEventType, ...] = (
+    OutboxEventType.SUSPENDED_WAITING_FOR_USER,
+    OutboxEventType.TASK_COMPLETED,
+    OutboxEventType.TASK_FAILED,
+    OutboxEventType.TASK_CANCELLED,
+    OutboxEventType.TASK_EXPIRED,
+)
+
+
+def _row_to_receipt(row: Mapping[str, Any]) -> DeliveryReceipt:
+    return DeliveryReceipt(
+        delivery_id=row["delivery_id"],
+        outbox_event_id=row["outbox_event_id"],
+        task_id=row["task_id"],
+        tenant_id=row["tenant_id"],
+        user_id=row["user_id"],
+        channel=row["channel"],
+        external_chat_id=row["external_chat_id"],
+        status=DeliveryStatus(row["status"]),
+        attempt_count=int(row["attempt_count"]),
+        external_message_id=row["external_message_id"],
+        rendered_text=row["rendered_text"],
+        last_error=row["last_error"],
+        dispatched_at=row.get("dispatched_at"),
+        sent_at=row["sent_at"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+class DeliveryService:
+    """Reliable channel delivery orchestrator backed by MOD-03 outbox & ``delivery_receipts``."""
+
+    def __init__(
+        self,
+        pools: DatabasePools,
+        *,
+        task_manager: TaskManager,
+        audit_service: AuditService,
+        max_attempts: int = 5,
+        extra_secrets: Sequence[str] = (),
+    ) -> None:
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1")
+        self._pools = pools
+        self._task_manager = task_manager
+        self._audit_service = audit_service
+        self._max_attempts = int(max_attempts)
+        self._extra_secrets = tuple(s for s in extra_secrets if isinstance(s, str) and s.strip())
+        self._senders: dict[str, ChannelSenderPort] = {}
+
+    def register_sender(self, sender: ChannelSenderPort) -> None:
+        """Bind an outbound channel adapter (e.g., ``telegram``) by ``channel_name``."""
+        channel = sender.channel_name.strip().lower()
+        if not channel:
+            raise ValueError("sender.channel_name must not be empty")
+        self._senders[channel] = sender
+
+    def get_receipt_by_outbox_event(
+        self,
+        outbox_event_id: UUID,
+        *,
+        channel: str = "telegram",
+    ) -> DeliveryReceipt | None:
+        """Fetch a persisted delivery receipt by ``(outbox_event_id, channel)``."""
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                f"""
+                SELECT {_DELIVERY_COLUMNS}
+                FROM orbi_app.delivery_receipts
+                WHERE outbox_event_id = %s AND channel = %s
+                """,
+                (outbox_event_id, channel),
+            ).fetchone()
+            return _row_to_receipt(row) if row is not None else None
+
+    def list_receipts_for_task(self, task_id: UUID) -> list[DeliveryReceipt]:
+        """List delivery receipts recorded for ``task_id``."""
+        with self._pools.app_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_DELIVERY_COLUMNS}
+                FROM orbi_app.delivery_receipts
+                WHERE task_id = %s
+                ORDER BY created_at ASC
+                """,
+                (task_id,),
+            ).fetchall()
+            return [_row_to_receipt(r) for r in rows]
+
+    def render_task_outcome_text(
+        self,
+        task: TaskRecord,
+        event: OutboxEventRecord,
+    ) -> str:
+        """Format a sanitized, user-safe text summary for task outcomes and user clarifications."""
+        if event.event_type == OutboxEventType.SUSPENDED_WAITING_FOR_USER:
+            interaction = (
+                self._task_manager.get_interaction(event.interaction_id)
+                if event.interaction_id is not None
+                else None
+            )
+            lines: list[str] = []
+            if interaction is not None and isinstance(interaction.prompt_payload, Mapping):
+                prompt_text = str(
+                    interaction.prompt_payload.get("prompt")
+                    or interaction.prompt_payload.get("question")
+                    or ""
+                ).strip()
+                if prompt_text:
+                    lines.append(prompt_text)
+                options = interaction.prompt_payload.get("options")
+                if isinstance(options, list) and options:
+                    lines.append("Options:")
+                    for idx, opt in enumerate(options, start=1):
+                        if isinstance(opt, Mapping):
+                            label = str(opt.get("label") or opt.get("action") or opt.get("id") or "").strip()
+                        else:
+                            label = str(opt).strip()
+                        if label:
+                            lines.append(f"{idx}. {label}")
+            raw_prompt = "\n".join(lines).strip() or "Input required to continue your request."
+            return sanitize_user_error_message(
+                raw_prompt,
+                extra_secrets=self._extra_secrets,
+                max_length=3800,
+            )
+
+        if event.event_type == OutboxEventType.TASK_COMPLETED:
+            raw_answer = ""
+            if isinstance(task.result_payload, Mapping):
+                raw_answer = str(task.result_payload.get("final_answer") or "").strip()
+            if not raw_answer:
+                return "Done."
+            return sanitize_user_error_message(
+                raw_answer,
+                extra_secrets=self._extra_secrets,
+                max_length=3800,
+            )
+
+        if event.event_type == OutboxEventType.TASK_FAILED:
+            code = (task.error_code or "TASK_FAILED").strip()
+            detail = sanitize_user_error_message(
+                task.error_message or "Execution did not complete.",
+                extra_secrets=self._extra_secrets,
+                max_length=320,
+            )
+            if code.startswith("BUDGET_EXCEEDED_"):
+                return f"Stopped due to task budget limit ({code}): {detail}"
+            return f"Unable to complete your request ({code}): {detail}"
+
+        if event.event_type == OutboxEventType.TASK_CANCELLED:
+            return "Task was cancelled."
+
+        if event.event_type == OutboxEventType.TASK_EXPIRED:
+            return "Task expired before completion."
+
+        return f"Task status update: {task.status.value}"
+
+    def deliver_next_pending(
+        self,
+        *,
+        worker_id: str = "mod18-delivery-worker",
+        consumer_name: str = "mod18-delivery",
+        lease_ttl_seconds: float = 30.0,
+    ) -> DeliveryReceipt | None:
+        """Claim one terminal lifecycle outbox event and deliver it at most once per channel."""
+        started = time.monotonic()
+        event = self._task_manager.claim_next_delivery_event(
+            consumer_name=consumer_name,
+            worker_id=worker_id,
+            event_types=_TERMINAL_DELIVERY_EVENTS,
+            lease_ttl_seconds=lease_ttl_seconds,
+        )
+        if event is None:
+            return None
+
+        task = self._task_manager.require_task(event.task_id)
+        corr_id = uuid4()
+        with log_context(
+            correlation_id=corr_id,
+            task_id=event.task_id,
+            trace_id=task.trace_id,
+        ):
+            receipt = self._deliver_claimed_event(
+                event=event,
+                task=task,
+                worker_id=worker_id,
+                consumer_name=consumer_name,
+                corr_id=corr_id,
+                started=started,
+            )
+            if receipt is not None:
+                return replace(receipt, trace_id=task.trace_id, correlation_id=corr_id)
+            return None
+
+    def _deliver_claimed_event(
+        self,
+        *,
+        event: OutboxEventRecord,
+        task: TaskRecord,
+        worker_id: str,
+        consumer_name: str,
+        corr_id: UUID,
+        started: float,
+    ) -> DeliveryReceipt | None:
+        reply_channel = str(task.input_payload.get("reply_channel") or "").strip().lower()
+        reply_chat_id = str(task.input_payload.get("reply_chat_id") or "").strip()
+
+        if not reply_channel or not reply_chat_id:
+            self._task_manager.ack_delivery_event(
+                consumer_name=consumer_name,
+                event_id=event.event_id,
+                worker_id=worker_id,
+            )
+            return None
+
+        rendered_text = self.render_task_outcome_text(task, event)
+        receipt = self._get_or_create_receipt(
+            outbox_event_id=event.event_id,
+            task_id=task.task_id,
+            tenant_id=task.tenant_id,
+            user_id=task.owner_user_id,
+            channel=reply_channel,
+            external_chat_id=reply_chat_id,
+            rendered_text=rendered_text,
+        )
+
+        # Crash-after-dispatch recovery: if a prior worker committed DISPATCHING and crashed
+        # after calling sendMessage (or before persisting SENT/FAILED), Telegram provides no
+        # sendMessage idempotency key or reconciliation read probe. Transition to
+        # UNKNOWN_OUTCOME and acknowledge the outbox event without automatic re-send.
+        if receipt.status == DeliveryStatus.DISPATCHING:
+            return self._transition_to_unknown_outcome(
+                receipt=receipt,
+                event=event,
+                task=task,
+                worker_id=worker_id,
+                consumer_name=consumer_name,
+                corr_id=corr_id,
+                started=started,
+                reason=(
+                    "Previous delivery attempt crashed in DISPATCHING before outcome commit; "
+                    "automatic re-send suppressed because Telegram sendMessage is non-idempotent"
+                ),
+            )
+
+        # Deduplication guard: if pre-ack crash already reached a terminal delivery state
+        # (SENT, FAILED, or UNKNOWN_OUTCOME), acknowledge the outbox event without re-sending.
+        if receipt.status in (
+            DeliveryStatus.SENT,
+            DeliveryStatus.FAILED,
+            DeliveryStatus.UNKNOWN_OUTCOME,
+        ):
+            self._task_manager.ack_delivery_event(
+                consumer_name=consumer_name,
+                event_id=event.event_id,
+                worker_id=worker_id,
+            )
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "delivery.deduplicated",
+                f"Skipped duplicate delivery for terminal receipt ({receipt.status.value})",
+                module="MOD-18",
+                task_id=task.task_id,
+                trace_id=task.trace_id,
+                correlation_id=corr_id,
+                duration_ms=(time.monotonic() - started) * 1000.0,
+                metadata={
+                    "delivery_id": str(receipt.delivery_id),
+                    "outbox_event_id": str(event.event_id),
+                    "channel": reply_channel,
+                    "status": receipt.status.value,
+                },
+            )
+            return receipt
+
+        sender = self._senders.get(reply_channel)
+        if sender is None:
+            return self._record_delivery_failure(
+                receipt=receipt,
+                event=event,
+                task=task,
+                worker_id=worker_id,
+                consumer_name=consumer_name,
+                corr_id=corr_id,
+                started=started,
+                error_msg=f"No channel sender registered for {reply_channel!r}",
+                retryable=False,
+                increment_attempt=True,
+            )
+
+        reply_to_raw = task.input_payload.get("reply_to_message_id")
+        reply_to_id = int(reply_to_raw) if isinstance(reply_to_raw, int) else None
+
+        # Step 1 (Write-Ahead): Persist DISPATCHING and increment attempt_count BEFORE
+        # calling the non-idempotent external channel API.
+        receipt = self._mark_dispatching(receipt.delivery_id)
+
+        # Step 2 (External Side Effect): Call channel send_message.
+        try:
+            external_message_id = sender.send_message(
+                chat_id=reply_chat_id,
+                text=receipt.rendered_text,
+                reply_to_message_id=reply_to_id,
+            )
+        except ChannelDeliveryError as exc:
+            if exc.ambiguous_outcome:
+                return self._transition_to_unknown_outcome(
+                    receipt=receipt,
+                    event=event,
+                    task=task,
+                    worker_id=worker_id,
+                    consumer_name=consumer_name,
+                    corr_id=corr_id,
+                    started=started,
+                    reason=str(exc),
+                )
+            return self._record_delivery_failure(
+                receipt=receipt,
+                event=event,
+                task=task,
+                worker_id=worker_id,
+                consumer_name=consumer_name,
+                corr_id=corr_id,
+                started=started,
+                error_msg=str(exc),
+                retryable=exc.retryable,
+                increment_attempt=False,
+            )
+        except Exception as exc:
+            # Unclassified exception after write-ahead DISPATCHING cannot rule out acceptance.
+            return self._transition_to_unknown_outcome(
+                receipt=receipt,
+                event=event,
+                task=task,
+                worker_id=worker_id,
+                consumer_name=consumer_name,
+                corr_id=corr_id,
+                started=started,
+                reason=f"Unclassified exception during send_message: {exc}",
+            )
+
+        # Step 3 (Outcome Commit): Persist SENT and external_message_id.
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                f"""
+                UPDATE orbi_app.delivery_receipts
+                SET status = 'SENT',
+                    external_message_id = %s,
+                    last_error = NULL,
+                    sent_at = now(),
+                    updated_at = now()
+                WHERE delivery_id = %s
+                RETURNING {_DELIVERY_COLUMNS}
+                """,
+                (str(external_message_id), receipt.delivery_id),
+            ).fetchone()
+            assert row is not None
+            sent_receipt = _row_to_receipt(row)
+
+        # Step 4 (Outbox Ack): Mark outbox event processed.
+        self._task_manager.ack_delivery_event(
+            consumer_name=consumer_name,
+            event_id=event.event_id,
+            worker_id=worker_id,
+        )
+        duration_ms = (time.monotonic() - started) * 1000.0
+        self._audit_service.record_event(
+            correlation_id=corr_id,
+            tenant_id=task.tenant_id,
+            task_id=task.task_id,
+            event_type="delivery.sent",
+            actor=worker_id,
+            outcome=AuditOutcome.SUCCESS,
+            details={
+                "delivery_id": str(sent_receipt.delivery_id),
+                "outbox_event_id": str(event.event_id),
+                "channel": reply_channel,
+                "external_chat_id": reply_chat_id,
+                "external_message_id": str(external_message_id),
+                "attempt_count": sent_receipt.attempt_count,
+            },
+        )
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "delivery.sent",
+            "Delivered task outcome to channel",
+            module="MOD-18",
+            task_id=task.task_id,
+            trace_id=task.trace_id,
+            correlation_id=corr_id,
+            duration_ms=duration_ms,
+            metadata={
+                "delivery_id": str(sent_receipt.delivery_id),
+                "outbox_event_id": str(event.event_id),
+                "channel": reply_channel,
+                "external_message_id": str(external_message_id),
+                "attempt_count": sent_receipt.attempt_count,
+            },
+        )
+        return sent_receipt
+
+    def _mark_dispatching(self, delivery_id: UUID) -> DeliveryReceipt:
+        """Commit write-ahead ``DISPATCHING`` state before invoking external ``send_message``."""
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                f"""
+                UPDATE orbi_app.delivery_receipts
+                SET status = 'DISPATCHING',
+                    attempt_count = attempt_count + 1,
+                    dispatched_at = now(),
+                    updated_at = now()
+                WHERE delivery_id = %s
+                RETURNING {_DELIVERY_COLUMNS}
+                """,
+                (delivery_id,),
+            ).fetchone()
+            assert row is not None
+            return _row_to_receipt(row)
+
+    def _transition_to_unknown_outcome(
+        self,
+        *,
+        receipt: DeliveryReceipt,
+        event: OutboxEventRecord,
+        task: TaskRecord,
+        worker_id: str,
+        consumer_name: str,
+        corr_id: UUID,
+        started: float,
+        reason: str,
+    ) -> DeliveryReceipt:
+        """Record ``UNKNOWN_OUTCOME`` and acknowledge outbox event to prevent blind duplicate sends."""
+        sanitized_reason = sanitize_user_error_message(
+            reason,
+            extra_secrets=self._extra_secrets,
+            max_length=400,
+        )
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                f"""
+                UPDATE orbi_app.delivery_receipts
+                SET status = 'UNKNOWN_OUTCOME',
+                    last_error = %s,
+                    updated_at = now()
+                WHERE delivery_id = %s
+                RETURNING {_DELIVERY_COLUMNS}
+                """,
+                (sanitized_reason, receipt.delivery_id),
+            ).fetchone()
+            assert row is not None
+            unknown_receipt = _row_to_receipt(row)
+
+        self._task_manager.ack_delivery_event(
+            consumer_name=consumer_name,
+            event_id=event.event_id,
+            worker_id=worker_id,
+        )
+        self._audit_service.record_event(
+            correlation_id=corr_id,
+            tenant_id=task.tenant_id,
+            task_id=task.task_id,
+            event_type="delivery.unknown_outcome",
+            actor=worker_id,
+            outcome=AuditOutcome.FAILURE,
+            details={
+                "delivery_id": str(unknown_receipt.delivery_id),
+                "outbox_event_id": str(event.event_id),
+                "channel": unknown_receipt.channel,
+                "external_chat_id": unknown_receipt.external_chat_id,
+                "attempt_count": unknown_receipt.attempt_count,
+                "reason": sanitized_reason,
+            },
+        )
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "delivery.unknown_outcome",
+            "Delivery transitioned to UNKNOWN_OUTCOME (automatic retry suppressed)",
+            module="MOD-18",
+            task_id=task.task_id,
+            trace_id=task.trace_id,
+            correlation_id=corr_id,
+            duration_ms=(time.monotonic() - started) * 1000.0,
+            metadata={
+                "delivery_id": str(unknown_receipt.delivery_id),
+                "outbox_event_id": str(event.event_id),
+                "channel": unknown_receipt.channel,
+                "attempt_count": unknown_receipt.attempt_count,
+                "reason": sanitized_reason,
+            },
+        )
+        return unknown_receipt
+
+    def _get_or_create_receipt(
+        self,
+        *,
+        outbox_event_id: UUID,
+        task_id: UUID,
+        tenant_id: UUID,
+        user_id: UUID,
+        channel: str,
+        external_chat_id: str,
+        rendered_text: str,
+    ) -> DeliveryReceipt:
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                f"""
+                INSERT INTO orbi_app.delivery_receipts (
+                    delivery_id,
+                    outbox_event_id,
+                    task_id,
+                    tenant_id,
+                    user_id,
+                    channel,
+                    external_chat_id,
+                    status,
+                    attempt_count,
+                    rendered_text
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING', 0, %s)
+                ON CONFLICT (outbox_event_id, channel) DO UPDATE
+                    SET updated_at = now()
+                RETURNING {_DELIVERY_COLUMNS}
+                """,
+                (
+                    uuid4(),
+                    outbox_event_id,
+                    task_id,
+                    tenant_id,
+                    user_id,
+                    channel,
+                    external_chat_id,
+                    rendered_text,
+                ),
+            ).fetchone()
+            assert row is not None
+            return _row_to_receipt(row)
+
+    def _record_delivery_failure(
+        self,
+        *,
+        receipt: DeliveryReceipt,
+        event: OutboxEventRecord,
+        task: TaskRecord,
+        worker_id: str,
+        consumer_name: str,
+        corr_id: UUID,
+        started: float,
+        error_msg: str,
+        retryable: bool,
+        increment_attempt: bool = False,
+    ) -> DeliveryReceipt:
+        sanitized_err = sanitize_user_error_message(
+            error_msg,
+            extra_secrets=self._extra_secrets,
+            max_length=400,
+        )
+        effective_attempts = receipt.attempt_count + (1 if increment_attempt else 0)
+        terminal = (not retryable) or (effective_attempts >= self._max_attempts)
+        new_status = DeliveryStatus.FAILED if terminal else DeliveryStatus.PENDING
+
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                f"""
+                UPDATE orbi_app.delivery_receipts
+                SET status = %s,
+                    attempt_count = %s,
+                    last_error = %s,
+                    updated_at = now()
+                WHERE delivery_id = %s
+                RETURNING {_DELIVERY_COLUMNS}
+                """,
+                (new_status.value, effective_attempts, sanitized_err, receipt.delivery_id),
+            ).fetchone()
+            assert row is not None
+            updated = _row_to_receipt(row)
+
+        duration_ms = (time.monotonic() - started) * 1000.0
+        if terminal:
+            self._task_manager.ack_delivery_event(
+                consumer_name=consumer_name,
+                event_id=event.event_id,
+                worker_id=worker_id,
+            )
+            self._audit_service.record_event(
+                correlation_id=corr_id,
+                tenant_id=task.tenant_id,
+                task_id=task.task_id,
+                event_type="delivery.failed",
+                actor=worker_id,
+                outcome=AuditOutcome.FAILURE,
+                details={
+                    "delivery_id": str(updated.delivery_id),
+                    "outbox_event_id": str(event.event_id),
+                    "channel": updated.channel,
+                    "attempt_count": updated.attempt_count,
+                    "error": sanitized_err,
+                },
+            )
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "delivery.failed",
+                "Delivery failed permanently in MOD-18",
+                module="MOD-18",
+                task_id=task.task_id,
+                trace_id=task.trace_id,
+                correlation_id=corr_id,
+                duration_ms=duration_ms,
+                metadata={
+                    "delivery_id": str(updated.delivery_id),
+                    "outbox_event_id": str(event.event_id),
+                    "channel": updated.channel,
+                    "attempt_count": updated.attempt_count,
+                    "error": sanitized_err,
+                },
+            )
+        else:
+            self._task_manager.release_delivery_event_for_retry(
+                event_id=event.event_id,
+                worker_id=worker_id,
+                error_message=sanitized_err,
+            )
+            self._audit_service.record_event(
+                correlation_id=corr_id,
+                tenant_id=task.tenant_id,
+                task_id=task.task_id,
+                event_type="delivery.retry_scheduled",
+                actor=worker_id,
+                outcome=AuditOutcome.INFO,
+                details={
+                    "delivery_id": str(updated.delivery_id),
+                    "outbox_event_id": str(event.event_id),
+                    "channel": updated.channel,
+                    "attempt_count": updated.attempt_count,
+                    "error": sanitized_err,
+                },
+            )
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "delivery.retry_scheduled",
+                "Delivery failed transiently; retry scheduled",
+                module="MOD-18",
+                task_id=task.task_id,
+                trace_id=task.trace_id,
+                correlation_id=corr_id,
+                duration_ms=duration_ms,
+                metadata={
+                    "delivery_id": str(updated.delivery_id),
+                    "outbox_event_id": str(event.event_id),
+                    "channel": updated.channel,
+                    "attempt_count": updated.attempt_count,
+                    "max_attempts": self._max_attempts,
+                    "error": sanitized_err,
+                },
+            )
+        return updated
