@@ -122,6 +122,8 @@ class AgentRuntime:
             checkpointer=self._checkpointer,
             memory_context_assembler=self._memory_context_assembler,
             clock=self._clock,
+            default_clarification_ttl_seconds=settings.default_clarification_ttl_seconds,
+            max_user_interactions_per_task=settings.max_user_interactions_per_task,
             allow_approval_interrupts=allow_approval_interrupts,
             _v02_approval_execution_unlock_token=_v02_approval_execution_unlock_token,
         )
@@ -674,6 +676,11 @@ class AgentRuntime:
             str(k): str(v)
             for k, v in dict(task.input_payload.get("tool_target_resources") or {}).items()
         }
+        raw_caps = task.input_payload.get("channel_capabilities")
+        supports_interactive_choices = bool(
+            isinstance(raw_caps, Mapping)
+            and raw_caps.get("supports_interactive_choices") is True
+        )
         system_prompt_text, loaded_prompt = self._prompt_loader.compose_system_prompt(
             agent=agent,
         )
@@ -689,6 +696,8 @@ class AgentRuntime:
             "agent_id": agent.agent_id,
             "instance_id": self._instance_id,
             "goal": goal,
+            "supports_interactive_choices": supports_interactive_choices,
+            "interactions_used": 0,
             "default_target_resource": default_target,
             "tool_target_resources": tool_targets,
             "messages": initial_messages,

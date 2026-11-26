@@ -281,6 +281,20 @@ class OrbiSettings(BaseSettings):
         ge=1,
         description="Default TTL in seconds for newly issued ADR-004 approval requests.",
     )
+    default_clarification_ttl_seconds: int = Field(
+        default=900,
+        ge=60,
+        le=86400,
+        description=(
+            "Default TTL in seconds for active in-turn clarification/choice interactions (OQ-08: 15m)."
+        ),
+    )
+    max_user_interactions_per_task: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="Maximum number of conversational structured user choices allowed per task.",
+    )
     default_max_steps_per_task: int = Field(
         default=8,
         ge=1,

@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta, timezone
 from typing import Any, TypedDict
 from uuid import UUID
 
@@ -18,6 +19,7 @@ from orbi.modules.mod03_tasks import (
     TERMINAL_TASK_STATUSES,
     ApprovalSpec,
     InteractionType,
+    PresentationKind,
     TaskManager,
     TaskStatePort,
     TaskStatus,
@@ -37,7 +39,12 @@ from orbi.modules.mod04_runtime.models import (
     TaskBudget,
     ToolSchemaSpec,
 )
-from orbi.modules.mod04_runtime.prompts import PromptLoader, build_memory_guidance_section
+from orbi.modules.mod04_runtime.prompts import (
+    PromptLoader,
+    PromptSection,
+    build_interactive_choice_guidance_section,
+    build_memory_guidance_section,
+)
 from orbi.modules.mod07_tool_registry import SensitivityTier, ToolRegistry
 from orbi.modules.mod08_gateway import (
     ApprovalInvalidatedError,
@@ -63,6 +70,222 @@ _MEMORY_SEARCH_TOOL_ID = "memory.search"
 _DEFERRED_RUNTIME_MEMORY_WRITE_TOOLS: frozenset[str] = frozenset(
     {"memory.remember", "memory.forget"}
 )
+INTERACTION_REQUEST_CHOICE_ACTION = "interaction.request_choice"
+_RESERVED_CONTROL_ACTION_PREFIX = "interaction."
+_CHOICE_MIN_OPTIONS = 2
+_CHOICE_MAX_OPTIONS = 20
+_CHOICE_DEFAULT_PAGE_SIZE = 5
+_CHOICE_MAX_PROMPT_CHARS = 1000
+_CHOICE_MAX_TITLE_CHARS = 120
+_CHOICE_MAX_LABEL_CHARS = 64
+_CHOICE_MAX_VALUE_CHARS = 256
+
+
+def build_interaction_request_choice_tool_spec() -> ToolSchemaSpec:
+    """Build the provider-independent runtime control schema for ``interaction.request_choice``."""
+    return ToolSchemaSpec(
+        tool_id=INTERACTION_REQUEST_CHOICE_ACTION,
+        tool_version="1.0.0",
+        display_name="Request User Choice",
+        description=(
+            "Present an interactive choice prompt with 2 to 20 selectable buttons and wait for "
+            "the user's selection. Use ONLY when the user explicitly asks to choose from options "
+            "or when a concrete user selection is required to continue. Do NOT use for ordinary "
+            "informational lists."
+        ),
+        sensitivity_tier="RUNTIME_CONTROL",
+        input_schema={
+            "type": "object",
+            "required": ["prompt", "options"],
+            "additionalProperties": False,
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Optional short heading shown above the prompt (max 120 chars).",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Clear question or instruction shown above the buttons (max 1000 chars).",
+                },
+                "options": {
+                    "type": "array",
+                    "minItems": _CHOICE_MIN_OPTIONS,
+                    "maxItems": _CHOICE_MAX_OPTIONS,
+                    "description": "2 to 20 distinct selectable options.",
+                    "items": {
+                        "type": "object",
+                        "required": ["label"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "label": {
+                                "type": "string",
+                                "description": "Concise button label shown to the user (1-64 chars).",
+                            },
+                            "value": {
+                                "type": "string",
+                                "description": "Optional canonical option value returned on selection.",
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        include_target_resource=False,
+    )
+
+
+def validate_and_normalize_choice_request(
+    raw_args: Any,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Deterministically validate & sanitize LLM-proposed ``interaction.request_choice`` arguments.
+
+    Strips all control/security keys (``standalone``, ``expires_at``, ``approval_spec``,
+    ``interaction_type``, ``presentation_kind``, etc.) and generates safe canonical option IDs
+    (``o0``..``o19``) owned strictly by the runtime.
+    """
+    if not isinstance(raw_args, Mapping):
+        return None, "interaction.request_choice arguments must be a JSON object."
+
+    raw_prompt = raw_args.get("prompt")
+    if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+        return None, "interaction.request_choice requires a non-empty string 'prompt'."
+    prompt_text = raw_prompt.strip()
+    if len(prompt_text) > _CHOICE_MAX_PROMPT_CHARS:
+        return (
+            None,
+            f"'prompt' exceeds maximum length of {_CHOICE_MAX_PROMPT_CHARS} characters.",
+        )
+
+    title_text: str | None = None
+    raw_title = raw_args.get("title")
+    if raw_title is not None:
+        if not isinstance(raw_title, str):
+            return None, "'title' must be a string when provided."
+        cleaned_title = raw_title.strip()
+        if len(cleaned_title) > _CHOICE_MAX_TITLE_CHARS:
+            return (
+                None,
+                f"'title' exceeds maximum length of {_CHOICE_MAX_TITLE_CHARS} characters.",
+            )
+        if cleaned_title:
+            title_text = cleaned_title
+
+    raw_options = raw_args.get("options")
+    if not isinstance(raw_options, list):
+        return None, "'options' must be a list of 2 to 20 option objects."
+    if not (_CHOICE_MIN_OPTIONS <= len(raw_options) <= _CHOICE_MAX_OPTIONS):
+        return (
+            None,
+            f"'options' must contain between {_CHOICE_MIN_OPTIONS} and {_CHOICE_MAX_OPTIONS} items.",
+        )
+
+    normalized_options: list[dict[str, str]] = []
+    seen_labels_lower: set[str] = set()
+    for idx, item in enumerate(raw_options):
+        if isinstance(item, Mapping):
+            raw_label = item.get("label")
+            raw_value = item.get("value")
+        elif isinstance(item, str):
+            raw_label = item
+            raw_value = item
+        else:
+            return None, f"Option at index {idx} must be an object with a non-empty string 'label'."
+
+        if not isinstance(raw_label, str) or not raw_label.strip():
+            return None, f"Option at index {idx} requires a non-empty string 'label'."
+        label = raw_label.strip()
+        if len(label) > _CHOICE_MAX_LABEL_CHARS:
+            return (
+                None,
+                f"Option label at index {idx} exceeds maximum length of {_CHOICE_MAX_LABEL_CHARS} characters.",
+            )
+        label_key = label.lower()
+        if label_key in seen_labels_lower:
+            return None, f"Duplicate option label {label!r} is not allowed."
+        seen_labels_lower.add(label_key)
+
+        if raw_value is None:
+            value = label
+        elif isinstance(raw_value, str):
+            cleaned_val = raw_value.strip()
+            if len(cleaned_val) > _CHOICE_MAX_VALUE_CHARS:
+                return (
+                    None,
+                    f"Option value at index {idx} exceeds maximum length of {_CHOICE_MAX_VALUE_CHARS} characters.",
+                )
+            value = cleaned_val or label
+        else:
+            return None, f"Option 'value' at index {idx} must be a string when provided."
+
+        normalized_options.append(
+            {
+                "option_id": f"o{idx}",
+                "label": label,
+                "value": value,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "presentation_kind": PresentationKind.CHOICE.value,
+        "prompt": prompt_text,
+        "options": normalized_options,
+        "page_size": _CHOICE_DEFAULT_PAGE_SIZE,
+    }
+    if title_text is not None:
+        payload["title"] = title_text
+    return payload, None
+
+
+def _resolve_choice_resume_observation(
+    prompt_payload: Mapping[str, Any],
+    resume_payload: Any,
+) -> dict[str, Any]:
+    """Build a structured, provider-safe choice selection payload for the resumed model."""
+    data = dict(resume_payload) if isinstance(resume_payload, Mapping) else {}
+    selected_option_id = (
+        str(data["selected_option_id"]).strip()
+        if data.get("selected_option_id") is not None
+        else None
+    )
+    selected_label = (
+        str(data["selected_label"]).strip()
+        if data.get("selected_label") is not None and str(data["selected_label"]).strip()
+        else None
+    )
+    selected_value = (
+        str(data["value"]).strip()
+        if data.get("value") is not None and str(data["value"]).strip()
+        else None
+    )
+
+    if selected_option_id is not None and (selected_label is None or selected_value is None):
+        raw_options = prompt_payload.get("options")
+        if isinstance(raw_options, list):
+            for idx, opt in enumerate(raw_options):
+                if isinstance(opt, Mapping):
+                    oid = str(opt.get("option_id") or f"o{idx}").strip()
+                    if oid == selected_option_id:
+                        if selected_label is None and opt.get("label") is not None:
+                            selected_label = str(opt["label"]).strip() or None
+                        if selected_value is None and opt.get("value") is not None:
+                            selected_value = str(opt["value"]).strip() or None
+                        break
+
+    if selected_value is None and selected_label is not None:
+        selected_value = selected_label
+    if selected_label is None and selected_value is not None:
+        selected_label = selected_value
+
+    observation: dict[str, Any] = {"status": "SELECTED"}
+    if selected_option_id is not None:
+        observation["selected_option_id"] = selected_option_id
+    if selected_label is not None:
+        observation["selected_label"] = selected_label
+    if selected_value is not None:
+        observation["value"] = selected_value
+    if not any(k in observation for k in ("selected_option_id", "selected_label", "value")):
+        observation["response"] = data if data else resume_payload
+    return observation
 
 
 class AgentRuntimeState(TypedDict, total=False):
@@ -75,6 +298,8 @@ class AgentRuntimeState(TypedDict, total=False):
     agent_id: str
     instance_id: str
     goal: str
+    supports_interactive_choices: bool
+    interactions_used: int
     default_target_resource: str
     tool_target_resources: dict[str, str]
     messages: list[dict[str, Any]]
@@ -117,6 +342,8 @@ def build_agent_state_graph(
     checkpointer: OrbiPostgresCheckpointer,
     memory_context_assembler: MemoryContextAssembler | None = None,
     clock: Callable[[], float] | None = None,
+    default_clarification_ttl_seconds: int = 900,
+    max_user_interactions_per_task: int = 3,
     allow_approval_interrupts: bool = False,
     _v02_approval_execution_unlock_token: str | None = None,
 ) -> Any:
@@ -130,9 +357,14 @@ def build_agent_state_graph(
         )
     timer = clock or time.monotonic
     mem_assembler = memory_context_assembler or MemoryContextAssembler(MemoryContextBudget())
+    clarification_ttl_secs = max(1, int(default_clarification_ttl_seconds))
+    max_interactions = max(1, int(max_user_interactions_per_task))
 
     def _compute_elapsed(state: AgentRuntimeState, cfg: Mapping[str, Any]) -> float:
-        prior = float(state.get("prior_elapsed_seconds") or 0.0)
+        prior = max(
+            float(state.get("prior_elapsed_seconds") or 0.0),
+            float(cfg.get("prior_elapsed_seconds") or 0.0),
+        )
         turn_started = float(cfg.get("turn_started_at") or timer())
         delta = max(0.0, timer() - turn_started)
         return prior + delta
@@ -338,18 +570,27 @@ def build_agent_state_graph(
         tool_targets = dict(state.get("tool_target_resources") or {})
         # M6.4 Stage 2 lifecycle guard: defer memory.remember / memory.forget from active
         # LangGraph discovery until MOD-03 clarification/confirmation integrates with interrupt().
+        # Also reserve the `interaction.*` namespace so registry tools can never shadow control actions.
         runtime_authorized_tools = tuple(
             tool
             for tool in discovery.authorized_tools
             if tool.tool_id not in _DEFERRED_RUNTIME_MEMORY_WRITE_TOOLS
+            and not tool.tool_id.startswith(_RESERVED_CONTROL_ACTION_PREFIX)
         )
-        authorized_specs = tuple(
+        interactions_used = int(state.get("interactions_used") or 0)
+        can_request_choice = bool(state.get("supports_interactive_choices")) and (
+            interactions_used < max_interactions
+        )
+        authorized_spec_list = [
             ToolSchemaSpec.from_tool_definition(
                 tool,
                 default_target_resource=tool_targets.get(tool.tool_id, default_target),
             )
             for tool in runtime_authorized_tools
-        )
+        ]
+        if can_request_choice:
+            authorized_spec_list.append(build_interaction_request_choice_tool_spec())
+        authorized_specs = tuple(authorized_spec_list)
         authorized_by_id = {tool.tool_id: tool for tool in runtime_authorized_tools}
 
         active_adapter = model_adapter
@@ -377,17 +618,28 @@ def build_agent_state_graph(
                 }
 
         raw_model_messages = [ModelMessage.from_dict(m) for m in (state.get("messages") or [])]
+        dynamic_sections: list[PromptSection] = []
         mem_section = build_memory_guidance_section(
             has_memory_search=_MEMORY_SEARCH_TOOL_ID in authorized_by_id,
         )
+        if mem_section is not None:
+            dynamic_sections.append(mem_section)
+        choice_section = build_interactive_choice_guidance_section(
+            supports_interactive_choices=can_request_choice,
+        )
+        if choice_section is not None:
+            dynamic_sections.append(choice_section)
         if (
-            mem_section is not None
+            dynamic_sections
             and raw_model_messages
             and raw_model_messages[0].role == ModelRole.SYSTEM
         ):
             raw_model_messages[0] = ModelMessage(
                 role=ModelRole.SYSTEM,
-                content=PromptLoader.append_sections(raw_model_messages[0].content, (mem_section,)),
+                content=PromptLoader.append_sections(
+                    raw_model_messages[0].content,
+                    tuple(dynamic_sections),
+                ),
             )
         model_messages = tuple(raw_model_messages)
         request = ModelGenerateRequest(
@@ -493,6 +745,230 @@ def build_agent_state_graph(
                     tool_calls=response.tool_calls,
                 ).to_dict()
             )
+            control_calls = [
+                tc
+                for tc in response.tool_calls
+                if tc.tool_id.startswith(_RESERVED_CONTROL_ACTION_PREFIX)
+            ]
+            regular_calls = [
+                tc
+                for tc in response.tool_calls
+                if not tc.tool_id.startswith(_RESERVED_CONTROL_ACTION_PREFIX)
+            ]
+
+            if control_calls:
+                choice_calls = [
+                    tc for tc in control_calls if tc.tool_id == INTERACTION_REQUEST_CHOICE_ACTION
+                ]
+                unknown_control_calls = [
+                    tc for tc in control_calls if tc.tool_id != INTERACTION_REQUEST_CHOICE_ACTION
+                ]
+
+                # Reject unsupported control actions, disallowed channels, exceeded caps, or >1 choice calls.
+                if unknown_control_calls or not can_request_choice or len(choice_calls) != 1:
+                    if unknown_control_calls:
+                        reason = (
+                            f"Unsupported runtime control action(s): "
+                            f"{[tc.tool_id for tc in unknown_control_calls]}."
+                        )
+                        err_code = "UNSUPPORTED_CONTROL_ACTION"
+                    elif not state.get("supports_interactive_choices"):
+                        reason = (
+                            "Current channel does not support interactive choices; "
+                            "respond using normal text."
+                        )
+                        err_code = "INTERACTIVE_CHOICES_UNSUPPORTED"
+                    elif interactions_used >= max_interactions:
+                        reason = (
+                            f"Maximum interactive choices per task reached ({max_interactions}); "
+                            "continue or conclude using normal text."
+                        )
+                        err_code = "MAX_INTERACTIONS_REACHED"
+                    else:
+                        reason = "Only one interaction.request_choice call is allowed per step."
+                        err_code = "REJECTED_MULTIPLE_CHOICES"
+
+                    for tc in response.tool_calls:
+                        if tc.tool_id.startswith(_RESERVED_CONTROL_ACTION_PREFIX):
+                            body = {"status": err_code, "reason": reason}
+                        else:
+                            body = {
+                                "status": "NOT_EXECUTED",
+                                "reason": (
+                                    "Batch rejected before dispatch due to invalid interaction "
+                                    "control request. Sequence actions cleanly."
+                                ),
+                            }
+                        messages_out.append(
+                            ModelMessage(
+                                role=ModelRole.TOOL,
+                                content=json.dumps(body),
+                                tool_call_id=tc.call_id,
+                                tool_name=tc.tool_id,
+                                provenance="internal_trusted",
+                            ).to_dict()
+                        )
+                    return {
+                        **base_updates,
+                        "messages": messages_out,
+                        "pending_tool_call": None,
+                        "queued_tool_calls": [],
+                        "pending_approval_id": None,
+                        "pending_clarification": None,
+                        "tool_retry_count": 0,
+                        "next_route": "reason",
+                    }
+
+                choice_tc = choice_calls[0]
+
+                # Mixed tool-call safety: classify all non-choice tools fail-closed via MOD-07.
+                if regular_calls:
+                    non_read_only_ids: list[str] = []
+                    for tc in regular_calls:
+                        tdef = tool_registry.get_tool_definition(tc.tool_id, include_disabled=False)
+                        if tdef is None or tdef.sensitivity_tier != SensitivityTier.READ_ONLY:
+                            non_read_only_ids.append(tc.tool_id)
+
+                    if non_read_only_ids:
+                        log_event(
+                            _LOGGER,
+                            logging.WARNING,
+                            "agent.interaction.mixed_batch_rejected",
+                            "Rejected mixed batch combining interaction.request_choice with non-read-only tools",
+                            module="MOD-04",
+                            task_id=task_id,
+                            correlation_id=corr_id,
+                            metadata={
+                                "blocked_tool_ids": non_read_only_ids,
+                                "regular_tool_count": len(regular_calls),
+                            },
+                        )
+                        for tc in response.tool_calls:
+                            if tc.tool_id == INTERACTION_REQUEST_CHOICE_ACTION:
+                                body = {
+                                    "status": "REJECTED_MIXED_BATCH",
+                                    "reason": (
+                                        "Cannot combine interaction.request_choice with write, "
+                                        "sensitive, irreversible, or unknown tool calls in the "
+                                        "same turn. Sequence user choice and side-effecting tool "
+                                        "calls in separate steps."
+                                    ),
+                                    "blocked_tool_ids": non_read_only_ids,
+                                }
+                            else:
+                                body = {
+                                    "status": "NOT_EXECUTED",
+                                    "reason": (
+                                        "Mixed batch combining interaction.request_choice with "
+                                        "non-read-only tool calls was rejected before dispatch. "
+                                        "Sequence actions in separate steps."
+                                    ),
+                                }
+                            messages_out.append(
+                                ModelMessage(
+                                    role=ModelRole.TOOL,
+                                    content=json.dumps(body),
+                                    tool_call_id=tc.call_id,
+                                    tool_name=tc.tool_id,
+                                    provenance="internal_trusted",
+                                ).to_dict()
+                            )
+                        return {
+                            **base_updates,
+                            "messages": messages_out,
+                            "pending_tool_call": None,
+                            "queued_tool_calls": [],
+                            "pending_approval_id": None,
+                            "pending_clarification": None,
+                            "tool_retry_count": 0,
+                            "next_route": "reason",
+                        }
+
+                    # All regular tools in mixed batch are verified READ_ONLY: execute them first
+                    # through MOD-08 and defer interaction.request_choice to the next reasoning step.
+                    messages_out.append(
+                        ModelMessage(
+                            role=ModelRole.TOOL,
+                            content=json.dumps(
+                                {
+                                    "status": "DEFERRED",
+                                    "reason": (
+                                        "Read-only tool calls are executing first; call "
+                                        "interaction.request_choice on the next step after "
+                                        "reviewing tool outputs."
+                                    ),
+                                }
+                            ),
+                            tool_call_id=choice_tc.call_id,
+                            tool_name=choice_tc.tool_id,
+                            provenance="internal_trusted",
+                        ).to_dict()
+                    )
+                    new_seq = int(state.get("tool_step_seq") or 0) + 1
+                    first_tc = regular_calls[0].to_dict()
+                    queued = [tc.to_dict() for tc in regular_calls[1:]]
+                    pending_tool_call, next_route = _build_pending_tool_dispatch(
+                        first_tc,
+                        step_seq=new_seq,
+                        tool_targets=tool_targets,
+                        default_target=default_target,
+                    )
+                    return {
+                        **base_updates,
+                        "messages": messages_out,
+                        "tool_step_seq": new_seq,
+                        "pending_tool_call": pending_tool_call,
+                        "queued_tool_calls": queued,
+                        "pending_approval_id": None,
+                        "tool_retry_count": 0,
+                        "next_route": next_route,
+                    }
+
+                # Pure single interaction.request_choice: validate & sanitize before MOD-03 suspension.
+                normalized_choice, validation_err = validate_and_normalize_choice_request(
+                    choice_tc.arguments
+                )
+                if validation_err is not None or normalized_choice is None:
+                    messages_out.append(
+                        ModelMessage(
+                            role=ModelRole.TOOL,
+                            content=json.dumps(
+                                {
+                                    "status": "INVALID_CHOICE_REQUEST",
+                                    "error": validation_err or "Invalid choice request payload.",
+                                }
+                            ),
+                            tool_call_id=choice_tc.call_id,
+                            tool_name=choice_tc.tool_id,
+                            provenance="internal_trusted",
+                        ).to_dict()
+                    )
+                    return {
+                        **base_updates,
+                        "messages": messages_out,
+                        "pending_tool_call": None,
+                        "queued_tool_calls": [],
+                        "pending_approval_id": None,
+                        "pending_clarification": None,
+                        "tool_retry_count": 0,
+                        "next_route": "reason",
+                    }
+
+                return {
+                    **base_updates,
+                    "messages": messages_out,
+                    "pending_tool_call": None,
+                    "queued_tool_calls": [],
+                    "pending_approval_id": None,
+                    "pending_clarification": {
+                        "logical_key": f"choice:{execution_id}:step-{new_steps}",
+                        "prompt": normalized_choice,
+                        "tool_call_id": choice_tc.call_id,
+                        "tool_name": INTERACTION_REQUEST_CHOICE_ACTION,
+                    },
+                    "next_route": "clarify",
+                }
+
             new_seq = int(state.get("tool_step_seq") or 0) + 1
             first_tc = response.tool_calls[0].to_dict()
             queued = [tc.to_dict() for tc in response.tool_calls[1:]]
@@ -536,6 +1012,7 @@ def build_agent_state_graph(
         clarif = dict(state.get("pending_clarification") or {})
         logical_key = str(clarif.get("logical_key") or f"clarify:{state['execution_id']}")
         prompt_payload = dict(clarif.get("prompt") or {"question": "Clarification needed"})
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=clarification_ttl_secs)
 
         task_manager.prepare_suspension(
             task_id=task_id,
@@ -545,27 +1022,43 @@ def build_agent_state_graph(
             interaction_type=InteractionType.CLARIFICATION,
             waiting_reason=WaitingReason.USER_CLARIFICATION,
             prompt_payload=prompt_payload,
+            expires_at=expires_at,
             correlation_id=corr_id,
         )
 
         resume_payload = interrupt(prompt_payload)
         steps_executed = list(state.get("steps_executed") or [])
         steps_executed.append("clarification_interrupt")
-        answer_text = (
-            resume_payload.get("answer")
-            if isinstance(resume_payload, Mapping) and "answer" in resume_payload
-            else json.dumps(resume_payload, default=str)
-        )
         messages_out = list(state.get("messages") or [])
-        messages_out.append(
-            ModelMessage(
-                role=ModelRole.USER,
-                content=f"User clarification response: {answer_text}",
-            ).to_dict()
-        )
+        tool_call_id = clarif.get("tool_call_id")
+        if tool_call_id is not None and str(tool_call_id).strip():
+            observation = _resolve_choice_resume_observation(prompt_payload, resume_payload)
+            messages_out.append(
+                ModelMessage(
+                    role=ModelRole.TOOL,
+                    content=json.dumps(observation),
+                    tool_call_id=str(tool_call_id),
+                    tool_name=str(clarif.get("tool_name") or INTERACTION_REQUEST_CHOICE_ACTION),
+                    provenance="user_interaction",
+                ).to_dict()
+            )
+        else:
+            answer_text = (
+                resume_payload.get("answer")
+                if isinstance(resume_payload, Mapping) and "answer" in resume_payload
+                else json.dumps(resume_payload, default=str)
+            )
+            messages_out.append(
+                ModelMessage(
+                    role=ModelRole.USER,
+                    content=f"User clarification response: {answer_text}",
+                ).to_dict()
+            )
         return {
             "messages": messages_out,
             "pending_clarification": None,
+            "interactions_used": int(state.get("interactions_used") or 0) + 1,
+            "elapsed_execution_seconds": _compute_elapsed(state, cfg),
             "next_route": "reason",
             "steps_executed": steps_executed,
         }
@@ -732,6 +1225,29 @@ def build_agent_state_graph(
         retry_count = int(state.get("tool_retry_count") or 0)
 
         messages_out = list(state.get("messages") or [])
+
+        # Defense-in-depth: reserved runtime control actions must never be forwarded to MOD-08.
+        if tool_id.startswith(_RESERVED_CONTROL_ACTION_PREFIX):
+            messages_out.append(
+                ModelMessage(
+                    role=ModelRole.TOOL,
+                    content=json.dumps(
+                        {
+                            "error": "CONTROL_ACTION_NOT_EXECUTABLE_IN_GATEWAY",
+                            "tool_id": tool_id,
+                        }
+                    ),
+                    tool_call_id=call_id,
+                    tool_name=tool_id,
+                    provenance="internal_trusted",
+                ).to_dict()
+            )
+            return _drain_next_queued_tool_or_reason(
+                state,
+                cfg,
+                messages_out=messages_out,
+                steps_executed=steps_executed,
+            )
 
         # M6.4 Stage 2 lifecycle guard: never dispatch deferred memory write/forget tools
         # through the active LangGraph loop so MOD-03 task state cannot be mutated outside
@@ -1113,6 +1629,7 @@ def build_agent_state_graph(
         "reason",
         _route_next,
         {
+            "reason": "reason",
             "clarify": "clarify",
             "approval": "approval",
             "execute_tool": "execute_tool",

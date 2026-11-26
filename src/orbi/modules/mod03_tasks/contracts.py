@@ -54,6 +54,16 @@ class InteractionType(StrEnum):
     SESSION_HANDOFF = "SESSION_HANDOFF"
 
 
+class PresentationKind(StrEnum):
+    """Structured interactive presentation kinds owned by MOD-03 and rendered by MOD-18/MOD-01."""
+
+    CHOICE = "CHOICE"
+    CONFIRMATION = "CONFIRMATION"
+    APPROVAL = "APPROVAL"
+    CLARIFICATION = "CLARIFICATION"
+    PAGINATION = "PAGINATION"
+
+
 class InteractionStatus(StrEnum):
     """Lifecycle states of ``orbi_app.interaction_requests``."""
 
@@ -82,9 +92,10 @@ class ApprovalDecision(StrEnum):
 
 
 class OutboxEventType(StrEnum):
-    """Reliable lifecycle outbox event types (EVAL-04 & DOC-HLD-001 §5.4)."""
+    """Reliable lifecycle outbox event types (EVAL-04, DOC-HLD-001 §5.4 & M7 Stage 1)."""
 
     SUSPENDED_WAITING_FOR_USER = "SUSPENDED_WAITING_FOR_USER"
+    DELIVER_INTERACTION_PROMPT = "DELIVER_INTERACTION_PROMPT"
     RESUME_TASK = "RESUME_TASK"
     MEMORY_CLARIFICATION_DECIDED = "MEMORY_CLARIFICATION_DECIDED"
     MEMORY_EXTRACTION_REQUESTED = "MEMORY_EXTRACTION_REQUESTED"
@@ -295,6 +306,28 @@ class InteractionSubmissionResult:
     resume_event_id: UUID | None
     idempotent_replay: bool
     memory_clarification_event_id: UUID | None = None
+
+
+@dataclass(frozen=True)
+class StandaloneInteractionResult:
+    """Outcome of ``create_standalone_interaction`` (non-suspending async prompt)."""
+
+    task: TaskRecord
+    interaction: InteractionRecord
+    delivery_event_id: UUID
+    deduplicated: bool
+
+
+@dataclass(frozen=True)
+class InteractionPageResult:
+    """Authorized paginated slice of options for a pending ``MOD-03`` interaction."""
+
+    interaction: InteractionRecord
+    page: int
+    page_size: int
+    total_options: int
+    total_pages: int
+    options: tuple[dict[str, Any], ...]
 
 
 @dataclass(frozen=True)

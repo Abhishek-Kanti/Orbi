@@ -98,6 +98,7 @@ class ToolSchemaSpec:
     sensitivity_tier: str
     input_schema: dict[str, Any]
     default_target_resource: str = "default"
+    include_target_resource: bool = True
 
     @classmethod
     def from_tool_definition(

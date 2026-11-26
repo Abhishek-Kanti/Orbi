@@ -354,8 +354,9 @@ class OrbiRuntimeContainer:
                 max_attempts=self.settings.delivery_max_attempts,
                 extra_secrets=extra_secrets,
             )
-            if self._injected_channel_sender is not None:
-                self.delivery_service.register_sender(self._injected_channel_sender)
+            active_channel_sender: ChannelSenderPort | None = self._injected_channel_sender
+            if active_channel_sender is not None:
+                self.delivery_service.register_sender(active_channel_sender)
 
             self.telegram_ingress = TelegramIngressService(
                 self.pools,
@@ -366,6 +367,8 @@ class OrbiRuntimeContainer:
                 default_agent_id=self.settings.default_agent_id,
                 instance_id=self.settings.instance_id,
                 memory_tools_enabled=self.settings.memory_tools_enabled,
+                delivery_service=self.delivery_service,
+                channel_sender=active_channel_sender,
             )
 
             if self.settings.telegram_enabled:
@@ -376,13 +379,13 @@ class OrbiRuntimeContainer:
                 self.bot = Bot(token=tg_token)
                 self.bot_info = await validate_telegram_bot(self.bot)
                 if self._injected_channel_sender is None:
-                    self.delivery_service.register_sender(
-                        AiogramTelegramSender(
-                            self.bot,
-                            bot_token=tg_token,
-                            loop=asyncio.get_running_loop(),
-                        )
+                    tg_sender = AiogramTelegramSender(
+                        self.bot,
+                        bot_token=tg_token,
+                        loop=asyncio.get_running_loop(),
                     )
+                    self.delivery_service.register_sender(tg_sender)
+                    self.telegram_ingress.set_channel_sender(tg_sender)
                 self.dispatcher = build_aiogram_dispatcher(self.telegram_ingress)
 
             if self.settings.enable_background_workers:

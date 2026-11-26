@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import re
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -22,6 +24,7 @@ from orbi.modules.mod03_tasks.contracts import (
     ApprovalSpec,
     ApprovalStatus,
     ClaimedTaskWork,
+    InteractionPageResult,
     InteractionRecord,
     InteractionStatus,
     InteractionSubmissionResult,
@@ -29,7 +32,9 @@ from orbi.modules.mod03_tasks.contracts import (
     OutboxEventRecord,
     OutboxEventType,
     OutboxStatus,
+    PresentationKind,
     ReconcileSummary,
+    StandaloneInteractionResult,
     SuspensionPreparation,
     TaskRecord,
     TaskStatus,
@@ -281,6 +286,90 @@ def _coerce_secret(secret: bytes | str | None) -> bytes | None:
         return None
     raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
     return raw if raw else None
+
+
+_OPTION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+_DEFAULT_PAGE_SIZE = 5
+_MAX_PAGE_SIZE = 20
+
+
+def _normalize_prompt_payload(
+    prompt_payload: Mapping[str, Any],
+    *,
+    interaction_type: InteractionType,
+    standalone: bool | None = None,
+) -> dict[str, Any]:
+    """Normalize structured options, presentation_kind, and pagination bounds owned by MOD-03."""
+    payload = dict(prompt_payload)
+    if standalone is not None:
+        payload["standalone"] = bool(standalone)
+
+    raw_kind = payload.get("presentation_kind")
+    if raw_kind is not None:
+        payload["presentation_kind"] = PresentationKind(str(raw_kind)).value
+    elif interaction_type == InteractionType.APPROVAL:
+        payload["presentation_kind"] = PresentationKind.APPROVAL.value
+
+    if "page_size" in payload and payload["page_size"] is not None:
+        raw_ps = payload["page_size"]
+        if isinstance(raw_ps, bool) or not isinstance(raw_ps, int) or not (1 <= raw_ps <= _MAX_PAGE_SIZE):
+            raise ValueError(f"page_size must be an integer between 1 and {_MAX_PAGE_SIZE}")
+
+    raw_options = payload.get("options")
+    if raw_options is not None:
+        if not isinstance(raw_options, list):
+            raise ValueError("prompt_payload.options must be a list when provided")
+        seen_ids: set[str] = set()
+        normalized_options: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_options):
+            if isinstance(item, Mapping):
+                opt = dict(item)
+                opt_id = str(opt.get("option_id") or f"o{idx}").strip()
+                label = str(
+                    opt.get("label")
+                    or opt.get("action")
+                    or opt.get("decision")
+                    or opt_id
+                ).strip()
+            else:
+                opt_id = f"o{idx}"
+                label = str(item).strip()
+                opt = {"value": str(item)}
+            if not _OPTION_ID_RE.match(opt_id):
+                raise ValueError(
+                    f"Invalid option_id {opt_id!r}: must match ^[A-Za-z0-9_-]{{1,16}}$"
+                )
+            if opt_id in seen_ids:
+                raise ValueError(f"Duplicate option_id {opt_id!r} in prompt_payload.options")
+            seen_ids.add(opt_id)
+            opt["option_id"] = opt_id
+            opt["label"] = label or opt_id
+            normalized_options.append(opt)
+        payload["options"] = normalized_options
+
+    return payload
+
+
+def _resolve_option_by_id(
+    prompt_payload: Mapping[str, Any],
+    selected_option_id: str,
+) -> dict[str, Any] | None:
+    """Resolve an untrusted option_id strictly against MOD-03's authoritative prompt_payload."""
+    raw_options = prompt_payload.get("options")
+    if not isinstance(raw_options, list):
+        return None
+    for idx, item in enumerate(raw_options):
+        if isinstance(item, Mapping):
+            opt_id = str(item.get("option_id") or f"o{idx}").strip()
+            if opt_id == selected_option_id:
+                merged = dict(item)
+                merged["option_id"] = opt_id
+                return merged
+        else:
+            opt_id = f"o{idx}"
+            if opt_id == selected_option_id:
+                return {"option_id": opt_id, "label": str(item), "value": str(item)}
+    return None
 
 
 def _default_waiting_reason(interaction_type: InteractionType) -> WaitingReason:
@@ -960,7 +1049,10 @@ class TaskManager:
         """Phase 1 of human-in-the-loop suspension (``RUNNING -> SUSPENDING_FOR_USER``)."""
         if not logical_interaction_key or not logical_interaction_key.strip():
             raise ValueError("logical_interaction_key must be non-empty")
-        prompt_dict = dict(prompt_payload)
+        prompt_dict = _normalize_prompt_payload(
+            prompt_payload,
+            interaction_type=interaction_type,
+        )
         validate_json_value(prompt_dict, allow_floats=True)
         if expires_at is not None and (expires_at.tzinfo is None or expires_at.utcoffset() is None):
             raise ValueError("expires_at must be timezone-aware")
@@ -1367,6 +1459,296 @@ class TaskManager:
             )
             return updated
 
+    def create_standalone_interaction(
+        self,
+        *,
+        task_id: UUID,
+        logical_interaction_key: str,
+        interaction_type: InteractionType,
+        prompt_payload: Mapping[str, Any],
+        expires_at: datetime | None = None,
+        extra_responder_principals: Sequence[str] = (),
+        actor: str = "system:mod03_standalone_interaction",
+        correlation_id: UUID | None = None,
+    ) -> StandaloneInteractionResult:
+        """Create a non-suspending standalone interaction (e.g., async post-turn prompt).
+
+        Does NOT modify ``orbi_app.tasks.status``, ``active_interaction_id``, or
+        ``resume_token_id``, and never resumes completed tasks. Enqueues an idempotent
+        ``DELIVER_INTERACTION_PROMPT`` outbox event for MOD-18 delivery.
+        """
+        if not logical_interaction_key or not logical_interaction_key.strip():
+            raise ValueError("logical_interaction_key must be non-empty")
+        if interaction_type == InteractionType.APPROVAL:
+            raise ValueError(
+                "Standalone interactions cannot issue APPROVAL requests; "
+                "use prepare_suspension() for action-bound approvals"
+            )
+        if expires_at is not None and (expires_at.tzinfo is None or expires_at.utcoffset() is None):
+            raise ValueError("expires_at must be timezone-aware")
+
+        prompt_dict = _normalize_prompt_payload(
+            prompt_payload,
+            interaction_type=interaction_type,
+            standalone=True,
+        )
+        validate_json_value(prompt_dict, allow_floats=True)
+        corr_id = correlation_id or uuid4()
+
+        with self._pools.app_connection() as conn:
+            task_row = conn.execute(
+                f"SELECT {_TASK_COLUMNS} FROM orbi_app.tasks WHERE task_id = %s",
+                (task_id,),
+            ).fetchone()
+            if task_row is None:
+                raise TaskNotFoundError(f"Task {task_id} not found")
+            task = _row_to_task(task_row)
+
+            existing_inter_row = conn.execute(
+                f"""
+                SELECT {_INTERACTION_COLUMNS}
+                FROM orbi_app.interaction_requests
+                WHERE task_id = %s
+                  AND execution_id = %s
+                  AND logical_interaction_key = %s
+                FOR UPDATE
+                """,
+                (task_id, task.execution_id, logical_interaction_key),
+            ).fetchone()
+            if existing_inter_row is not None:
+                existing_inter = _row_to_interaction(existing_inter_row)
+                outbox = self._insert_deliver_interaction_outbox_once(
+                    conn,
+                    tenant_id=task.tenant_id,
+                    task_id=task.task_id,
+                    execution_id=task.execution_id,
+                    interaction_id=existing_inter.interaction_id,
+                    payload={
+                        "interaction_id": str(existing_inter.interaction_id),
+                        "interaction_type": existing_inter.interaction_type.value,
+                        "standalone": True,
+                    },
+                )
+                return StandaloneInteractionResult(
+                    task=task,
+                    interaction=existing_inter,
+                    delivery_event_id=outbox.event_id,
+                    deduplicated=True,
+                )
+
+            interaction_id = uuid4()
+            inter_row = conn.execute(
+                f"""
+                INSERT INTO orbi_app.interaction_requests (
+                    interaction_id,
+                    tenant_id,
+                    task_id,
+                    execution_id,
+                    logical_interaction_key,
+                    interaction_type,
+                    status,
+                    interaction_version,
+                    prompt_payload,
+                    expires_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, 'PENDING', 1, %s, %s)
+                RETURNING {_INTERACTION_COLUMNS}
+                """,
+                (
+                    interaction_id,
+                    task.tenant_id,
+                    task.task_id,
+                    task.execution_id,
+                    logical_interaction_key,
+                    interaction_type.value,
+                    Jsonb(prompt_dict),
+                    expires_at,
+                ),
+            ).fetchone()
+            assert inter_row is not None
+            interaction = _row_to_interaction(inter_row)
+
+            tuples_to_register: list[TupleKey] = [
+                TupleKey(
+                    user=task.owner_principal,
+                    relation="owner_principal",
+                    object=format_ref("interaction_request", str(interaction_id)),
+                ),
+                TupleKey(
+                    user=format_ref("tenant", str(task.tenant_id)),
+                    relation="tenant",
+                    object=format_ref("interaction_request", str(interaction_id)),
+                ),
+            ]
+            for extra in extra_responder_principals:
+                cleaned = str(extra).strip()
+                if cleaned and cleaned != task.owner_principal:
+                    tuples_to_register.append(
+                        TupleKey(
+                            user=cleaned,
+                            relation="responder",
+                            object=format_ref("interaction_request", str(interaction_id)),
+                        )
+                    )
+
+            self._authz_service.register_entity_tuples(
+                writes=tuples_to_register,
+                actor=actor,
+                correlation_id=corr_id,
+            )
+
+            outbox = self._insert_deliver_interaction_outbox_once(
+                conn,
+                tenant_id=task.tenant_id,
+                task_id=task.task_id,
+                execution_id=task.execution_id,
+                interaction_id=interaction_id,
+                payload={
+                    "interaction_id": str(interaction_id),
+                    "interaction_type": interaction_type.value,
+                    "standalone": True,
+                },
+            )
+            self._audit_service.record_event(
+                correlation_id=corr_id,
+                tenant_id=task.tenant_id,
+                task_id=task.task_id,
+                interaction_id=interaction_id,
+                event_type="interaction.standalone_created",
+                actor=actor,
+                outcome=AuditOutcome.SUCCESS,
+                details={
+                    "interaction_type": interaction_type.value,
+                    "logical_interaction_key": logical_interaction_key,
+                    "delivery_event_id": str(outbox.event_id),
+                    "presentation_kind": prompt_dict.get("presentation_kind"),
+                },
+                conn=conn,
+            )
+            return StandaloneInteractionResult(
+                task=task,
+                interaction=interaction,
+                delivery_event_id=outbox.event_id,
+                deduplicated=False,
+            )
+
+    def get_interaction_page(
+        self,
+        *,
+        interaction_id: UUID,
+        actor_user_id: UUID,
+        expected_tenant_id: UUID,
+        page: int,
+        expected_interaction_version: int | None = None,
+        correlation_id: UUID | None = None,
+    ) -> InteractionPageResult:
+        """Authorize actor via MOD-09 and return a bounded option page without mutating state."""
+        if isinstance(page, bool) or not isinstance(page, int) or page < 0:
+            raise ValueError("page must be a non-negative integer")
+        corr_id = correlation_id or uuid4()
+        actor_principal = format_ref("user", str(actor_user_id))
+
+        with self._pools.app_connection() as conn:
+            inter_row = conn.execute(
+                f"""
+                SELECT {_INTERACTION_COLUMNS}
+                FROM orbi_app.interaction_requests
+                WHERE interaction_id = %s
+                """,
+                (interaction_id,),
+            ).fetchone()
+            pg_now = self._pg_now(conn)
+        if inter_row is None:
+            raise InteractionNotFoundError(f"Interaction {interaction_id} not found")
+        interaction = _row_to_interaction(inter_row)
+
+        required_relation = (
+            "approver" if interaction.interaction_type == InteractionType.APPROVAL else "responder"
+        )
+        check_res = self._authz_service.check(
+            user=actor_principal,
+            relation=required_relation,
+            obj=format_ref("interaction_request", str(interaction_id)),
+            correlation_id=corr_id,
+        )
+        if check_res.failed_closed or not check_res.allowed:
+            self._audit_service.record_event(
+                correlation_id=corr_id,
+                tenant_id=interaction.tenant_id,
+                task_id=interaction.task_id,
+                interaction_id=interaction_id,
+                event_type="authz.interaction.denied",
+                actor=actor_principal,
+                outcome=AuditOutcome.DENIED,
+                details={
+                    "required_relation": required_relation,
+                    "failed_closed": check_res.failed_closed,
+                    "reason": check_res.reason,
+                    "operation": "pagination",
+                },
+            )
+            raise InteractionAuthorizationError(
+                f"Principal {actor_principal!r} is not authorized ({required_relation}) "
+                f"for interaction {interaction_id}: {check_res.reason}"
+            )
+        if interaction.tenant_id != expected_tenant_id:
+            self._audit_service.record_event(
+                correlation_id=corr_id,
+                tenant_id=interaction.tenant_id,
+                task_id=interaction.task_id,
+                interaction_id=interaction_id,
+                event_type="authz.interaction.denied",
+                actor=actor_principal,
+                outcome=AuditOutcome.DENIED,
+                details={
+                    "reason": "tenant_mismatch",
+                    "operation": "pagination",
+                },
+            )
+            raise InteractionAuthorizationError(
+                f"Tenant mismatch for interaction {interaction_id}"
+            )
+        if interaction.status != InteractionStatus.PENDING:
+            raise InvalidTaskStateTransitionError(
+                f"Interaction {interaction_id} is {interaction.status.value}, cannot paginate"
+            )
+        if (
+            expected_interaction_version is not None
+            and interaction.interaction_version != expected_interaction_version
+        ):
+            raise OptimisticLockError(
+                f"Stale interaction_version for {interaction_id}: "
+                f"expected {expected_interaction_version}, actual {interaction.interaction_version}"
+            )
+        if interaction.expires_at is not None and interaction.expires_at <= pg_now:
+            raise InvalidTaskStateTransitionError(f"Interaction {interaction_id} has expired")
+
+        raw_options = interaction.prompt_payload.get("options")
+        options_list = list(raw_options) if isinstance(raw_options, list) else []
+        raw_ps = interaction.prompt_payload.get("page_size")
+        page_size = (
+            int(raw_ps)
+            if isinstance(raw_ps, int) and not isinstance(raw_ps, bool) and 1 <= raw_ps <= _MAX_PAGE_SIZE
+            else _DEFAULT_PAGE_SIZE
+        )
+        total_options = len(options_list)
+        total_pages = max(1, math.ceil(total_options / page_size))
+        if page >= total_pages:
+            raise ValueError(f"Requested page {page} out of bounds (total_pages={total_pages})")
+        start = page * page_size
+        sliced = tuple(
+            dict(opt) if isinstance(opt, Mapping) else {"option_id": f"o{start + i}", "label": str(opt)}
+            for i, opt in enumerate(options_list[start : start + page_size])
+        )
+        return InteractionPageResult(
+            interaction=interaction,
+            page=page,
+            page_size=page_size,
+            total_options=total_options,
+            total_pages=total_pages,
+            options=sliced,
+        )
+
     def submit_interaction_response(
         self,
         *,
@@ -1374,9 +1756,12 @@ class TaskManager:
         responder_user_id: UUID,
         decision: ApprovalDecision | None = None,
         response_payload: Mapping[str, Any] | None = None,
+        expected_tenant_id: UUID | None = None,
+        expected_interaction_version: int | None = None,
+        selected_option_id: str | None = None,
         correlation_id: UUID | None = None,
     ) -> InteractionSubmissionResult:
-        """Authorize actor via MOD-09 (non-invalidating on deny), apply CAS, and enqueue RESUME_TASK."""
+        """Authorize actor via MOD-09 (non-invalidating on deny), apply CAS, and enqueue outbox."""
         payload_dict = dict(response_payload or {})
         validate_json_value(payload_dict, allow_floats=True)
         corr_id = correlation_id or uuid4()
@@ -1422,12 +1807,36 @@ class TaskManager:
                 f"Principal {responder_principal!r} is not authorized ({required_relation}) "
                 f"for interaction {interaction_id}: {check_res.reason}"
             )
+        if expected_tenant_id is not None and preview["tenant_id"] != expected_tenant_id:
+            self._audit_service.record_event(
+                correlation_id=corr_id,
+                tenant_id=preview["tenant_id"],
+                task_id=preview["task_id"],
+                interaction_id=interaction_id,
+                event_type="authz.interaction.denied",
+                actor=responder_principal,
+                outcome=AuditOutcome.DENIED,
+                details={"reason": "tenant_mismatch"},
+            )
+            raise InteractionAuthorizationError(
+                f"Tenant mismatch for interaction {interaction_id}"
+            )
 
         failure_exc: Exception | None = None
         audit_after_commit: tuple[str, AuditOutcome, dict[str, Any], UUID, UUID] | None = None
         result: InteractionSubmissionResult | None = None
 
         with self._pools.app_connection() as conn:
+            # Canonical lock order: tasks -> interaction_requests -> approval_requests
+            # (prevents deadlocks under concurrent callback + reconciler execution).
+            task_row = conn.execute(
+                f"SELECT {_TASK_COLUMNS} FROM orbi_app.tasks WHERE task_id = %s FOR UPDATE",
+                (preview["task_id"],),
+            ).fetchone()
+            if task_row is None:
+                raise TaskNotFoundError(f"Task {preview['task_id']} not found")
+            task = _row_to_task(task_row)
+
             inter_row = conn.execute(
                 f"""
                 SELECT {_INTERACTION_COLUMNS}
@@ -1441,14 +1850,6 @@ class TaskManager:
                 raise InteractionNotFoundError(f"Interaction {interaction_id} not found")
             interaction = _row_to_interaction(inter_row)
 
-            task_row = conn.execute(
-                f"SELECT {_TASK_COLUMNS} FROM orbi_app.tasks WHERE task_id = %s FOR UPDATE",
-                (interaction.task_id,),
-            ).fetchone()
-            if task_row is None:
-                raise TaskNotFoundError(f"Task {interaction.task_id} not found")
-            task = _row_to_task(task_row)
-
             approval_row = conn.execute(
                 f"""
                 SELECT {_APPROVAL_COLUMNS}
@@ -1461,6 +1862,38 @@ class TaskManager:
             approval = _row_to_approval(approval_row) if approval_row is not None else None
 
             if interaction.status == InteractionStatus.RESPONDED:
+                stored_payload = interaction.response_payload or {}
+                if (
+                    expected_interaction_version is not None
+                    and expected_interaction_version != interaction.interaction_version - 1
+                ):
+                    raise OptimisticLockError(
+                        f"Stale interaction_version for responded interaction {interaction_id}: "
+                        f"expected {expected_interaction_version}, current {interaction.interaction_version}"
+                    )
+                if (
+                    interaction.responded_by_user_id is not None
+                    and interaction.responded_by_user_id != responder_user_id
+                ):
+                    raise InvalidTaskStateTransitionError(
+                        f"Interaction {interaction_id} was already responded to by another user"
+                    )
+                if (
+                    selected_option_id is not None
+                    and stored_payload.get("selected_option_id") is not None
+                    and stored_payload.get("selected_option_id") != selected_option_id
+                ):
+                    raise InvalidTaskStateTransitionError(
+                        f"Interaction {interaction_id} was already responded to with a different option"
+                    )
+                if (
+                    decision is not None
+                    and stored_payload.get("decision") is not None
+                    and stored_payload.get("decision") != decision.value
+                ):
+                    raise InvalidTaskStateTransitionError(
+                        f"Interaction {interaction_id} was already responded to with a different decision"
+                    )
                 outbox_row = conn.execute(
                     """
                     SELECT event_id
@@ -1500,9 +1933,51 @@ class TaskManager:
                 raise InvalidTaskStateTransitionError(
                     f"Interaction {interaction_id} is {interaction.status.value}, cannot respond"
                 )
+            if (
+                expected_interaction_version is not None
+                and interaction.interaction_version != expected_interaction_version
+            ):
+                raise OptimisticLockError(
+                    f"Stale interaction_version for {interaction_id}: "
+                    f"expected {expected_interaction_version}, actual {interaction.interaction_version}"
+                )
 
+            if selected_option_id is not None:
+                matched_opt = _resolve_option_by_id(interaction.prompt_payload, selected_option_id)
+                if matched_opt is None:
+                    raise ValueError(
+                        f"Unknown option_id {selected_option_id!r} for interaction {interaction_id}"
+                    )
+                matched_label = str(matched_opt.get("label") or "").strip()
+                option_payload = {
+                    k: v
+                    for k, v in matched_opt.items()
+                    if k not in ("label", "style")
+                }
+                nested_payload = option_payload.pop("payload", None)
+                if isinstance(nested_payload, Mapping):
+                    option_payload = {**dict(nested_payload), **option_payload}
+                payload_dict = {
+                    **option_payload,
+                    **payload_dict,
+                    "selected_option_id": selected_option_id,
+                }
+                if matched_label:
+                    payload_dict["selected_label"] = matched_label
+                if (
+                    interaction.interaction_type == InteractionType.APPROVAL
+                    and decision is None
+                    and matched_opt.get("decision") is not None
+                ):
+                    decision = ApprovalDecision(str(matched_opt["decision"]))
+
+            is_standalone = bool(interaction.prompt_payload.get("standalone"))
             pg_now = self._pg_now(conn)
-            task_expired = task.expires_at is not None and task.expires_at <= pg_now
+            task_expired = (
+                (not is_standalone)
+                and task.expires_at is not None
+                and task.expires_at <= pg_now
+            )
             inter_expired = (
                 interaction.expires_at is not None and interaction.expires_at <= pg_now
             )
@@ -1510,7 +1985,50 @@ class TaskManager:
 
             if task_expired or inter_expired or approval_expired:
                 if task_expired and task.status not in TERMINAL_TASK_STATUSES:
-                    self._expire_task_cascade(conn, task_id=task.task_id)
+                    _, _, expired_now = self._expire_task_cascade(
+                        conn,
+                        task_id=task.task_id,
+                        invalidation_reason="PARENT_TASK_EXPIRED",
+                    )
+                    if expired_now:
+                        self._audit_service.record_event(
+                            correlation_id=corr_id,
+                            tenant_id=task.tenant_id,
+                            task_id=task.task_id,
+                            interaction_id=interaction_id,
+                            event_type="task.expired",
+                            actor=responder_principal,
+                            outcome=AuditOutcome.INFO,
+                            details={"reason": "parent_task_ttl_expired"},
+                            conn=conn,
+                        )
+                elif (
+                    (not is_standalone)
+                    and task.status == TaskStatus.WAITING_FOR_USER
+                    and task.active_interaction_id == interaction_id
+                ):
+                    _, _, expired_now = self._expire_task_cascade(
+                        conn,
+                        task_id=task.task_id,
+                        invalidation_reason="INTERACTION_TTL_EXPIRED",
+                        outbox_reason="INTERACTION_EXPIRED",
+                        expired_interaction_id=interaction_id,
+                    )
+                    if expired_now:
+                        self._audit_service.record_event(
+                            correlation_id=corr_id,
+                            tenant_id=task.tenant_id,
+                            task_id=task.task_id,
+                            interaction_id=interaction_id,
+                            event_type="task.expired",
+                            actor=responder_principal,
+                            outcome=AuditOutcome.INFO,
+                            details={
+                                "reason": "INTERACTION_EXPIRED",
+                                "expired_interaction_id": str(interaction_id),
+                            },
+                            conn=conn,
+                        )
                 else:
                     conn.execute(
                         """
@@ -1547,7 +2065,7 @@ class TaskManager:
                     task.tenant_id,
                     task.task_id,
                 )
-            elif (
+            elif (not is_standalone) and (
                 task.status != TaskStatus.WAITING_FOR_USER
                 or task.active_interaction_id != interaction_id
                 or task.cancellation_requested
@@ -1646,7 +2164,7 @@ class TaskManager:
                             )
 
                 if failure_exc is None:
-                    new_resume_token_id = uuid4()
+                    new_resume_token_id = None if is_standalone else uuid4()
                     expected_iv = interaction.interaction_version
                     updated_inter_row = conn.execute(
                         f"""
@@ -1703,37 +2221,43 @@ class TaskManager:
                         assert updated_app_row is not None
                         updated_approval = _row_to_approval(updated_app_row)
 
-                    updated_task_row = conn.execute(
-                        f"""
-                        UPDATE orbi_app.tasks
-                        SET resume_token_id = %s,
-                            task_version = task_version + 1,
-                            updated_at = now()
-                        WHERE task_id = %s
-                        RETURNING {_TASK_COLUMNS}
-                        """,
-                        (new_resume_token_id, task.task_id),
-                    ).fetchone()
-                    assert updated_task_row is not None
-                    updated_task = _row_to_task(updated_task_row)
+                    resume_event_id: UUID | None = None
+                    if is_standalone:
+                        # Standalone asynchronous interactions NEVER resume completed tasks.
+                        updated_task = task
+                    else:
+                        updated_task_row = conn.execute(
+                            f"""
+                            UPDATE orbi_app.tasks
+                            SET resume_token_id = %s,
+                                task_version = task_version + 1,
+                                updated_at = now()
+                            WHERE task_id = %s
+                            RETURNING {_TASK_COLUMNS}
+                            """,
+                            (new_resume_token_id, task.task_id),
+                        ).fetchone()
+                        assert updated_task_row is not None
+                        updated_task = _row_to_task(updated_task_row)
 
-                    resume_event = self._insert_resume_outbox_once(
-                        conn,
-                        tenant_id=updated_task.tenant_id,
-                        task_id=updated_task.task_id,
-                        execution_id=updated_task.execution_id,
-                        interaction_id=interaction_id,
-                        payload={
-                            "interaction_id": str(interaction_id),
-                            "resume_token_id": str(new_resume_token_id),
-                            "approval_id": (
-                                str(updated_approval.approval_id)
-                                if updated_approval is not None
-                                else None
-                            ),
-                            "decision": decision.value if decision is not None else None,
-                        },
-                    )
+                        resume_event = self._insert_resume_outbox_once(
+                            conn,
+                            tenant_id=updated_task.tenant_id,
+                            task_id=updated_task.task_id,
+                            execution_id=updated_task.execution_id,
+                            interaction_id=interaction_id,
+                            payload={
+                                "interaction_id": str(interaction_id),
+                                "resume_token_id": str(new_resume_token_id),
+                                "approval_id": (
+                                    str(updated_approval.approval_id)
+                                    if updated_approval is not None
+                                    else None
+                                ),
+                                "decision": decision.value if decision is not None else None,
+                            },
+                        )
+                        resume_event_id = resume_event.event_id
                     memory_clarification_event_id: UUID | None = None
                     if (
                         interaction.interaction_type == InteractionType.CLARIFICATION
@@ -1770,13 +2294,17 @@ class TaskManager:
                         outcome=AuditOutcome.SUCCESS,
                         details={
                             "interaction_type": interaction.interaction_type.value,
+                            "standalone": is_standalone,
+                            "selected_option_id": selected_option_id,
                             "decision": decision.value if decision else None,
                             "approval_id": (
                                 str(updated_approval.approval_id)
                                 if updated_approval is not None
                                 else None
                             ),
-                            "resume_event_id": str(resume_event.event_id),
+                            "resume_event_id": (
+                                str(resume_event_id) if resume_event_id is not None else None
+                            ),
                             "memory_clarification_event_id": (
                                 str(memory_clarification_event_id)
                                 if memory_clarification_event_id is not None
@@ -1789,7 +2317,7 @@ class TaskManager:
                         task=updated_task,
                         interaction=updated_interaction,
                         approval=updated_approval,
-                        resume_event_id=resume_event.event_id,
+                        resume_event_id=resume_event_id,
                         idempotent_replay=False,
                         memory_clarification_event_id=memory_clarification_event_id,
                     )
@@ -2268,35 +2796,112 @@ class TaskManager:
                 """
             ).fetchall()
             for trow in expiring_task_rows:
-                inter_c, app_c = self._expire_task_cascade(conn, task_id=trow["task_id"])
-                expired_tasks += 1
+                inter_c, app_c, expired_now = self._expire_task_cascade(
+                    conn,
+                    task_id=trow["task_id"],
+                    invalidation_reason="PARENT_TASK_EXPIRED",
+                )
+                if expired_now:
+                    expired_tasks += 1
                 expired_interactions += inter_c
                 expired_approvals += app_c
 
-            # 2. Standalone expired approvals and interactions.
+            # 2a. Active task-bound expired interactions -> cascade parent WAITING_FOR_USER task to EXPIRED.
+            # Lock order: tasks (FOR UPDATE SKIP LOCKED) -> interaction_requests -> approval_requests.
+            active_expiring_inter_rows = conn.execute(
+                """
+                SELECT t.task_id, t.tenant_id, i.interaction_id
+                FROM orbi_app.tasks AS t
+                JOIN orbi_app.interaction_requests AS i
+                  ON i.interaction_id = t.active_interaction_id
+                WHERE t.status = 'WAITING_FOR_USER'
+                  AND i.status = 'PENDING'
+                  AND i.expires_at IS NOT NULL
+                  AND i.expires_at <= now()
+                  AND COALESCE((i.prompt_payload->>'standalone')::boolean, FALSE) = FALSE
+                FOR UPDATE OF t SKIP LOCKED
+                """
+            ).fetchall()
+            for arow in active_expiring_inter_rows:
+                locked_inter = conn.execute(
+                    """
+                    SELECT status, expires_at
+                    FROM orbi_app.interaction_requests
+                    WHERE interaction_id = %s
+                    FOR UPDATE
+                    """,
+                    (arow["interaction_id"],),
+                ).fetchone()
+                if (
+                    locked_inter is None
+                    or locked_inter["status"] != InteractionStatus.PENDING.value
+                    or locked_inter["expires_at"] is None
+                ):
+                    continue
+                inter_c, app_c, expired_now = self._expire_task_cascade(
+                    conn,
+                    task_id=arow["task_id"],
+                    invalidation_reason="INTERACTION_TTL_EXPIRED",
+                    outbox_reason="INTERACTION_EXPIRED",
+                    expired_interaction_id=arow["interaction_id"],
+                )
+                if expired_now:
+                    expired_tasks += 1
+                    self._audit_service.record_event(
+                        correlation_id=corr_id,
+                        tenant_id=arow["tenant_id"],
+                        task_id=arow["task_id"],
+                        interaction_id=arow["interaction_id"],
+                        event_type="task.expired",
+                        actor="system:reconciler",
+                        outcome=AuditOutcome.INFO,
+                        details={
+                            "reason": "INTERACTION_EXPIRED",
+                            "expired_interaction_id": str(arow["interaction_id"]),
+                        },
+                        conn=conn,
+                    )
+                expired_interactions += inter_c
+                expired_approvals += app_c
+
+            # 2b. Standalone / non-active expired approvals and interactions (SKIP LOCKED for concurrency).
             app_rows = conn.execute(
                 """
-                UPDATE orbi_app.approval_requests
+                WITH due_approvals AS (
+                    SELECT approval_id
+                    FROM orbi_app.approval_requests
+                    WHERE status IN ('PENDING', 'APPROVED')
+                      AND expires_at <= now()
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE orbi_app.approval_requests AS a
                 SET status = 'EXPIRED',
-                    invalidation_reason = COALESCE(invalidation_reason, 'APPROVAL_TTL_EXPIRED'),
+                    invalidation_reason = COALESCE(a.invalidation_reason, 'APPROVAL_TTL_EXPIRED'),
                     updated_at = now()
-                WHERE status IN ('PENDING', 'APPROVED')
-                  AND expires_at <= now()
-                RETURNING approval_id, interaction_id
+                FROM due_approvals
+                WHERE a.approval_id = due_approvals.approval_id
+                RETURNING a.approval_id, a.interaction_id
                 """
             ).fetchall()
             expired_approvals += len(app_rows)
 
             inter_rows = conn.execute(
                 """
-                UPDATE orbi_app.interaction_requests
+                WITH due_interactions AS (
+                    SELECT interaction_id
+                    FROM orbi_app.interaction_requests
+                    WHERE status = 'PENDING'
+                      AND expires_at IS NOT NULL
+                      AND expires_at <= now()
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE orbi_app.interaction_requests AS i
                 SET status = 'EXPIRED',
-                    interaction_version = interaction_version + 1,
+                    interaction_version = i.interaction_version + 1,
                     updated_at = now()
-                WHERE status = 'PENDING'
-                  AND expires_at IS NOT NULL
-                  AND expires_at <= now()
-                RETURNING interaction_id
+                FROM due_interactions
+                WHERE i.interaction_id = due_interactions.interaction_id
+                RETURNING i.interaction_id
                 """
             ).fetchall()
             expired_interactions += len(inter_rows)
@@ -2680,6 +3285,51 @@ class TaskManager:
         assert row is not None
         return _row_to_outbox(row)
 
+    def _insert_deliver_interaction_outbox_once(
+        self,
+        conn: psycopg.Connection[dict[str, Any]],
+        *,
+        tenant_id: UUID,
+        task_id: UUID,
+        execution_id: UUID,
+        interaction_id: UUID,
+        payload: Mapping[str, Any],
+    ) -> OutboxEventRecord:
+        row = conn.execute(
+            f"""
+            INSERT INTO orbi_app.task_lifecycle_outbox (
+                event_id,
+                tenant_id,
+                task_id,
+                execution_id,
+                interaction_id,
+                event_type,
+                payload,
+                status
+            )
+            VALUES (%s, %s, %s, %s, %s, 'DELIVER_INTERACTION_PROMPT', %s, 'PENDING')
+            ON CONFLICT (task_id, execution_id, interaction_id)
+            WHERE event_type = 'DELIVER_INTERACTION_PROMPT' AND interaction_id IS NOT NULL
+            DO NOTHING
+            RETURNING {_OUTBOX_COLUMNS}
+            """,
+            (uuid4(), tenant_id, task_id, execution_id, interaction_id, Jsonb(dict(payload))),
+        ).fetchone()
+        if row is None:
+            row = conn.execute(
+                f"""
+                SELECT {_OUTBOX_COLUMNS}
+                FROM orbi_app.task_lifecycle_outbox
+                WHERE task_id = %s
+                  AND execution_id = %s
+                  AND interaction_id = %s
+                  AND event_type = 'DELIVER_INTERACTION_PROMPT'
+                """,
+                (task_id, execution_id, interaction_id),
+            ).fetchone()
+        assert row is not None
+        return _row_to_outbox(row)
+
     def _cancel_open_children(
         self,
         conn: psycopg.Connection[dict[str, Any]],
@@ -2721,7 +3371,11 @@ class TaskManager:
                 lease_expires_at = NULL,
                 updated_at = now()
             WHERE task_id = %s
-              AND event_type IN ('RESUME_TASK', 'SUSPENDED_WAITING_FOR_USER')
+              AND event_type IN (
+                  'RESUME_TASK',
+                  'SUSPENDED_WAITING_FOR_USER',
+                  'DELIVER_INTERACTION_PROMPT'
+              )
               AND status IN ('PENDING', 'PROCESSING')
             """,
             (task_id,),
@@ -2733,7 +3387,10 @@ class TaskManager:
         conn: psycopg.Connection[dict[str, Any]],
         *,
         task_id: UUID,
-    ) -> tuple[int, int]:
+        invalidation_reason: str = "PARENT_TASK_EXPIRED",
+        outbox_reason: str | None = None,
+        expired_interaction_id: UUID | None = None,
+    ) -> tuple[int, int, bool]:
         row = conn.execute(
             """
             UPDATE orbi_app.tasks
@@ -2745,25 +3402,38 @@ class TaskManager:
                 task_version = task_version + 1,
                 updated_at = now()
             WHERE task_id = %s
+              AND status NOT IN (
+                  'COMPLETED',
+                  'FAILED',
+                  'CANCELLED',
+                  'CANCELLED_AFTER_EXTERNAL_COMMIT',
+                  'EXPIRED'
+              )
             RETURNING tenant_id, execution_id, task_version
             """,
             (task_id,),
         ).fetchone()
-        assert row is not None
+        if row is None:
+            return 0, 0, False
         inter_c, app_c = self._cancel_open_children(
             conn,
             task_id=task_id,
-            invalidation_reason="PARENT_TASK_EXPIRED",
+            invalidation_reason=invalidation_reason,
             approval_terminal=ApprovalStatus.EXPIRED,
             interaction_terminal=InteractionStatus.EXPIRED,
         )
+        outbox_payload: dict[str, Any] = {"task_version": int(row["task_version"])}
+        if outbox_reason is not None:
+            outbox_payload["reason"] = outbox_reason
+        if expired_interaction_id is not None:
+            outbox_payload["expired_interaction_id"] = str(expired_interaction_id)
         self._insert_outbox_event(
             conn,
             tenant_id=row["tenant_id"],
             task_id=task_id,
             execution_id=row["execution_id"],
-            interaction_id=None,
+            interaction_id=expired_interaction_id,
             event_type=OutboxEventType.TASK_EXPIRED,
-            payload={"task_version": int(row["task_version"])},
+            payload=outbox_payload,
         )
-        return inter_c, app_c
+        return inter_c, app_c, True

@@ -1,7 +1,13 @@
 """MOD-04: LangGraph Agent Runtime & Provider-Independent ModelAdapter."""
 
 from orbi.modules.mod04_runtime.checkpointer import OrbiPostgresCheckpointer
-from orbi.modules.mod04_runtime.graph import AgentRuntimeState, build_agent_state_graph
+from orbi.modules.mod04_runtime.graph import (
+    INTERACTION_REQUEST_CHOICE_ACTION,
+    AgentRuntimeState,
+    build_agent_state_graph,
+    build_interaction_request_choice_tool_spec,
+    validate_and_normalize_choice_request,
+)
 from orbi.modules.mod04_runtime.memory_context import (
     AssembledMemoryContext,
     MemoryContextAssembler,
@@ -48,6 +54,7 @@ from orbi.modules.mod04_runtime.prompts import (
     PromptLoader,
     PromptLoadError,
     PromptSection,
+    build_interactive_choice_guidance_section,
     build_memory_guidance_section,
 )
 from orbi.modules.mod04_runtime.runtime import AgentRuntime
@@ -59,6 +66,7 @@ __all__ = [
     "BudgetUsage",
     "CostModel",
     "DEFAULT_CORE_SYSTEM_PROMPT_PATH",
+    "INTERACTION_REQUEST_CHOICE_ACTION",
     "LangChainChatModelAdapter",
     "LoadedPrompt",
     "MemoryContextAssembler",
@@ -90,9 +98,12 @@ __all__ = [
     "ToolSchemaSpec",
     "TurnOutcome",
     "build_agent_state_graph",
+    "build_interaction_request_choice_tool_spec",
+    "build_interactive_choice_guidance_section",
     "build_memory_guidance_section",
     "create_model_adapter",
     "resolve_cohere_api_key",
     "resolve_gemini_api_key",
     "to_provider_tool_name",
+    "validate_and_normalize_choice_request",
 ]

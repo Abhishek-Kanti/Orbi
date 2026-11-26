@@ -1151,6 +1151,7 @@ def test_aiogram_dispatcher_polling_routes_messages_to_mod01_ingress(
 
         dp = build_aiogram_dispatcher(container.telegram_ingress)
         assert dp.resolve_used_update_types() == [
+            "callback_query",
             "channel_post",
             "edited_channel_post",
             "edited_message",

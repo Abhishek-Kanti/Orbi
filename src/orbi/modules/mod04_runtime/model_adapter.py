@@ -311,7 +311,7 @@ def _build_normalized_tool_function_spec(spec: ToolSchemaSpec) -> dict[str, Any]
         schema = {"type": "object", "properties": {}}
     schema.setdefault("type", "object")
     props = dict(schema.get("properties") or {})
-    if "target_resource" not in props:
+    if spec.include_target_resource and "target_resource" not in props:
         props["target_resource"] = {
             "type": "string",
             "description": (

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 from uuid import UUID, uuid4
 
-from aiogram.types import Message, Update
+from aiogram.types import CallbackQuery, Message, Update
 
 from orbi.db.pool import DatabasePools
 from orbi.logging_config import log_context, log_event
@@ -17,17 +17,26 @@ from orbi.modules.mod01_telegram.bindings import (
     default_clock_resource_for_tenant,
     default_notes_resource_for_user,
 )
+from orbi.modules.mod01_telegram.callbacks import CallbackActionKind, decode_callback_data
 from orbi.modules.mod01_telegram.models import IngressOutcome, TelegramIngressResult
-from orbi.modules.mod03_tasks import TaskManager
+from orbi.modules.mod03_tasks import (
+    InteractionAuthorizationError,
+    InteractionNotFoundError,
+    InteractionStatus,
+    InvalidTaskStateTransitionError,
+    OptimisticLockError,
+    TaskManager,
+)
 from orbi.modules.mod09_authz import AuthorizationService
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
+from orbi.modules.mod18_delivery import ContentFormat, DeliveryService
 from orbi.tools import MEMORY_SEARCH_ID, default_memory_resource_for_user
 
 _LOGGER = logging.getLogger("orbi.mod01_telegram")
 
 
 class TelegramIngressService:
-    """Authenticates and authorizes private 1:1 Telegram updates before MOD-03 task creation."""
+    """Authenticates and authorizes private 1:1 Telegram updates before MOD-03 routing."""
 
     def __init__(
         self,
@@ -40,6 +49,9 @@ class TelegramIngressService:
         default_agent_id: str,
         instance_id: str,
         memory_tools_enabled: bool = False,
+        delivery_service: DeliveryService | None = None,
+        channel_sender: Any | None = None,
+        supports_interactive_choices: bool | None = None,
     ) -> None:
         self._pools = pools
         self._binding_repo = binding_repo
@@ -49,6 +61,23 @@ class TelegramIngressService:
         self._default_agent_id = default_agent_id
         self._instance_id = instance_id
         self._memory_tools_enabled = bool(memory_tools_enabled)
+        self._delivery_service = delivery_service
+        self._channel_sender = channel_sender
+        self._supports_interactive_choices_override = (
+            bool(supports_interactive_choices)
+            if supports_interactive_choices is not None
+            else None
+        )
+
+    def _channel_supports_interactive_choices(self) -> bool:
+        """Resolve interactive choice capability from explicit override or bound channel sender."""
+        if self._supports_interactive_choices_override is not None:
+            return self._supports_interactive_choices_override
+        return bool(getattr(self._channel_sender, "supports_interactive_choices", False))
+
+    def set_channel_sender(self, channel_sender: Any | None) -> None:
+        """Bind or update the outbound Telegram sender used for callback acks and message edits."""
+        self._channel_sender = channel_sender
 
     def handle_update(
         self,
@@ -84,7 +113,18 @@ class TelegramIngressService:
         )
         update_id_str = str(tg_update.update_id)
 
-        # 0. Reject channel posts cleanly before examining private message payload.
+        # 0. Handle inline-keyboard callback_query updates via dedicated authenticated path.
+        if tg_update.callback_query is not None:
+            return self._handle_callback_query(
+                update_id=tg_update.update_id,
+                update_id_str=update_id_str,
+                cb=tg_update.callback_query,
+                corr_id=corr_id,
+                trace_id=trace_id,
+                started=started,
+            )
+
+        # 1. Reject channel posts cleanly before examining private message payload.
         if tg_update.channel_post is not None or tg_update.edited_channel_post is not None:
             post = tg_update.channel_post or tg_update.edited_channel_post
             chat_id_str = str(post.chat.id) if post else None
@@ -393,6 +433,9 @@ class TelegramIngressService:
                     "reply_chat_id": ext_chat_id,
                     "reply_to_message_id": int(msg.message_id),
                     "external_user_id": ext_user_id,
+                    "channel_capabilities": {
+                        "supports_interactive_choices": self._channel_supports_interactive_choices(),
+                    },
                     "target_resource": notes_res,
                     "tool_target_resources": tool_target_resources,
                 },
@@ -454,11 +497,471 @@ class TelegramIngressService:
             duplicate_update=False,
         )
 
+    def _safe_answer_callback(
+        self,
+        *,
+        callback_query_id: str,
+        text: str | None = None,
+        show_alert: bool = False,
+    ) -> None:
+        sender = self._channel_sender
+        if sender is None:
+            return
+        fn = getattr(sender, "answer_callback", None)
+        if not callable(fn):
+            return
+        try:
+            fn(callback_query_id=callback_query_id, text=text, show_alert=show_alert)
+        except Exception:
+            _LOGGER.debug("Ignoring answer_callback failure", exc_info=True)
+
+    def _safe_edit_callback_message(
+        self,
+        *,
+        chat_id: str | None,
+        message_id: int | None,
+        text: str,
+        presentation: Any = None,
+    ) -> None:
+        sender = self._channel_sender
+        if sender is None or not chat_id or message_id is None:
+            return
+        fn = getattr(sender, "edit_message", None)
+        if not callable(fn):
+            return
+        try:
+            fn(
+                chat_id=chat_id,
+                message_id=int(message_id),
+                text=text,
+                presentation=presentation,
+                content_format=ContentFormat.MARKDOWN,
+            )
+        except Exception:
+            _LOGGER.debug("Ignoring safe edit_message failure", exc_info=True)
+
+    def _handle_callback_query(
+        self,
+        *,
+        update_id: int,
+        update_id_str: str,
+        cb: CallbackQuery,
+        corr_id: UUID,
+        trace_id: UUID,
+        started: float,
+    ) -> TelegramIngressResult:
+        """Authenticate and route an untrusted Telegram ``callback_query`` strictly to MOD-03."""
+        cb_id = str(cb.id)
+        cb_msg = cb.message if isinstance(cb.message, Message) else None
+        chat_type = str(cb_msg.chat.type) if cb_msg is not None else None
+        ext_chat_id = str(cb_msg.chat.id) if cb_msg is not None else None
+        msg_id = int(cb_msg.message_id) if cb_msg is not None else None
+        ext_user_id = str(cb.from_user.id) if cb.from_user is not None else None
+
+        # 1. Enforce private 1:1 chat scope and non-bot sender.
+        if cb_msg is None or chat_type != "private":
+            self._safe_answer_callback(
+                callback_query_id=cb_id,
+                text="Only private 1:1 chats are supported.",
+            )
+            return self._record_non_accepted(
+                update_id=update_id,
+                update_id_str=update_id_str,
+                outcome=IngressOutcome.REJECTED_CHAT_SCOPE,
+                external_user_id=ext_user_id,
+                external_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                reason="Callback queries are only permitted in private 1:1 chats",
+                correlation_id=corr_id,
+                trace_id=trace_id,
+                callback_query_id=cb_id,
+            )
+
+        if cb.from_user is None or cb.from_user.is_bot or ext_user_id is None:
+            self._safe_answer_callback(callback_query_id=cb_id, text="Invalid sender.")
+            return self._record_non_accepted(
+                update_id=update_id,
+                update_id_str=update_id_str,
+                outcome=IngressOutcome.REJECTED_INVALID_PAYLOAD,
+                external_user_id=ext_user_id,
+                external_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                reason="Missing or bot sender on Telegram callback_query",
+                correlation_id=corr_id,
+                trace_id=trace_id,
+                callback_query_id=cb_id,
+            )
+
+        # 2. Fast duplicate update_id check before hitting MOD-03 / OpenFGA.
+        existing = self._get_existing_ingress(update_id_str)
+        if existing is not None:
+            self._safe_answer_callback(callback_query_id=cb_id, text="Already processed.")
+            dup_trace_id = existing["task_trace_id"] or trace_id
+            return TelegramIngressResult(
+                outcome=IngressOutcome.DUPLICATE_IGNORED,
+                update_id=update_id,
+                correlation_id=corr_id,
+                trace_id=dup_trace_id,
+                external_user_id=ext_user_id,
+                external_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                task_id=existing["task_id"],
+                interaction_id=existing.get("interaction_id"),
+                callback_query_id=cb_id,
+                tenant_id=existing["tenant_id"],
+                user_id=existing["user_id"],
+                duplicate_update=True,
+                reason=f"Duplicate callback update_id {update_id} ignored",
+            )
+
+        # 3. Authenticate sender via active channel_bindings (callback_data is NEVER trusted for auth).
+        binding = self._binding_repo.get_active_binding(
+            channel="telegram",
+            external_user_id=ext_user_id,
+        )
+        if binding is None:
+            self._safe_answer_callback(callback_query_id=cb_id, text="Account not linked.")
+            return self._record_non_accepted(
+                update_id=update_id,
+                update_id_str=update_id_str,
+                outcome=IngressOutcome.REJECTED_UNBOUND,
+                external_user_id=ext_user_id,
+                external_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                reason="Telegram callback sender is not bound to an active Orbi account",
+                correlation_id=corr_id,
+                trace_id=trace_id,
+                callback_query_id=cb_id,
+            )
+
+        # 4. Parse opaque callback_data strictly within Telegram's 64-byte UTF-8 limit.
+        parsed = decode_callback_data(cb.data)
+        if parsed is None:
+            self._safe_answer_callback(callback_query_id=cb_id, text="Invalid or expired action.")
+            return self._record_non_accepted(
+                update_id=update_id,
+                update_id_str=update_id_str,
+                outcome=IngressOutcome.REJECTED_INVALID_PAYLOAD,
+                external_user_id=ext_user_id,
+                external_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                reason="Malformed or oversized Telegram callback_data",
+                tenant_id=binding.tenant_id,
+                user_id=binding.user_id,
+                correlation_id=corr_id,
+                trace_id=trace_id,
+                callback_query_id=cb_id,
+            )
+
+        # 5. Route strictly to MOD-03 (never duplicate approval or memory logic in MOD-01).
+        if parsed.kind == CallbackActionKind.PAGE:
+            assert parsed.page is not None
+            try:
+                page_res = self._task_manager.get_interaction_page(
+                    interaction_id=parsed.interaction_id,
+                    actor_user_id=binding.user_id,
+                    expected_tenant_id=binding.tenant_id,
+                    page=parsed.page,
+                    expected_interaction_version=parsed.expected_version,
+                    correlation_id=corr_id,
+                )
+            except InteractionAuthorizationError as exc:
+                self._safe_answer_callback(callback_query_id=cb_id, text="Not authorized.")
+                return self._record_non_accepted(
+                    update_id=update_id,
+                    update_id_str=update_id_str,
+                    outcome=IngressOutcome.REJECTED_UNAUTHORIZED,
+                    external_user_id=ext_user_id,
+                    external_chat_id=ext_chat_id,
+                    chat_type=chat_type,
+                    reason=str(exc),
+                    tenant_id=binding.tenant_id,
+                    user_id=binding.user_id,
+                    interaction_id=parsed.interaction_id,
+                    correlation_id=corr_id,
+                    trace_id=trace_id,
+                    callback_query_id=cb_id,
+                )
+            except (
+                InteractionNotFoundError,
+                OptimisticLockError,
+                InvalidTaskStateTransitionError,
+                ValueError,
+            ) as exc:
+                self._safe_answer_callback(
+                    callback_query_id=cb_id,
+                    text="This prompt has been updated or expired.",
+                )
+                return self._record_non_accepted(
+                    update_id=update_id,
+                    update_id_str=update_id_str,
+                    outcome=IngressOutcome.REJECTED_INVALID_PAYLOAD,
+                    external_user_id=ext_user_id,
+                    external_chat_id=ext_chat_id,
+                    chat_type=chat_type,
+                    reason=str(exc),
+                    tenant_id=binding.tenant_id,
+                    user_id=binding.user_id,
+                    interaction_id=parsed.interaction_id,
+                    correlation_id=corr_id,
+                    trace_id=trace_id,
+                    callback_query_id=cb_id,
+                )
+
+            self._record_accepted_callback_ingress(
+                update_id_str=update_id_str,
+                ext_user_id=ext_user_id,
+                ext_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                task_id=page_res.interaction.task_id,
+                interaction_id=page_res.interaction.interaction_id,
+                tenant_id=binding.tenant_id,
+                user_id=binding.user_id,
+                corr_id=corr_id,
+            )
+            if self._delivery_service is not None:
+                presentation = self._delivery_service.build_interaction_presentation(
+                    page_res.interaction,
+                    page=page_res.page,
+                )
+                self._safe_edit_callback_message(
+                    chat_id=ext_chat_id,
+                    message_id=msg_id,
+                    text=presentation.body_text,
+                    presentation=presentation,
+                )
+            self._safe_answer_callback(
+                callback_query_id=cb_id,
+                text=f"Page {page_res.page + 1} of {page_res.total_pages}",
+            )
+            return TelegramIngressResult(
+                outcome=IngressOutcome.ACCEPTED,
+                update_id=update_id,
+                correlation_id=corr_id,
+                trace_id=trace_id,
+                external_user_id=ext_user_id,
+                external_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                task_id=page_res.interaction.task_id,
+                interaction_id=page_res.interaction.interaction_id,
+                callback_query_id=cb_id,
+                tenant_id=binding.tenant_id,
+                user_id=binding.user_id,
+                duplicate_update=False,
+            )
+
+        # Action option tap (i:...)
+        assert parsed.option_id is not None
+        try:
+            submission = self._task_manager.submit_interaction_response(
+                interaction_id=parsed.interaction_id,
+                responder_user_id=binding.user_id,
+                expected_tenant_id=binding.tenant_id,
+                expected_interaction_version=parsed.expected_version,
+                selected_option_id=parsed.option_id,
+                correlation_id=corr_id,
+            )
+        except InteractionAuthorizationError as exc:
+            # Unauthorized callback NEVER mutates or edits the legitimate user's pending prompt.
+            self._safe_answer_callback(callback_query_id=cb_id, text="Not authorized.")
+            return self._record_non_accepted(
+                update_id=update_id,
+                update_id_str=update_id_str,
+                outcome=IngressOutcome.REJECTED_UNAUTHORIZED,
+                external_user_id=ext_user_id,
+                external_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                reason=str(exc),
+                tenant_id=binding.tenant_id,
+                user_id=binding.user_id,
+                interaction_id=parsed.interaction_id,
+                correlation_id=corr_id,
+                trace_id=trace_id,
+                callback_query_id=cb_id,
+            )
+        except OptimisticLockError as exc:
+            self._safe_answer_callback(
+                callback_query_id=cb_id,
+                text="This prompt has changed; please use the latest buttons.",
+            )
+            return self._record_non_accepted(
+                update_id=update_id,
+                update_id_str=update_id_str,
+                outcome=IngressOutcome.REJECTED_INVALID_PAYLOAD,
+                external_user_id=ext_user_id,
+                external_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                reason=str(exc),
+                tenant_id=binding.tenant_id,
+                user_id=binding.user_id,
+                interaction_id=parsed.interaction_id,
+                correlation_id=corr_id,
+                trace_id=trace_id,
+                callback_query_id=cb_id,
+            )
+        except InvalidTaskStateTransitionError as exc:
+            # Authorized user tapped an expired/cancelled/already-handled prompt: clear stale buttons.
+            self._safe_answer_callback(
+                callback_query_id=cb_id,
+                text="This prompt has expired or was already handled.",
+            )
+            if self._delivery_service is not None:
+                latest_inter = self._task_manager.get_interaction(parsed.interaction_id)
+                if (
+                    latest_inter is not None
+                    and latest_inter.tenant_id == binding.tenant_id
+                    and latest_inter.status != InteractionStatus.PENDING
+                ):
+                    terminal_text = self._delivery_service.render_terminal_interaction_text(
+                        latest_inter
+                    )
+                    self._safe_edit_callback_message(
+                        chat_id=ext_chat_id,
+                        message_id=msg_id,
+                        text=terminal_text,
+                        presentation=None,
+                    )
+            return self._record_non_accepted(
+                update_id=update_id,
+                update_id_str=update_id_str,
+                outcome=IngressOutcome.REJECTED_INVALID_PAYLOAD,
+                external_user_id=ext_user_id,
+                external_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                reason=str(exc),
+                tenant_id=binding.tenant_id,
+                user_id=binding.user_id,
+                interaction_id=parsed.interaction_id,
+                correlation_id=corr_id,
+                trace_id=trace_id,
+                callback_query_id=cb_id,
+            )
+        except (InteractionNotFoundError, ValueError) as exc:
+            self._safe_answer_callback(callback_query_id=cb_id, text="Invalid action.")
+            return self._record_non_accepted(
+                update_id=update_id,
+                update_id_str=update_id_str,
+                outcome=IngressOutcome.REJECTED_INVALID_PAYLOAD,
+                external_user_id=ext_user_id,
+                external_chat_id=ext_chat_id,
+                chat_type=chat_type,
+                reason=str(exc),
+                tenant_id=binding.tenant_id,
+                user_id=binding.user_id,
+                interaction_id=parsed.interaction_id,
+                correlation_id=corr_id,
+                trace_id=trace_id,
+                callback_query_id=cb_id,
+            )
+
+        self._record_accepted_callback_ingress(
+            update_id_str=update_id_str,
+            ext_user_id=ext_user_id,
+            ext_chat_id=ext_chat_id,
+            chat_type=chat_type,
+            task_id=submission.task.task_id,
+            interaction_id=submission.interaction.interaction_id,
+            tenant_id=binding.tenant_id,
+            user_id=binding.user_id,
+            corr_id=corr_id,
+        )
+        toast = "Already recorded." if submission.idempotent_replay else "Recorded."
+        self._safe_answer_callback(callback_query_id=cb_id, text=toast)
+        if self._delivery_service is not None:
+            terminal_text = self._delivery_service.render_terminal_interaction_text(
+                submission.interaction
+            )
+            self._safe_edit_callback_message(
+                chat_id=ext_chat_id,
+                message_id=msg_id,
+                text=terminal_text,
+                presentation=None,
+            )
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "telegram.callback.accepted",
+            "Routed Telegram callback_query to MOD-03 interaction response",
+            module="MOD-01",
+            task_id=submission.task.task_id,
+            trace_id=submission.task.trace_id,
+            correlation_id=corr_id,
+            duration_ms=(time.monotonic() - started) * 1000.0,
+            metadata={
+                "update_id": update_id,
+                "interaction_id": str(submission.interaction.interaction_id),
+                "selected_option_id": parsed.option_id,
+                "idempotent_replay": submission.idempotent_replay,
+            },
+        )
+        return TelegramIngressResult(
+            outcome=IngressOutcome.ACCEPTED,
+            update_id=update_id,
+            correlation_id=corr_id,
+            trace_id=submission.task.trace_id,
+            external_user_id=ext_user_id,
+            external_chat_id=ext_chat_id,
+            chat_type=chat_type,
+            task_id=submission.task.task_id,
+            interaction_id=submission.interaction.interaction_id,
+            callback_query_id=cb_id,
+            tenant_id=binding.tenant_id,
+            user_id=binding.user_id,
+            duplicate_update=False,
+        )
+
+    def _record_accepted_callback_ingress(
+        self,
+        *,
+        update_id_str: str,
+        ext_user_id: str,
+        ext_chat_id: str | None,
+        chat_type: str | None,
+        task_id: UUID,
+        interaction_id: UUID,
+        tenant_id: UUID,
+        user_id: UUID,
+        corr_id: UUID,
+    ) -> None:
+        with self._pools.app_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO orbi_app.channel_ingress_events (
+                    ingress_event_id,
+                    channel,
+                    external_update_id,
+                    external_user_id,
+                    external_chat_id,
+                    chat_type,
+                    outcome,
+                    task_id,
+                    interaction_id,
+                    tenant_id,
+                    user_id,
+                    correlation_id
+                )
+                VALUES (%s, 'telegram', %s, %s, %s, %s, 'ACCEPTED', %s, %s, %s, %s, %s)
+                ON CONFLICT (channel, external_update_id) DO NOTHING
+                """,
+                (
+                    uuid4(),
+                    update_id_str,
+                    ext_user_id,
+                    ext_chat_id,
+                    chat_type,
+                    task_id,
+                    interaction_id,
+                    tenant_id,
+                    user_id,
+                    corr_id,
+                ),
+            )
+
     def _get_existing_ingress(self, update_id_str: str) -> Mapping[str, Any] | None:
         with self._pools.app_connection() as conn:
             return conn.execute(
                 """
-                SELECT e.outcome, e.task_id, e.tenant_id, e.user_id, t.trace_id AS task_trace_id
+                SELECT e.outcome, e.task_id, e.interaction_id, e.tenant_id, e.user_id, t.trace_id AS task_trace_id
                 FROM orbi_app.channel_ingress_events e
                 LEFT JOIN orbi_app.tasks t ON t.task_id = e.task_id
                 WHERE e.channel = 'telegram' AND e.external_update_id = %s
@@ -480,6 +983,8 @@ class TelegramIngressService:
         trace_id: UUID,
         tenant_id: UUID | None = None,
         user_id: UUID | None = None,
+        interaction_id: UUID | None = None,
+        callback_query_id: str | None = None,
     ) -> TelegramIngressResult:
         with self._pools.app_connection() as conn:
             inserted = conn.execute(
@@ -492,11 +997,12 @@ class TelegramIngressService:
                     external_chat_id,
                     chat_type,
                     outcome,
+                    interaction_id,
                     tenant_id,
                     user_id,
                     correlation_id
                 )
-                VALUES (%s, 'telegram', %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, 'telegram', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (channel, external_update_id) DO NOTHING
                 RETURNING ingress_event_id
                 """,
@@ -507,6 +1013,7 @@ class TelegramIngressService:
                     external_chat_id,
                     chat_type,
                     outcome.value,
+                    interaction_id,
                     tenant_id,
                     user_id,
                     correlation_id,
@@ -522,6 +1029,8 @@ class TelegramIngressService:
                 external_user_id=external_user_id,
                 external_chat_id=external_chat_id,
                 chat_type=chat_type,
+                interaction_id=interaction_id,
+                callback_query_id=callback_query_id,
                 tenant_id=tenant_id,
                 user_id=user_id,
                 duplicate_update=True,
@@ -531,6 +1040,7 @@ class TelegramIngressService:
         self._audit_service.record_event(
             correlation_id=correlation_id,
             tenant_id=tenant_id,
+            interaction_id=interaction_id,
             event_type=f"telegram.ingress.{outcome.value.lower()}",
             actor=(
                 f"user:{user_id}"
@@ -543,6 +1053,7 @@ class TelegramIngressService:
                 "external_user_id": external_user_id,
                 "external_chat_id": external_chat_id,
                 "chat_type": chat_type,
+                "callback_query_id": callback_query_id,
                 "reason": reason,
             },
         )
@@ -558,6 +1069,7 @@ class TelegramIngressService:
                 "update_id": update_id,
                 "outcome": outcome.value,
                 "chat_type": chat_type,
+                "interaction_id": str(interaction_id) if interaction_id else None,
                 "reason": reason,
             },
         )
@@ -569,6 +1081,8 @@ class TelegramIngressService:
             external_user_id=external_user_id,
             external_chat_id=external_chat_id,
             chat_type=chat_type,
+            interaction_id=interaction_id,
+            callback_query_id=callback_query_id,
             tenant_id=tenant_id,
             user_id=user_id,
             duplicate_update=False,

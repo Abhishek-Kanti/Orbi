@@ -57,6 +57,8 @@ class TelegramIngressResult:
     external_chat_id: str | None = None
     chat_type: str | None = None
     task_id: UUID | None = None
+    interaction_id: UUID | None = None
+    callback_query_id: str | None = None
     tenant_id: UUID | None = None
     user_id: UUID | None = None
     duplicate_update: bool = False

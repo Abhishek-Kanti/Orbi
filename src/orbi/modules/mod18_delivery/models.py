@@ -1,4 +1,4 @@
-"""MOD-18: Result & Delivery Manager domain models and channel sender protocol."""
+"""MOD-18: Result & Delivery Manager domain models, presentation contracts, and sender protocol."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
+
+from orbi.modules.mod03_tasks.contracts import PresentationKind
 
 
 class DeliveryStatus(StrEnum):
@@ -17,6 +19,48 @@ class DeliveryStatus(StrEnum):
     SENT = "SENT"
     UNKNOWN_OUTCOME = "UNKNOWN_OUTCOME"
     FAILED = "FAILED"
+
+
+class ContentFormat(StrEnum):
+    """Channel-independent content format hint supplied by MOD-18 to channel adapters."""
+
+    PLAIN_TEXT = "plain_text"
+    MARKDOWN = "markdown"
+
+
+@dataclass(frozen=True)
+class InteractionButton:
+    """Channel-independent action option rendered by a channel adapter (e.g., inline keyboard)."""
+
+    option_id: str
+    label: str
+    style: str = "secondary"
+
+
+@dataclass(frozen=True)
+class PaginationControls:
+    """Channel-independent pagination metadata derived from MOD-03's authoritative options."""
+
+    page: int
+    total_pages: int
+    page_size: int
+    total_options: int
+    has_prev: bool
+    has_next: bool
+
+
+@dataclass(frozen=True)
+class InteractionPresentation:
+    """Channel-independent interactive prompt presentation owned by MOD-18."""
+
+    interaction_id: UUID
+    interaction_version: int
+    presentation_kind: PresentationKind
+    body_text: str
+    buttons: tuple[InteractionButton, ...] = ()
+    pagination: PaginationControls | None = None
+    expires_at: datetime | None = None
+    content_format: ContentFormat = ContentFormat.MARKDOWN
 
 
 @dataclass(frozen=True)
@@ -39,6 +83,7 @@ class DeliveryReceipt:
     sent_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    interaction_id: UUID | None = None
     trace_id: UUID | None = None
     correlation_id: UUID | None = None
 
@@ -78,6 +123,8 @@ class ChannelSenderPort(Protocol):
         chat_id: str,
         text: str,
         reply_to_message_id: int | None = None,
+        presentation: InteractionPresentation | None = None,
+        content_format: ContentFormat = ContentFormat.MARKDOWN,
     ) -> str:
         """Send rendered message and return channel-specific message identifier."""
         ...

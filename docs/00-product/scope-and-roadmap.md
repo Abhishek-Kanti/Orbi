@@ -1,10 +1,10 @@
 # Orbi — Scope, Evaluation Spikes & Delivery Roadmap
 
 - **Document ID**: `DOC-PRD-003`
-- **Revision**: `1.4` *(Updated with Centralized HITL Interaction Evaluation `HITL-EVAL-01`–`26` & Crash-Recovery / Receipt Reconciliation Refinements)*
+- **Revision**: `1.7` *(Updated with `M7` Stage 1 & `MOD-04` Structured Conversational Choice Integration Closure [`0011_interactive_hitl`])*
 - **Phase**: `00-Product`
-- **Status**: `Draft - For Review`
-- **Last Updated**: `2026-11-17`
+- **Status**: `Active - Implementation Tracking`
+- **Last Updated**: `2026-11-27`
 
 ---
 
@@ -93,6 +93,18 @@
   3. Verify `PermissionEnvelope` breach rejection (requiring renewed approval on scope/budget/frequency expansion), `SCRIPT` target lockout prior to `EVAL-06`, cycle/`max_trigger_depth`/circuit-breaker (`PAUSED_SAFETY_TRIP`) safety, 3-point OpenFGA checks, cooperative/Gateway cancellation race honesty, 6-step `DELETE` ordering, and automation cancellation while awaiting HITL (`AUTO-EVAL-08`–`12`).
   4. Confirm clean domain package boundaries (`AutomationPlatformPort` / `orbi_automation`) reusable outside Orbi without LangGraph imports.
 - **Exit Criteria**: Prototype trigger/condition evaluator benchmark + `AUTO-EVAL-01`–`12` lifecycle/cancellation/leakage test report + quota/DSL defaults (`OQ-15`–`OQ-17`).
+- **Validation Status (`2026-11-19`) — `CONDITIONAL PASS` (Core Reliability Sub-Spike)**: Isolated PostgreSQL 16 prototype ([EVAL-08-REPORT.md](file:///f:/Projects/Orbi/evals/eval-08-automation-idempotency/EVAL-08-REPORT.md), `9/9` pytest passing) validated RFC 8785 JCS idempotency keys, atomic `UNIQUE` claim enforcement, `schedule_version`/`generation`/`task_version` fencing, two-phase crash recovery, rising-edge condition state transitions, and `MOD-17`/`MOD-08` receipt separation. Redis transport, live OpenFGA 3-point checks, cron/DST/misfire scheduling, loop circuit-breaker quotas (`OQ-15`), condition DSL (`OQ-16`), and Phabric packaging (`OQ-17`) remain open prior to `MOD-17` production implementation.
+
+---
+
+## 2A. Implementation Progress Ledger (`v0.1` -> `v0.2`)
+
+| Track / Milestone | Status | Scope Delivered / Planned | Reference |
+| :--- | :---: | :--- | :--- |
+| **`M0`–`M5` (`v0.1` Core Spine)** | **`Closed`** | PostgreSQL + OpenFGA spine, `MOD-01` Telegram 1:1 polling/webhook ingress, `MOD-03` Task Manager + `HumanInteractionManager` + `ADR-004` approval storage, `MOD-04` LangGraph runtime & provider-independent model adapters, `MOD-06`/`MOD-07` registries, `MOD-08` Gateway + receipts, `MOD-09` OpenFGA model & enforcement, `MOD-15` append-only audit, `MOD-18` reliable delivery. (`SENSITIVE_WRITE`/`IRREVERSIBLE` hard-blocked until `v0.2` approval UI.) | Migrations `0001`–`0006`; commit `5827641` |
+| **`M6.1`–`M6.4` (`MOD-10` Memory Foundation, Resolution, Hybrid Retrieval & Runtime)** | **`Closed`** | Bitemporal `orbi_memory` catalog, 5-outcome `MemoryResolutionEngine` + quarantine/clarification & 9-step deletion/tombstones, `pgvector` embeddings + 4-branch `HybridMemoryRetriever` + RRF + 4-branch pre-fusion tombstone/OpenFGA gate, `MemoryContextAssembler`, opt-in live `memory.search` in Telegram (`memory.remember`/`memory.forget` withheld pending interactive HITL). | Migrations `0007`–`0009`; commit `5827641` |
+| **`M6.5` (Automatic Post-Turn Memory Extraction)** | **`Closed`** | `TrustTier.USER_INFERRED`, `EntityResolver` (stable vs. time-varying vs. contextual attributes + `DISAMBIGUATE_ENTITY`), `ModelMemoryExtractor` (reusing `ModelAdapterPort`) + `DeterministicRuleExtractor`, verbatim evidence grounding, Tier-A pre-scrubbing, Tier-B pre-model skip + one-way escalation, `<= 24h` immutable-TTL DB-scrubbed snapshots, atomic `MOD-03` `MEMORY_EXTRACTION_REQUESTED` outbox + `MemoryExtractionWorker`. (`153 passed, 4 skipped, 0 failed`.) | Migration `0010`; commit `5827641`; [M6.5-post-turn-memory-extraction.md](file:///f:/Projects/Orbi/docs/05-milestones/M6.5-post-turn-memory-extraction.md) |
+| **`M7` (`v0.2` Option A — Interactive Telegram HITL, Memory Curation & Action-Bound Approvals)** | **`In Progress (Stage 1 & MOD-04 Choice Closed)`** | **Stage 1 (`Closed`)**: Reusable interactive Telegram UI (`MOD-03`, `MOD-18`, `MOD-01`) + Markdown-to-Telegram-HTML formatter & chunking (`KB-01`/`KB-02`/`FMT-01`–`FMT-06` passed). **`MOD-04` Structured Conversational Choice Integration (`Closed`, `2026-11-27`)**: LLM-initiated `interaction.request_choice` control action (no Jev/classifier), channel capability gating (`supports_interactive_choices`), fail-closed mixed-tool safety, paired `ModelRole.TOOL` resume, atomic/concurrent expiry cascade & UI cleanup (`153 passed, 4 skipped, 0 failed` across `M0`–`M7`; live Telegram choice, list, comparison, and 7-option pagination passed; sensitive/irreversible `APPROVAL` workflow remains locked & unvalidated). **Stage 2 (`Planned`, not started)**: Async memory curation, entity disambiguation, `MEMORY_CLARIFICATION_DECIDED` reconciliation, controlled activation of `memory.remember`/`memory.forget`. **Stage 3 (`Planned`)**: Lock `OQ-08` approval TTL policy, Approve/Reject callbacks over `ADR-004`/`MOD-03`/`MOD-08`, opt-in `v0.2` sensitive-write unlock. **Stage 4 (`Planned`)**: Full E2E security, recovery & regression verification. | Migration `0011`; [M7-interactive-telegram-hitl.md](file:///f:/Projects/Orbi/docs/05-milestones/M7-interactive-telegram-hitl.md); prerequisite before `MOD-17` production scheduling and `MOD-02` Web Dashboard |
 
 ---
 

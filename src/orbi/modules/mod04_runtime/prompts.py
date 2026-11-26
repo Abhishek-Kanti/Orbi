@@ -200,3 +200,28 @@ def build_memory_guidance_section(*, has_memory_search: bool) -> PromptSection |
             "- Never invent memory records or perform automatic background memory writes."
         ),
     )
+
+
+def build_interactive_choice_guidance_section(
+    *,
+    supports_interactive_choices: bool,
+) -> PromptSection | None:
+    """Build conditional runtime guidance for structured user choice prompts."""
+    if not supports_interactive_choices:
+        return None
+    return PromptSection(
+        title="Interactive Choice Guidance",
+        content=(
+            "- Call interaction.request_choice ONLY when the user explicitly asks to choose, "
+            "pick, or select from options interactively, OR when completing the active request "
+            "genuinely requires the user to select one concrete option from 2 to 20 bounded choices.\n"
+            "- NEVER call interaction.request_choice for ordinary informational lists, "
+            "recommendations, examples, comparisons, summaries, or open-ended questions—respond "
+            "with normal formatted text instead.\n"
+            "- NEVER use interaction.request_choice to request approval for sensitive or "
+            "irreversible actions; approvals are enforced separately by the runtime.\n"
+            "- Do not combine interaction.request_choice with write, sensitive, or side-effecting "
+            "tool calls in the same step; gather read-only information first or sequence actions "
+            "in separate steps."
+        ),
+    )

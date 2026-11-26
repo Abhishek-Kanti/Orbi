@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -12,17 +14,30 @@ from uuid import UUID, uuid4
 from orbi.db.pool import DatabasePools
 from orbi.logging_config import log_context, log_event
 from orbi.modules.mod03_tasks import (
+    InteractionRecord,
+    InteractionStatus,
+    InteractionType,
     OutboxEventRecord,
     OutboxEventType,
+    PresentationKind,
     TaskManager,
     TaskRecord,
 )
-from orbi.modules.mod15_audit import AuditOutcome, AuditService, sanitize_user_error_message
+from orbi.modules.mod15_audit import (
+    AuditOutcome,
+    AuditService,
+    sanitize_user_error_message,
+    sanitize_user_message,
+)
 from orbi.modules.mod18_delivery.models import (
     ChannelDeliveryError,
     ChannelSenderPort,
+    ContentFormat,
     DeliveryReceipt,
     DeliveryStatus,
+    InteractionButton,
+    InteractionPresentation,
+    PaginationControls,
 )
 
 _LOGGER = logging.getLogger("orbi.mod18_delivery")
@@ -31,6 +46,7 @@ _DELIVERY_COLUMNS = """
     delivery_id,
     outbox_event_id,
     task_id,
+    interaction_id,
     tenant_id,
     user_id,
     channel,
@@ -48,11 +64,19 @@ _DELIVERY_COLUMNS = """
 
 _TERMINAL_DELIVERY_EVENTS: tuple[OutboxEventType, ...] = (
     OutboxEventType.SUSPENDED_WAITING_FOR_USER,
+    OutboxEventType.DELIVER_INTERACTION_PROMPT,
     OutboxEventType.TASK_COMPLETED,
     OutboxEventType.TASK_FAILED,
     OutboxEventType.TASK_CANCELLED,
     OutboxEventType.TASK_EXPIRED,
 )
+_INTERACTION_DELIVERY_EVENTS: frozenset[OutboxEventType] = frozenset(
+    {
+        OutboxEventType.SUSPENDED_WAITING_FOR_USER,
+        OutboxEventType.DELIVER_INTERACTION_PROMPT,
+    }
+)
+_DEFAULT_PAGE_SIZE = 5
 
 
 def _row_to_receipt(row: Mapping[str, Any]) -> DeliveryReceipt:
@@ -60,6 +84,7 @@ def _row_to_receipt(row: Mapping[str, Any]) -> DeliveryReceipt:
         delivery_id=row["delivery_id"],
         outbox_event_id=row["outbox_event_id"],
         task_id=row["task_id"],
+        interaction_id=row.get("interaction_id"),
         tenant_id=row["tenant_id"],
         user_id=row["user_id"],
         channel=row["channel"],
@@ -74,6 +99,34 @@ def _row_to_receipt(row: Mapping[str, Any]) -> DeliveryReceipt:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
+
+
+def _invoke_sender_send_message(
+    sender: ChannelSenderPort,
+    *,
+    chat_id: str,
+    text: str,
+    reply_to_message_id: int | None,
+    presentation: InteractionPresentation | None,
+    content_format: ContentFormat,
+) -> str:
+    """Call ``sender.send_message`` while remaining backward-compatible with 3-arg test doubles."""
+    kwargs: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+        "reply_to_message_id": reply_to_message_id,
+    }
+    try:
+        sig = inspect.signature(sender.send_message)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw or "presentation" in params:
+            kwargs["presentation"] = presentation
+        if has_var_kw or "content_format" in params:
+            kwargs["content_format"] = content_format
+    except (TypeError, ValueError):
+        pass
+    return sender.send_message(**kwargs)
 
 
 class DeliveryService:
@@ -136,43 +189,192 @@ class DeliveryService:
             ).fetchall()
             return [_row_to_receipt(r) for r in rows]
 
+    def get_latest_receipt_for_interaction(
+        self,
+        interaction_id: UUID,
+        *,
+        channel: str = "telegram",
+    ) -> DeliveryReceipt | None:
+        """Fetch the most recent delivery receipt linked to ``interaction_id``."""
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                f"""
+                SELECT {_DELIVERY_COLUMNS}
+                FROM orbi_app.delivery_receipts
+                WHERE interaction_id = %s AND channel = %s
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (interaction_id, channel),
+            ).fetchone()
+            return _row_to_receipt(row) if row is not None else None
+
+    def build_interaction_presentation(
+        self,
+        interaction: InteractionRecord,
+        *,
+        page: int = 0,
+    ) -> InteractionPresentation:
+        """Build channel-independent presentation metadata from MOD-03's authoritative interaction."""
+        payload = interaction.prompt_payload if isinstance(interaction.prompt_payload, Mapping) else {}
+        raw_kind = payload.get("presentation_kind")
+        if raw_kind is not None:
+            try:
+                presentation_kind = PresentationKind(str(raw_kind))
+            except ValueError:
+                presentation_kind = PresentationKind.CLARIFICATION
+        elif interaction.interaction_type == InteractionType.APPROVAL:
+            presentation_kind = PresentationKind.APPROVAL
+        else:
+            presentation_kind = PresentationKind.CLARIFICATION
+
+        raw_options = payload.get("options")
+        all_buttons: list[InteractionButton] = []
+        if isinstance(raw_options, list):
+            for idx, opt in enumerate(raw_options):
+                if isinstance(opt, Mapping):
+                    opt_id = str(opt.get("option_id") or f"o{idx}").strip()
+                    label = str(
+                        opt.get("label")
+                        or opt.get("action")
+                        or opt.get("decision")
+                        or opt_id
+                    ).strip()
+                    style = str(opt.get("style") or "secondary").strip()
+                else:
+                    opt_id = f"o{idx}"
+                    label = str(opt).strip()
+                    style = "secondary"
+                if opt_id and label:
+                    all_buttons.append(
+                        InteractionButton(option_id=opt_id, label=label[:64], style=style)
+                    )
+        elif interaction.interaction_type == InteractionType.APPROVAL:
+            all_buttons = [
+                InteractionButton(option_id="approve", label="Approve", style="primary"),
+                InteractionButton(option_id="reject", label="Reject", style="danger"),
+            ]
+
+        raw_ps = payload.get("page_size")
+        page_size = (
+            int(raw_ps)
+            if isinstance(raw_ps, int) and not isinstance(raw_ps, bool) and raw_ps >= 1
+            else _DEFAULT_PAGE_SIZE
+        )
+        total_options = len(all_buttons)
+        total_pages = max(1, math.ceil(total_options / page_size)) if total_options else 1
+        safe_page = max(0, min(int(page), total_pages - 1))
+        start = safe_page * page_size
+        page_buttons = tuple(all_buttons[start : start + page_size])
+
+        pagination: PaginationControls | None = None
+        if total_pages > 1 or presentation_kind == PresentationKind.PAGINATION:
+            pagination = PaginationControls(
+                page=safe_page,
+                total_pages=total_pages,
+                page_size=page_size,
+                total_options=total_options,
+                has_prev=safe_page > 0,
+                has_next=safe_page + 1 < total_pages,
+            )
+
+        title = str(payload.get("title") or "").strip()
+        prompt_text = str(
+            payload.get("prompt")
+            or payload.get("question")
+            or ""
+        ).strip()
+        sections: list[str] = []
+        if title:
+            sections.append(f"**{title}**")
+        if prompt_text:
+            sections.append(prompt_text)
+        if page_buttons and total_pages > 1:
+            sections.append(f"_Page {safe_page + 1} of {total_pages}_")
+        raw_body = "\n\n".join(sections).strip() or "Input required to continue."
+        safe_body = sanitize_user_message(
+            raw_body,
+            extra_secrets=self._extra_secrets,
+            max_length=3800,
+        )
+        return InteractionPresentation(
+            interaction_id=interaction.interaction_id,
+            interaction_version=interaction.interaction_version,
+            presentation_kind=presentation_kind,
+            body_text=safe_body,
+            buttons=page_buttons,
+            pagination=pagination,
+            expires_at=interaction.expires_at,
+            content_format=ContentFormat.MARKDOWN,
+        )
+
+    def render_terminal_interaction_text(
+        self,
+        interaction: InteractionRecord,
+        *,
+        status_note: str | None = None,
+    ) -> str:
+        """Format sanitized post-resolution/expiry/cancellation text for safe message editing."""
+        payload = interaction.prompt_payload if isinstance(interaction.prompt_payload, Mapping) else {}
+        title = str(payload.get("title") or "").strip()
+        prompt_text = str(payload.get("prompt") or payload.get("question") or "").strip()
+
+        selected_label: str | None = None
+        if interaction.status == InteractionStatus.RESPONDED and isinstance(
+            interaction.response_payload, Mapping
+        ):
+            sel_id = interaction.response_payload.get("selected_option_id")
+            raw_options = payload.get("options")
+            if sel_id is not None and isinstance(raw_options, list):
+                for idx, opt in enumerate(raw_options):
+                    if isinstance(opt, Mapping):
+                        oid = str(opt.get("option_id") or f"o{idx}").strip()
+                        if oid == str(sel_id):
+                            selected_label = str(opt.get("label") or oid).strip()
+                            break
+            if selected_label is None and interaction.response_payload.get("decision") is not None:
+                selected_label = str(interaction.response_payload["decision"])
+
+        if status_note:
+            status_line = status_note.strip()
+        elif interaction.status == InteractionStatus.RESPONDED:
+            status_line = (
+                f"Recorded: {selected_label}" if selected_label else "Response recorded."
+            )
+        elif interaction.status == InteractionStatus.EXPIRED:
+            status_line = "Expired."
+        elif interaction.status == InteractionStatus.CANCELLED:
+            status_line = "Cancelled."
+        else:
+            status_line = f"Status: {interaction.status.value}"
+
+        sections: list[str] = []
+        if title:
+            sections.append(f"**{title}**")
+        if prompt_text:
+            sections.append(prompt_text)
+        sections.append(f"**{status_line}**")
+        return sanitize_user_message(
+            "\n\n".join(sections).strip(),
+            extra_secrets=self._extra_secrets,
+            max_length=3800,
+        )
+
     def render_task_outcome_text(
         self,
         task: TaskRecord,
         event: OutboxEventRecord,
     ) -> str:
         """Format a sanitized, user-safe text summary for task outcomes and user clarifications."""
-        if event.event_type == OutboxEventType.SUSPENDED_WAITING_FOR_USER:
+        if event.event_type in _INTERACTION_DELIVERY_EVENTS:
             interaction = (
                 self._task_manager.get_interaction(event.interaction_id)
                 if event.interaction_id is not None
                 else None
             )
-            lines: list[str] = []
-            if interaction is not None and isinstance(interaction.prompt_payload, Mapping):
-                prompt_text = str(
-                    interaction.prompt_payload.get("prompt")
-                    or interaction.prompt_payload.get("question")
-                    or ""
-                ).strip()
-                if prompt_text:
-                    lines.append(prompt_text)
-                options = interaction.prompt_payload.get("options")
-                if isinstance(options, list) and options:
-                    lines.append("Options:")
-                    for idx, opt in enumerate(options, start=1):
-                        if isinstance(opt, Mapping):
-                            label = str(opt.get("label") or opt.get("action") or opt.get("id") or "").strip()
-                        else:
-                            label = str(opt).strip()
-                        if label:
-                            lines.append(f"{idx}. {label}")
-            raw_prompt = "\n".join(lines).strip() or "Input required to continue your request."
-            return sanitize_user_error_message(
-                raw_prompt,
-                extra_secrets=self._extra_secrets,
-                max_length=3800,
-            )
+            if interaction is not None:
+                return self.build_interaction_presentation(interaction, page=0).body_text
+            return "Input required to continue your request."
 
         if event.event_type == OutboxEventType.TASK_COMPLETED:
             raw_answer = ""
@@ -180,10 +382,10 @@ class DeliveryService:
                 raw_answer = str(task.result_payload.get("final_answer") or "").strip()
             if not raw_answer:
                 return "Done."
-            return sanitize_user_error_message(
+            return sanitize_user_message(
                 raw_answer,
                 extra_secrets=self._extra_secrets,
-                max_length=3800,
+                max_length=24000,
             )
 
         if event.event_type == OutboxEventType.TASK_FAILED:
@@ -201,6 +403,8 @@ class DeliveryService:
             return "Task was cancelled."
 
         if event.event_type == OutboxEventType.TASK_EXPIRED:
+            if event.payload.get("reason") == "INTERACTION_EXPIRED":
+                return "This choice expired before a selection was made."
             return "Task expired before completion."
 
         return f"Task status update: {task.status.value}"
@@ -263,10 +467,26 @@ class DeliveryService:
             )
             return None
 
-        rendered_text = self.render_task_outcome_text(task, event)
+        presentation: InteractionPresentation | None = None
+        if event.event_type in _INTERACTION_DELIVERY_EVENTS and event.interaction_id is not None:
+            interaction = self._task_manager.get_interaction(event.interaction_id)
+            if interaction is None or interaction.status != InteractionStatus.PENDING:
+                # Stale/already-resolved/expired/cancelled interaction: ack cleanly without sending.
+                self._task_manager.ack_delivery_event(
+                    consumer_name=consumer_name,
+                    event_id=event.event_id,
+                    worker_id=worker_id,
+                )
+                return None
+            presentation = self.build_interaction_presentation(interaction, page=0)
+            rendered_text = presentation.body_text
+        else:
+            rendered_text = self.render_task_outcome_text(task, event)
+
         receipt = self._get_or_create_receipt(
             outbox_event_id=event.event_id,
             task_id=task.task_id,
+            interaction_id=event.interaction_id,
             tenant_id=task.tenant_id,
             user_id=task.owner_user_id,
             channel=reply_channel,
@@ -340,7 +560,26 @@ class DeliveryService:
             )
 
         reply_to_raw = task.input_payload.get("reply_to_message_id")
-        reply_to_id = int(reply_to_raw) if isinstance(reply_to_raw, int) else None
+        reply_to_id = (
+            None
+            if event.event_type == OutboxEventType.DELIVER_INTERACTION_PROMPT
+            else (int(reply_to_raw) if isinstance(reply_to_raw, int) else None)
+        )
+
+        # Best-effort idempotent UI reconciliation: if an active interaction expired, clear
+        # any previously delivered inline keyboard buttons before sending the expiry notice.
+        if event.event_type == OutboxEventType.TASK_EXPIRED:
+            expired_iid_raw = event.payload.get("expired_interaction_id") or (
+                str(event.interaction_id) if event.interaction_id is not None else None
+            )
+            if expired_iid_raw:
+                self._best_effort_clear_expired_interaction_ui(
+                    sender=sender,
+                    expired_interaction_id_raw=str(expired_iid_raw),
+                    channel=reply_channel,
+                    chat_id=reply_chat_id,
+                    exclude_delivery_id=receipt.delivery_id,
+                )
 
         # Step 1 (Write-Ahead): Persist DISPATCHING and increment attempt_count BEFORE
         # calling the non-idempotent external channel API.
@@ -348,10 +587,17 @@ class DeliveryService:
 
         # Step 2 (External Side Effect): Call channel send_message.
         try:
-            external_message_id = sender.send_message(
+            external_message_id = _invoke_sender_send_message(
+                sender,
                 chat_id=reply_chat_id,
                 text=receipt.rendered_text,
                 reply_to_message_id=reply_to_id,
+                presentation=presentation,
+                content_format=(
+                    presentation.content_format
+                    if presentation is not None
+                    else ContentFormat.MARKDOWN
+                ),
             )
         except ChannelDeliveryError as exc:
             if exc.ambiguous_outcome:
@@ -451,6 +697,63 @@ class DeliveryService:
         )
         return sent_receipt
 
+    def _best_effort_clear_expired_interaction_ui(
+        self,
+        *,
+        sender: ChannelSenderPort,
+        expired_interaction_id_raw: str,
+        channel: str,
+        chat_id: str,
+        exclude_delivery_id: UUID | None = None,
+    ) -> None:
+        """Proactively remove stale inline buttons on an expired prompt without blocking delivery."""
+        edit_fn = getattr(sender, "edit_message", None)
+        if not callable(edit_fn):
+            return
+        try:
+            expired_iid = UUID(expired_interaction_id_raw)
+        except ValueError:
+            return
+        try:
+            interaction = self._task_manager.get_interaction(expired_iid)
+            if interaction is None:
+                return
+            with self._pools.app_connection() as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT {_DELIVERY_COLUMNS}
+                    FROM orbi_app.delivery_receipts
+                    WHERE interaction_id = %s
+                      AND channel = %s
+                      AND status = 'SENT'
+                      AND external_message_id IS NOT NULL
+                      AND (%s::uuid IS NULL OR delivery_id <> %s::uuid)
+                    ORDER BY sent_at DESC NULLS LAST, created_at DESC
+                    LIMIT 1
+                    """,
+                    (expired_iid, channel, exclude_delivery_id, exclude_delivery_id),
+                ).fetchone()
+            if row is None:
+                return
+            prior_receipt = _row_to_receipt(row)
+            if not prior_receipt.external_message_id:
+                return
+            msg_id = int(prior_receipt.external_message_id)
+            terminal_text = self.render_terminal_interaction_text(interaction)
+            edit_fn(
+                chat_id=chat_id,
+                message_id=msg_id,
+                text=terminal_text,
+                presentation=None,
+                content_format=ContentFormat.MARKDOWN,
+            )
+        except Exception:
+            _LOGGER.debug(
+                "Ignoring best-effort expired interaction UI cleanup error for %s",
+                expired_interaction_id_raw,
+                exc_info=True,
+            )
+
     def _mark_dispatching(self, delivery_id: UUID) -> DeliveryReceipt:
         """Commit write-ahead ``DISPATCHING`` state before invoking external ``send_message``."""
         with self._pools.app_connection() as conn:
@@ -548,6 +851,7 @@ class DeliveryService:
         *,
         outbox_event_id: UUID,
         task_id: UUID,
+        interaction_id: UUID | None = None,
         tenant_id: UUID,
         user_id: UUID,
         channel: str,
@@ -561,6 +865,7 @@ class DeliveryService:
                     delivery_id,
                     outbox_event_id,
                     task_id,
+                    interaction_id,
                     tenant_id,
                     user_id,
                     channel,
@@ -569,15 +874,20 @@ class DeliveryService:
                     attempt_count,
                     rendered_text
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING', 0, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', 0, %s)
                 ON CONFLICT (outbox_event_id, channel) DO UPDATE
-                    SET updated_at = now()
+                    SET interaction_id = COALESCE(
+                            orbi_app.delivery_receipts.interaction_id,
+                            EXCLUDED.interaction_id
+                        ),
+                        updated_at = now()
                 RETURNING {_DELIVERY_COLUMNS}
                 """,
                 (
                     uuid4(),
                     outbox_event_id,
                     task_id,
+                    interaction_id,
                     tenant_id,
                     user_id,
                     channel,

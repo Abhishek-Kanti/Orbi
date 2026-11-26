@@ -183,6 +183,30 @@ def redact_audit_details(value: Any, *, max_string_len: int = 4096) -> Any:
     return _redact_string(str(value), max_string_len=max_string_len)
 
 
+def sanitize_user_message(
+    message: str,
+    *,
+    extra_secrets: Sequence[str] = (),
+    max_length: int = 24000,
+) -> str:
+    """Redact credentials while preserving Markdown structure, newlines, indentation, and code blocks."""
+    if max_length <= 0:
+        raise ValueError("max_length must be > 0")
+    cleaned = str(message).replace("\r\n", "\n").replace("\r", "\n")
+    for secret in extra_secrets:
+        if isinstance(secret, str):
+            stripped = secret.strip()
+            if stripped:
+                cleaned = cleaned.replace(stripped, REDACTED)
+    for pattern, replacement in _STRING_SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    # Trim leading/trailing blank lines only; preserve internal newlines, paragraph breaks, and indentation.
+    cleaned = cleaned.strip("\n")
+    if len(cleaned) > max_length:
+        return f"{cleaned[: max(1, max_length - 3)].rstrip()}..."
+    return cleaned
+
+
 def sanitize_user_error_message(
     message: str,
     *,
