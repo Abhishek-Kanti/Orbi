@@ -38,6 +38,10 @@ from orbi.modules.mod03_tasks.contracts import (
     SuspensionPreparation,
     TaskRecord,
     TaskStatus,
+    VerificationRecord,
+    VerificationScope,
+    VerificationStatus,
+    VerificationSummary,
     WaitingReason,
 )
 from orbi.modules.mod03_tasks.errors import (
@@ -48,8 +52,13 @@ from orbi.modules.mod03_tasks.errors import (
     StaleWorkerClaimError,
     TaskNotFoundError,
 )
+from orbi.modules.mod03_tasks.verification import (
+    sanitize_verification_mismatch_reason,
+    sanitize_verification_summary,
+)
+from orbi.modules.mod07_tool_registry import VerificationMethod
 from orbi.modules.mod09_authz import AuthorizationService, TupleKey, format_ref
-from orbi.modules.mod15_audit import AuditOutcome, AuditService
+from orbi.modules.mod15_audit import AuditOutcome, AuditService, VerificationAuditEventType
 from orbi.security.canonical import (
     compute_approval_binding_digest,
     compute_approval_hmac,
@@ -3437,3 +3446,481 @@ class TaskManager:
             payload=outbox_payload,
         )
         return inter_c, app_c, True
+
+    # ------------------------------------------------------------------
+    # Verification Loop V1.1: Append-only verification evidence store
+    # ------------------------------------------------------------------
+
+    _VERIFICATION_RECORD_COLUMNS = """
+        verification_id,
+        tenant_id,
+        task_id,
+        execution_id,
+        scope,
+        action_receipt_id,
+        probe_receipt_id,
+        tool_id,
+        verification_method,
+        status,
+        expected_summary,
+        observed_summary,
+        mismatch_reason,
+        recoverable,
+        created_at
+    """
+
+    @staticmethod
+    def _row_to_verification_record(row: Mapping[str, Any]) -> VerificationRecord:
+        return VerificationRecord(
+            verification_id=row["verification_id"],
+            tenant_id=row["tenant_id"],
+            task_id=row["task_id"],
+            execution_id=row["execution_id"],
+            scope=VerificationScope(row["scope"]),
+            action_receipt_id=row["action_receipt_id"],
+            probe_receipt_id=row["probe_receipt_id"],
+            tool_id=row["tool_id"],
+            verification_method=VerificationMethod(row["verification_method"]),
+            status=VerificationStatus(row["status"]),
+            expected_summary=dict(row["expected_summary"] or {}),
+            observed_summary=dict(row["observed_summary"] or {}),
+            mismatch_reason=row["mismatch_reason"],
+            recoverable=bool(row["recoverable"]),
+            created_at=row["created_at"],
+        )
+
+    def record_verification_evidence(
+        self,
+        *,
+        tenant_id: UUID,
+        task_id: UUID,
+        execution_id: UUID,
+        scope: VerificationScope | str,
+        verification_method: VerificationMethod | str,
+        status: VerificationStatus | str,
+        action_receipt_id: UUID | None = None,
+        probe_receipt_id: UUID | None = None,
+        tool_id: str | None = None,
+        expected_summary: Mapping[str, Any] | None = None,
+        observed_summary: Mapping[str, Any] | None = None,
+        mismatch_reason: str | None = None,
+        recoverable: bool = False,
+        actor: str = "system:verifier",
+        correlation_id: UUID | None = None,
+    ) -> VerificationRecord:
+        """Persist bounded, sanitized append-only verification evidence linked to task/receipts."""
+        norm_scope = VerificationScope(scope)
+        norm_method = VerificationMethod(verification_method)
+        norm_status = VerificationStatus(status)
+        cleaned_tool_id = tool_id.strip() if isinstance(tool_id, str) and tool_id.strip() else None
+
+        if norm_scope == VerificationScope.STEP:
+            if action_receipt_id is None:
+                raise ValueError("STEP verification evidence requires action_receipt_id")
+            if cleaned_tool_id is None:
+                raise ValueError("STEP verification evidence requires a non-empty tool_id")
+        if (
+            action_receipt_id is not None
+            and probe_receipt_id is not None
+            and action_receipt_id == probe_receipt_id
+        ):
+            raise ValueError("probe_receipt_id must differ from action_receipt_id")
+
+        sanitized_expected = sanitize_verification_summary(expected_summary)
+        sanitized_observed = sanitize_verification_summary(observed_summary)
+        sanitized_reason = sanitize_verification_mismatch_reason(mismatch_reason)
+        verification_id = uuid4()
+        corr_id = correlation_id or uuid4()
+
+        with self._pools.app_connection() as conn:
+            task_row = conn.execute(
+                """
+                SELECT task_id, tenant_id
+                FROM orbi_app.tasks
+                WHERE task_id = %s
+                """,
+                (task_id,),
+            ).fetchone()
+            if task_row is None:
+                raise TaskNotFoundError(f"Unknown task_id: {task_id}")
+            if task_row["tenant_id"] != tenant_id:
+                raise ValueError(
+                    f"Task {task_id} does not belong to tenant {tenant_id}"
+                )
+
+            if action_receipt_id is not None:
+                action_row = conn.execute(
+                    """
+                    SELECT receipt_id, tenant_id, task_id, receipt_kind
+                    FROM orbi_app.step_execution_receipts
+                    WHERE receipt_id = %s
+                    """,
+                    (action_receipt_id,),
+                ).fetchone()
+                if action_row is None:
+                    raise ValueError(f"Unknown action_receipt_id: {action_receipt_id}")
+                if action_row["tenant_id"] != tenant_id or action_row["task_id"] != task_id:
+                    raise ValueError(
+                        "action_receipt_id does not belong to the specified tenant_id and task_id"
+                    )
+                if action_row["receipt_kind"] != "ACTION":
+                    raise ValueError(
+                        f"action_receipt_id {action_receipt_id} must reference an ACTION receipt"
+                    )
+
+            if probe_receipt_id is not None:
+                probe_row = conn.execute(
+                    """
+                    SELECT receipt_id, tenant_id, task_id, receipt_kind, parent_action_receipt_id
+                    FROM orbi_app.step_execution_receipts
+                    WHERE receipt_id = %s
+                    """,
+                    (probe_receipt_id,),
+                ).fetchone()
+                if probe_row is None:
+                    raise ValueError(f"Unknown probe_receipt_id: {probe_receipt_id}")
+                if probe_row["tenant_id"] != tenant_id or probe_row["task_id"] != task_id:
+                    raise ValueError(
+                        "probe_receipt_id does not belong to the specified tenant_id and task_id"
+                    )
+                if probe_row["receipt_kind"] != "VERIFICATION_PROBE":
+                    raise ValueError(
+                        f"probe_receipt_id {probe_receipt_id} must reference a VERIFICATION_PROBE receipt"
+                    )
+                if (
+                    action_receipt_id is not None
+                    and probe_row["parent_action_receipt_id"] != action_receipt_id
+                ):
+                    raise ValueError(
+                        "probe_receipt_id parent_action_receipt_id does not match action_receipt_id"
+                    )
+
+            inserted = conn.execute(
+                f"""
+                INSERT INTO orbi_app.verification_records (
+                    verification_id,
+                    tenant_id,
+                    task_id,
+                    execution_id,
+                    scope,
+                    action_receipt_id,
+                    probe_receipt_id,
+                    tool_id,
+                    verification_method,
+                    status,
+                    expected_summary,
+                    observed_summary,
+                    mismatch_reason,
+                    recoverable
+                )
+                VALUES (
+                    %(verification_id)s,
+                    %(tenant_id)s,
+                    %(task_id)s,
+                    %(execution_id)s,
+                    %(scope)s,
+                    %(action_receipt_id)s,
+                    %(probe_receipt_id)s,
+                    %(tool_id)s,
+                    %(verification_method)s,
+                    %(status)s,
+                    %(expected_summary)s,
+                    %(observed_summary)s,
+                    %(mismatch_reason)s,
+                    %(recoverable)s
+                )
+                RETURNING {self._VERIFICATION_RECORD_COLUMNS}
+                """,
+                {
+                    "verification_id": verification_id,
+                    "tenant_id": tenant_id,
+                    "task_id": task_id,
+                    "execution_id": execution_id,
+                    "scope": norm_scope.value,
+                    "action_receipt_id": action_receipt_id,
+                    "probe_receipt_id": probe_receipt_id,
+                    "tool_id": cleaned_tool_id,
+                    "verification_method": norm_method.value,
+                    "status": norm_status.value,
+                    "expected_summary": Jsonb(sanitized_expected),
+                    "observed_summary": Jsonb(sanitized_observed),
+                    "mismatch_reason": sanitized_reason,
+                    "recoverable": bool(recoverable),
+                },
+            ).fetchone()
+            assert inserted is not None
+
+            audit_event_map = {
+                VerificationStatus.VERIFIED: VerificationAuditEventType.VERIFICATION_PASSED,
+                VerificationStatus.FAILED: VerificationAuditEventType.VERIFICATION_FAILED,
+                VerificationStatus.UNVERIFIED: VerificationAuditEventType.VERIFICATION_UNVERIFIED,
+            }
+            audit_event_type = audit_event_map.get(norm_status)
+            if audit_event_type is not None:
+                self._audit_service.record_verification_event(
+                    event_type=audit_event_type,
+                    correlation_id=corr_id,
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    actor=actor,
+                    execution_id=execution_id,
+                    verification_id=verification_id,
+                    action_receipt_id=action_receipt_id,
+                    probe_receipt_id=probe_receipt_id,
+                    scope=norm_scope.value,
+                    tool_id=cleaned_tool_id,
+                    verification_method=norm_method.value,
+                    status=norm_status.value,
+                    recoverable=bool(recoverable),
+                    mismatch_reason=sanitized_reason,
+                    conn=conn,
+                )
+
+        return self._row_to_verification_record(inserted)
+
+    def get_verification_record(
+        self,
+        verification_id: UUID,
+        *,
+        tenant_id: UUID | None = None,
+    ) -> VerificationRecord | None:
+        """Fetch a single verification evidence record by primary key (optionally tenant-scoped)."""
+        with self._pools.app_connection() as conn:
+            if tenant_id is not None:
+                row = conn.execute(
+                    f"""
+                    SELECT {self._VERIFICATION_RECORD_COLUMNS}
+                    FROM orbi_app.verification_records
+                    WHERE verification_id = %s AND tenant_id = %s
+                    """,
+                    (verification_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"""
+                    SELECT {self._VERIFICATION_RECORD_COLUMNS}
+                    FROM orbi_app.verification_records
+                    WHERE verification_id = %s
+                    """,
+                    (verification_id,),
+                ).fetchone()
+        return self._row_to_verification_record(row) if row is not None else None
+
+    def list_verification_records_for_task(
+        self,
+        task_id: UUID,
+        *,
+        tenant_id: UUID | None = None,
+        scope: VerificationScope | str | None = None,
+    ) -> list[VerificationRecord]:
+        """List append-only verification evidence records for a task in chronological order."""
+        clauses = ["task_id = %(task_id)s"]
+        params: dict[str, Any] = {"task_id": task_id}
+        if tenant_id is not None:
+            clauses.append("tenant_id = %(tenant_id)s")
+            params["tenant_id"] = tenant_id
+        if scope is not None:
+            clauses.append("scope = %(scope)s")
+            params["scope"] = VerificationScope(scope).value
+        where_sql = " AND ".join(clauses)
+        with self._pools.app_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {self._VERIFICATION_RECORD_COLUMNS}
+                FROM orbi_app.verification_records
+                WHERE {where_sql}
+                ORDER BY created_at ASC, verification_id ASC
+                """,
+                params,
+            ).fetchall()
+        return [self._row_to_verification_record(row) for row in rows]
+
+    def list_verification_records_for_receipt(
+        self,
+        action_receipt_id: UUID,
+        *,
+        tenant_id: UUID | None = None,
+    ) -> list[VerificationRecord]:
+        """List verification evidence records linked to a specific action receipt."""
+        clauses = ["action_receipt_id = %(action_receipt_id)s"]
+        params: dict[str, Any] = {"action_receipt_id": action_receipt_id}
+        if tenant_id is not None:
+            clauses.append("tenant_id = %(tenant_id)s")
+            params["tenant_id"] = tenant_id
+        where_sql = " AND ".join(clauses)
+        with self._pools.app_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {self._VERIFICATION_RECORD_COLUMNS}
+                FROM orbi_app.verification_records
+                WHERE {where_sql}
+                ORDER BY created_at ASC, verification_id ASC
+                """,
+                params,
+            ).fetchall()
+        return [self._row_to_verification_record(row) for row in rows]
+
+    def summarize_task_verification(
+        self,
+        task_id: UUID,
+        *,
+        tenant_id: UUID | None = None,
+    ) -> VerificationSummary:
+        """Compute the authoritative Option-A ``VerificationSummary`` from persisted records."""
+        records = self.list_verification_records_for_task(task_id, tenant_id=tenant_id)
+        if not records:
+            return VerificationSummary(
+                status=VerificationStatus.NOT_REQUIRED,
+                checked_steps=0,
+                verified_steps=0,
+                unverified_steps=0,
+                failed_steps=0,
+                evidence_ids=(),
+                disclosure_note=None,
+            )
+
+        # Latest verdict per action_receipt_id governs STEP-level summary counts.
+        latest_by_receipt: dict[UUID, VerificationRecord] = {}
+        goal_records: list[VerificationRecord] = []
+        for rec in records:
+            if rec.scope == VerificationScope.STEP and rec.action_receipt_id is not None:
+                latest_by_receipt[rec.action_receipt_id] = rec
+            else:
+                goal_records.append(rec)
+
+        receipt_ids = list(latest_by_receipt.keys())
+        receipt_meta: dict[UUID, dict[str, Any]] = {}
+        if receipt_ids:
+            with self._pools.app_connection() as conn:
+                meta_rows = conn.execute(
+                    """
+                    SELECT
+                        r.receipt_id,
+                        r.tool_id,
+                        r.tool_version,
+                        r.target_resource,
+                        r.canonical_arguments_hash,
+                        td.verification_spec->>'policy' AS verification_policy
+                    FROM orbi_app.step_execution_receipts r
+                    LEFT JOIN orbi_app.tool_definitions td
+                      ON td.tool_id = r.tool_id AND td.tool_version = r.tool_version
+                    WHERE r.receipt_id = ANY(%s)
+                    """,
+                    (receipt_ids,),
+                ).fetchall()
+            for row in meta_rows:
+                receipt_meta[row["receipt_id"]] = dict(row)
+
+        def _operation_key_for(rec: VerificationRecord) -> tuple[str, str, str, str] | None:
+            if rec.action_receipt_id is None:
+                return None
+            meta = receipt_meta.get(rec.action_receipt_id)
+            if meta is None or not meta.get("canonical_arguments_hash"):
+                return None
+            return (
+                str(meta["tool_id"]),
+                str(meta["tool_version"]),
+                str(meta["target_resource"]),
+                str(meta["canonical_arguments_hash"]),
+            )
+
+        def _policy_for(rec: VerificationRecord) -> str | None:
+            if rec.action_receipt_id is None:
+                return None
+            meta = receipt_meta.get(rec.action_receipt_id)
+            if meta is None:
+                return None
+            raw_policy = meta.get("verification_policy")
+            return str(raw_policy) if raw_policy is not None else None
+
+        raw_step_verdicts = list(latest_by_receipt.values())
+        # A recoverable STEP failure is superseded ONLY if a LATER VERIFIED step matches the exact
+        # persisted semantic operation identity: (tool_id, tool_version, target_resource, canonical_arguments_hash).
+        step_verdicts: list[VerificationRecord] = []
+        for idx, rec in enumerate(raw_step_verdicts):
+            rec_op_key = _operation_key_for(rec)
+            if (
+                rec.status == VerificationStatus.FAILED
+                and rec.recoverable
+                and rec_op_key is not None
+                and any(
+                    _operation_key_for(later) == rec_op_key
+                    and later.status == VerificationStatus.VERIFIED
+                    for later in raw_step_verdicts[idx + 1 :]
+                )
+            ):
+                continue
+            step_verdicts.append(rec)
+
+        verified_steps = sum(1 for r in step_verdicts if r.status == VerificationStatus.VERIFIED)
+        unverified_steps = sum(
+            1 for r in step_verdicts if r.status == VerificationStatus.UNVERIFIED
+        )
+        failed_steps = sum(1 for r in step_verdicts if r.status == VerificationStatus.FAILED)
+
+        has_unresolved_required = any(
+            _policy_for(r) == "REQUIRED" and r.status != VerificationStatus.VERIFIED
+            for r in step_verdicts
+        )
+        has_unresolved_non_best_effort_failure = any(
+            r.status == VerificationStatus.FAILED and _policy_for(r) != "BEST_EFFORT"
+            for r in step_verdicts
+        )
+        has_unresolved_best_effort = any(
+            _policy_for(r) == "BEST_EFFORT" and r.status != VerificationStatus.VERIFIED
+            for r in step_verdicts
+        )
+        latest_goal = goal_records[-1] if goal_records else None
+
+        if (
+            has_unresolved_required
+            or has_unresolved_non_best_effort_failure
+            or (latest_goal is not None and latest_goal.status == VerificationStatus.FAILED)
+        ):
+            overall = VerificationStatus.FAILED
+        elif latest_goal is None:
+            if failed_steps > 0:
+                overall = VerificationStatus.FAILED
+            elif unverified_steps > 0:
+                overall = VerificationStatus.UNVERIFIED
+            elif verified_steps > 0:
+                overall = VerificationStatus.VERIFIED
+            else:
+                overall = VerificationStatus.NOT_REQUIRED
+        else:
+            if (
+                latest_goal.status == VerificationStatus.UNVERIFIED
+                or has_unresolved_best_effort
+                or unverified_steps > 0
+                or failed_steps > 0
+            ):
+                overall = VerificationStatus.UNVERIFIED
+            elif latest_goal.status == VerificationStatus.VERIFIED or verified_steps > 0:
+                overall = VerificationStatus.VERIFIED
+            else:
+                overall = VerificationStatus.NOT_REQUIRED
+
+        all_effective = step_verdicts + (goal_records[-1:] if goal_records else [])
+        disclosure_note: str | None = None
+        if overall == VerificationStatus.UNVERIFIED:
+            reasons = [
+                r.mismatch_reason
+                for r in all_effective
+                if r.status in (VerificationStatus.UNVERIFIED, VerificationStatus.FAILED)
+                and r.mismatch_reason
+            ]
+            disclosure_note = (
+                reasons[-1]
+                if reasons
+                else "Action completed, but its final outcome could not be independently verified."
+            )
+
+        return VerificationSummary(
+            status=overall,
+            checked_steps=len(step_verdicts),
+            verified_steps=verified_steps,
+            unverified_steps=unverified_steps,
+            failed_steps=failed_steps,
+            evidence_ids=tuple(r.verification_id for r in records),
+            disclosure_note=disclosure_note,
+        )

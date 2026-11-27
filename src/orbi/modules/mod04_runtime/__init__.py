@@ -58,11 +58,19 @@ from orbi.modules.mod04_runtime.prompts import (
     build_memory_guidance_section,
 )
 from orbi.modules.mod04_runtime.runtime import AgentRuntime
+from orbi.modules.mod04_runtime.verification import (
+    AssertionEvaluationResult,
+    VerificationArgumentMappingError,
+    build_probe_arguments,
+    evaluate_postcondition_assertions,
+    resolve_field_path,
+)
 
 __all__ = [
     "AgentRuntime",
     "AgentRuntimeState",
     "AssembledMemoryContext",
+    "AssertionEvaluationResult",
     "BudgetUsage",
     "CostModel",
     "DEFAULT_CORE_SYSTEM_PROMPT_PATH",
@@ -97,12 +105,16 @@ __all__ = [
     "TokenUsage",
     "ToolSchemaSpec",
     "TurnOutcome",
+    "VerificationArgumentMappingError",
     "build_agent_state_graph",
     "build_interaction_request_choice_tool_spec",
     "build_interactive_choice_guidance_section",
     "build_memory_guidance_section",
+    "build_probe_arguments",
     "create_model_adapter",
+    "evaluate_postcondition_assertions",
     "resolve_cohere_api_key",
+    "resolve_field_path",
     "resolve_gemini_api_key",
     "to_provider_tool_name",
     "validate_and_normalize_choice_request",

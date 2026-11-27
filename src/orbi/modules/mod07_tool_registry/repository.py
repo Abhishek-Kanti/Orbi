@@ -20,6 +20,7 @@ from orbi.modules.mod07_tool_registry.models import (
     SensitivityTier,
     ToolDefinition,
     ToolStatus,
+    ToolVerificationSpec,
     parse_semver,
 )
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
@@ -46,6 +47,7 @@ _TOOL_COLUMNS = """
     timeout_ms,
     rate_limit_bucket,
     required_resource_relation,
+    verification_spec,
     metadata,
     created_at,
     updated_at
@@ -53,6 +55,7 @@ _TOOL_COLUMNS = """
 
 
 def _row_to_tool(row: dict[str, Any]) -> ToolDefinition:
+    raw_verification_spec = row.get("verification_spec")
     return ToolDefinition(
         tool_id=row["tool_id"],
         tool_version=row["tool_version"],
@@ -73,6 +76,11 @@ def _row_to_tool(row: dict[str, Any]) -> ToolDefinition:
         timeout_ms=row["timeout_ms"],
         rate_limit_bucket=row["rate_limit_bucket"],
         required_resource_relation=ResourceRelation(row["required_resource_relation"]),
+        verification_spec=(
+            ToolVerificationSpec.model_validate(raw_verification_spec)
+            if raw_verification_spec is not None
+            else None
+        ),
         metadata=dict(row["metadata"] or {}),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -138,6 +146,42 @@ class ToolRegistry:
                 )
                 return existing
 
+            if (
+                definition.verification_spec is not None
+                and definition.verification_spec.probe_tool_id is not None
+            ):
+                probe_id = definition.verification_spec.probe_tool_id
+                probe_version = definition.verification_spec.probe_tool_version
+                if probe_version is None:
+                    raise ValueError(
+                        f"Invalid verification_spec.probe_tool_id {probe_id!r}: "
+                        "probe_tool_version must be explicitly pinned"
+                    )
+                probe_row = conn.execute(
+                    f"""
+                    SELECT {_TOOL_COLUMNS}
+                    FROM orbi_app.tool_definitions
+                    WHERE tool_id = %(probe_tool_id)s
+                      AND tool_version = %(probe_tool_version)s
+                      AND status = 'ACTIVE'
+                    """,
+                    {
+                        "probe_tool_id": probe_id,
+                        "probe_tool_version": probe_version,
+                    },
+                ).fetchone()
+                if probe_row is None:
+                    raise ValueError(
+                        f"Invalid verification_spec probe {probe_id!r}@{probe_version!r}: "
+                        "pinned probe version does not exist or is not ACTIVE in MOD-07"
+                    )
+                resolved_probe = _row_to_tool(probe_row)
+                if resolved_probe.sensitivity_tier != SensitivityTier.READ_ONLY:
+                    raise ValueError(
+                        f"Invalid verification_spec probe {probe_id!r}@{probe_version!r}: "
+                        f"probe tool must be READ_ONLY, got {resolved_probe.sensitivity_tier.value}"
+                    )
+
             row = conn.execute(
                 f"""
                 INSERT INTO orbi_app.tool_definitions (
@@ -160,6 +204,7 @@ class ToolRegistry:
                     timeout_ms,
                     rate_limit_bucket,
                     required_resource_relation,
+                    verification_spec,
                     metadata
                 )
                 VALUES (
@@ -182,6 +227,7 @@ class ToolRegistry:
                     %(timeout_ms)s,
                     %(rate_limit_bucket)s,
                     %(required_resource_relation)s,
+                    %(verification_spec)s,
                     %(metadata)s
                 )
                 RETURNING {_TOOL_COLUMNS}
@@ -206,6 +252,11 @@ class ToolRegistry:
                     "timeout_ms": definition.timeout_ms,
                     "rate_limit_bucket": definition.rate_limit_bucket,
                     "required_resource_relation": definition.required_resource_relation.value,
+                    "verification_spec": (
+                        Jsonb(definition.verification_spec.model_dump(mode="json"))
+                        if definition.verification_spec is not None
+                        else None
+                    ),
                     "metadata": Jsonb(dict(definition.metadata)),
                 },
             ).fetchone()

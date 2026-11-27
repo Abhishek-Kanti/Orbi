@@ -22,6 +22,7 @@ from orbi.modules.mod03_tasks import (
     TaskRecord,
     TaskStatePort,
     TaskStatus,
+    VerificationStatus,
 )
 from orbi.modules.mod04_runtime.checkpointer import OrbiPostgresCheckpointer
 from orbi.modules.mod04_runtime.graph import AgentRuntimeState, build_agent_state_graph
@@ -552,6 +553,13 @@ class AgentRuntime:
             )
 
         if halt_reason is not None:
+            raw_verif = output.get("verification_summary")
+            verif_dict = dict(raw_verif) if isinstance(raw_verif, Mapping) else None
+            verif_status = (
+                VerificationStatus(str(verif_dict["status"]))
+                if verif_dict is not None and verif_dict.get("status")
+                else None
+            )
             failed = self._task_manager.fail_task_turn(
                 task_id=task.task_id,
                 worker_id=claimed.worker_id,
@@ -575,6 +583,7 @@ class AgentRuntime:
                 details={
                     "error_code": str(halt_reason),
                     "error_message": halt_message,
+                    "verification_status": verif_status.value if verif_status else None,
                     "usage": usage.to_dict(),
                 },
             )
@@ -588,10 +597,22 @@ class AgentRuntime:
                 usage=usage,
                 error_code=str(halt_reason),
                 error_message=halt_message,
+                verification_status=verif_status,
+                verification_summary=verif_dict,
             )
 
         final_answer = str(output.get("final_answer") or "")
         ckpt_latest = self._checkpointer.get_latest_checkpoint_id(task.thread_id)
+        raw_verif = output.get("verification_summary")
+        if isinstance(raw_verif, Mapping):
+            verif_dict = dict(raw_verif)
+        else:
+            verif_dict = self._task_manager.summarize_task_verification(
+                task.task_id, tenant_id=task.tenant_id
+            ).to_dict()
+        verif_status = VerificationStatus(
+            str(verif_dict.get("status") or VerificationStatus.NOT_REQUIRED.value)
+        )
         completed = self._task_manager.complete_task_turn(
             task_id=task.task_id,
             worker_id=claimed.worker_id,
@@ -599,6 +620,7 @@ class AgentRuntime:
             result_payload={
                 "final_answer": final_answer,
                 "last_tool_result": output.get("last_tool_result"),
+                "verification": verif_dict,
                 "usage": usage.to_dict(),
                 "steps_executed": output.get("steps_executed", []),
             },
@@ -615,6 +637,7 @@ class AgentRuntime:
                 "provider": output.get("active_model_provider") or self._model_adapter.provider_name,
                 "model_name": output.get("active_model_name") or self._model_adapter.model_name,
                 "checkpoint_id": ckpt_latest,
+                "verification_status": verif_status.value,
                 "usage": usage.to_dict(),
             },
         )
@@ -628,6 +651,8 @@ class AgentRuntime:
             checkpoint_id=ckpt_latest,
             resumed_from_checkpoint=resumed_from_checkpoint,
             usage=usage,
+            verification_status=verif_status,
+            verification_summary=verif_dict,
         )
 
     def _resolve_budget(
@@ -652,6 +677,12 @@ class AgentRuntime:
                 raw.get("max_spend_usd", self._settings.max_inference_spend_usd_per_task)
             ),
             max_safe_tool_retries=int(raw.get("max_safe_tool_retries", 2)),
+            max_verification_probes_per_task=int(
+                raw.get(
+                    "max_verification_probes_per_task",
+                    self._settings.max_verification_probes_per_task,
+                )
+            ),
         )
 
     def _build_initial_state(
@@ -708,6 +739,12 @@ class AgentRuntime:
             "pending_clarification": None,
             "tool_retry_count": 0,
             "last_tool_result": None,
+            "pending_step_verification": None,
+            "step_verifications": [],
+            "verification_recovery_attempts": 0,
+            "goal_verification_recovery_attempts": 0,
+            "blocked_non_idempotent_tools": [],
+            "verification_summary": None,
             "budget": budget.to_dict(),
             "steps_used": 0,
             "prompt_tokens_used": 0,

@@ -23,6 +23,8 @@ from orbi.modules.mod03_tasks import (
     TaskManager,
     TaskStatePort,
     TaskStatus,
+    VerificationScope,
+    VerificationStatus,
     WaitingReason,
 )
 from orbi.modules.mod04_runtime.checkpointer import OrbiPostgresCheckpointer
@@ -45,12 +47,24 @@ from orbi.modules.mod04_runtime.prompts import (
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
 )
-from orbi.modules.mod07_tool_registry import SensitivityTier, ToolRegistry
+from orbi.modules.mod04_runtime.verification import (
+    VerificationArgumentMappingError,
+    build_probe_arguments,
+    evaluate_postcondition_assertions,
+)
+from orbi.modules.mod07_tool_registry import (
+    ExternalIdempotencyMode,
+    SensitivityTier,
+    ToolRegistry,
+    VerificationMethod,
+    VerificationPolicy,
+)
 from orbi.modules.mod08_gateway import (
     ApprovalInvalidatedError,
     ApprovalRequiredError,
     AuthorizationDeniedError,
     AuthorizationUnavailableError,
+    GatewayError,
     InvalidToolArgumentsError,
     SafeRetryableToolError,
     StaleClaimEpochFencedError,
@@ -61,9 +75,11 @@ from orbi.modules.mod08_gateway import (
     ToolExecutionGateway,
     UncertainExecutionEscalationError,
     UnknownOrDisabledToolError,
+    VerificationProbeBudgetExceededError,
+    VerificationProbeIntent,
 )
 from orbi.modules.mod09_authz import ToolDiscoveryService, format_ref
-from orbi.modules.mod15_audit import AuditOutcome, AuditService
+from orbi.modules.mod15_audit import AuditOutcome, AuditService, VerificationAuditEventType
 
 _LOGGER = logging.getLogger("orbi.mod04_runtime")
 _MEMORY_SEARCH_TOOL_ID = "memory.search"
@@ -79,6 +95,8 @@ _CHOICE_MAX_PROMPT_CHARS = 1000
 _CHOICE_MAX_TITLE_CHARS = 120
 _CHOICE_MAX_LABEL_CHARS = 64
 _CHOICE_MAX_VALUE_CHARS = 256
+_MAX_VERIFICATION_RECOVERY_ATTEMPTS = 2
+_MAX_GOAL_VERIFICATION_RECOVERY_ATTEMPTS = 1
 
 
 def build_interaction_request_choice_tool_spec() -> ToolSchemaSpec:
@@ -310,6 +328,12 @@ class AgentRuntimeState(TypedDict, total=False):
     pending_clarification: dict[str, Any] | None
     tool_retry_count: int
     last_tool_result: dict[str, Any] | None
+    pending_step_verification: dict[str, Any] | None
+    step_verifications: list[dict[str, Any]]
+    verification_recovery_attempts: int
+    goal_verification_recovery_attempts: int
+    blocked_non_idempotent_tools: list[str]
+    verification_summary: dict[str, Any] | None
     budget: dict[str, Any]
     steps_used: int
     prompt_tokens_used: int
@@ -1000,7 +1024,7 @@ def build_agent_state_graph(
             "queued_tool_calls": [],
             "pending_approval_id": None,
             "pending_clarification": None,
-            "next_route": "conclude",
+            "next_route": "verify_goal",
         }
 
     def _clarification_node(state: AgentRuntimeState, config: RunnableConfig) -> dict[str, Any]:
@@ -1274,6 +1298,56 @@ def build_agent_state_graph(
                             "detail": (
                                 f"{tool_id} is deferred in the M6.4 agent runtime pending "
                                 "bound LangGraph clarification/confirmation lifecycle integration."
+                            ),
+                        }
+                    ),
+                    tool_call_id=call_id,
+                    tool_name=tool_id,
+                    provenance="internal_trusted",
+                ).to_dict()
+            )
+            return _drain_next_queued_tool_or_reason(
+                state,
+                cfg,
+                messages_out=messages_out,
+                steps_executed=steps_executed,
+            )
+
+        # Verification Loop V1.2: Never re-execute a non-idempotent write tool whose prior
+        # execution in this task returned an ambiguous/failed verification verdict.
+        blocked_non_idemp = list(state.get("blocked_non_idempotent_tools") or [])
+        if tool_id in blocked_non_idemp:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "agent.verification.non_idempotent_retry_blocked",
+                f"Blocked automatic retry of non-idempotent tool {tool_id!r} after ambiguous verification",
+                module="MOD-04",
+                task_id=task_id,
+                correlation_id=corr_id,
+                metadata={"tool_id": tool_id, "logical_step_id": logical_step_id},
+            )
+            if corr_id is not None:
+                audit_service.record_event(
+                    correlation_id=corr_id,
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    event_type="NON_IDEMPOTENT_AMBIGUOUS_RETRY_BLOCKED",
+                    actor=worker_id,
+                    outcome=AuditOutcome.DENIED,
+                    details={"tool_id": tool_id, "logical_step_id": logical_step_id},
+                )
+            messages_out.append(
+                ModelMessage(
+                    role=ModelRole.TOOL,
+                    content=json.dumps(
+                        {
+                            "error": "NON_IDEMPOTENT_AMBIGUOUS_RETRY_BLOCKED",
+                            "tool_id": tool_id,
+                            "detail": (
+                                f"Tool {tool_id!r} is non-idempotent and already executed with an "
+                                "ambiguous or failed postcondition verification. Re-executing it "
+                                "automatically is prohibited to prevent duplicate side effects."
                             ),
                         }
                     ),
@@ -1589,6 +1663,39 @@ def build_agent_state_graph(
                 "steps_executed": steps_executed,
             }
 
+        executed_tool_def = tool_registry.get_tool_definition(
+            result.tool_id,
+            version=result.tool_version,
+            include_disabled=True,
+        )
+        verif_spec = (
+            executed_tool_def.verification_spec if executed_tool_def is not None else None
+        )
+        if verif_spec is not None and verif_spec.policy != VerificationPolicy.NONE:
+            return {
+                "messages": messages_out,
+                "last_tool_result": tool_result_summary,
+                "pending_step_verification": {
+                    "call_id": call_id,
+                    "logical_step_id": logical_step_id,
+                    "tool_id": result.tool_id,
+                    "tool_version": result.tool_version,
+                    "target_resource": target_res,
+                    "action_arguments": arguments,
+                    "action_output": observed_output,
+                    "tool_msg_content": tool_msg_content,
+                    "action_receipt_id": str(result.receipt_id),
+                    "action_idempotency_key": result.action_idempotency_key,
+                    "provider_reference_id": result.provider_reference_id,
+                    "provenance": result.provenance.value,
+                },
+                "pending_approval_id": None,
+                "tool_retry_count": 0,
+                "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+                "next_route": "verify_step",
+                "steps_executed": steps_executed,
+            }
+
         messages_out.append(
             ModelMessage(
                 role=ModelRole.TOOL,
@@ -1606,6 +1713,690 @@ def build_agent_state_graph(
             extra={"last_tool_result": tool_result_summary},
         )
 
+    def _verify_step_node(state: AgentRuntimeState, config: RunnableConfig) -> dict[str, Any]:
+        cfg = config["configurable"]
+        task_id = UUID(state["task_id"])
+        tenant_id = UUID(state["tenant_id"])
+        owner_user_id = UUID(state["owner_user_id"])
+        execution_id = UUID(state["execution_id"])
+        worker_id = str(cfg["worker_id"])
+        claim_epoch = int(cfg["claim_epoch"])
+        corr_id = UUID(str(cfg["correlation_id"])) if cfg.get("correlation_id") else uuid4()
+        resume_token_raw = cfg.get("resume_token_id")
+        resume_token_id = UUID(str(resume_token_raw)) if resume_token_raw else None
+
+        budget = TaskBudget.from_dict(state["budget"])
+        elapsed = _compute_elapsed(state, cfg)
+        steps_executed = list(state.get("steps_executed") or [])
+        steps_executed.append("verify_step")
+
+        pending_verif = dict(state.get("pending_step_verification") or {})
+        call_id = str(pending_verif["call_id"])
+        logical_step_id = str(pending_verif["logical_step_id"])
+        tool_id = str(pending_verif["tool_id"])
+        tool_version = str(pending_verif["tool_version"])
+        target_res = str(pending_verif.get("target_resource") or "default")
+        action_args = dict(pending_verif.get("action_arguments") or {})
+        raw_action_output = pending_verif.get("action_output")
+        action_output_dict: dict[str, Any] = (
+            dict(raw_action_output)
+            if isinstance(raw_action_output, Mapping)
+            else {"value": raw_action_output}
+        )
+        tool_msg_content = str(pending_verif.get("tool_msg_content") or "{}")
+        action_receipt_id = UUID(str(pending_verif["action_receipt_id"]))
+        provider_ref = pending_verif.get("provider_reference_id")
+        provenance_str = str(pending_verif.get("provenance") or "internal_trusted")
+
+        action_tool = tool_registry.get_tool_definition(
+            tool_id,
+            version=tool_version,
+            include_disabled=True,
+        )
+        spec = action_tool.verification_spec if action_tool is not None else None
+        if action_tool is None or spec is None or spec.policy == VerificationPolicy.NONE:
+            messages_out = list(state.get("messages") or [])
+            messages_out.append(
+                ModelMessage(
+                    role=ModelRole.TOOL,
+                    content=tool_msg_content,
+                    tool_call_id=call_id,
+                    tool_name=tool_id,
+                    provenance=provenance_str,
+                ).to_dict()
+            )
+            return _drain_next_queued_tool_or_reason(
+                state,
+                cfg,
+                messages_out=messages_out,
+                steps_executed=steps_executed,
+                extra={"pending_step_verification": None},
+            )
+
+        is_non_idempotent = (
+            not action_tool.idempotent
+            and action_tool.external_idempotency_mode
+            == ExternalIdempotencyMode.NON_IDEMPOTENT_NO_RECONCILE
+        )
+        recovery_attempts = int(state.get("verification_recovery_attempts") or 0)
+        can_attempt_recovery = (
+            not is_non_idempotent
+            and recovery_attempts < _MAX_VERIFICATION_RECOVERY_ATTEMPTS
+        )
+
+        verif_status = VerificationStatus.UNVERIFIED
+        verif_method = spec.method or VerificationMethod.RECEIPT_ASSERTION
+        expected_summary: dict[str, Any] = {}
+        observed_summary: dict[str, Any] = {}
+        mismatch_reason: str | None = None
+        last_probe_receipt_id: UUID | None = None
+        is_recoverable = False
+
+        if spec.policy == VerificationPolicy.BEST_EFFORT and spec.method is None:
+            verif_status = VerificationStatus.UNVERIFIED
+            verif_method = VerificationMethod.RECEIPT_ASSERTION
+            expected_summary = {"policy": spec.policy.value}
+            observed_summary = {"action_receipt_id": str(action_receipt_id)}
+            mismatch_reason = (
+                spec.unverifiable_reason
+                or "Action outcome cannot be independently verified"
+            )
+            is_recoverable = False
+
+        elif spec.method in (
+            VerificationMethod.RECEIPT_ASSERTION,
+            VerificationMethod.EVIDENCE_PRESENCE,
+        ):
+            audit_service.record_verification_event(
+                event_type=VerificationAuditEventType.VERIFICATION_STARTED,
+                correlation_id=corr_id,
+                tenant_id=tenant_id,
+                task_id=task_id,
+                actor=worker_id,
+                execution_id=execution_id,
+                action_receipt_id=action_receipt_id,
+                scope="STEP",
+                tool_id=tool_id,
+                verification_method=spec.method.value,
+            )
+            receipt_target = {
+                **action_output_dict,
+                "provider_reference_id": provider_ref,
+            }
+            if spec.assertions:
+                eval_res = evaluate_postcondition_assertions(
+                    spec.assertions,
+                    action_args=action_args,
+                    action_output=action_output_dict,
+                    target_payload=receipt_target,
+                )
+                expected_summary = eval_res.expected_summary
+                observed_summary = eval_res.observed_summary
+                if eval_res.passed:
+                    verif_status = VerificationStatus.VERIFIED
+                    mismatch_reason = None
+                    is_recoverable = False
+                else:
+                    verif_status = VerificationStatus.FAILED
+                    mismatch_reason = eval_res.mismatch_reason
+                    is_recoverable = can_attempt_recovery
+            else:
+                verif_status = (
+                    VerificationStatus.VERIFIED
+                    if bool(action_output_dict)
+                    else VerificationStatus.FAILED
+                )
+                expected_summary = {"non_empty_evidence": True}
+                observed_summary = {"has_output": bool(action_output_dict)}
+                if verif_status == VerificationStatus.FAILED:
+                    mismatch_reason = "Action produced empty evidence payload"
+                    is_recoverable = can_attempt_recovery
+
+        elif spec.method == VerificationMethod.READ_BACK_PROBE:
+            assert spec.probe_tool_id is not None
+            assert spec.probe_tool_version is not None
+            try:
+                probe_args = build_probe_arguments(
+                    spec,
+                    action_args=action_args,
+                    action_output=action_output_dict,
+                )
+            except VerificationArgumentMappingError as exc:
+                audit_service.record_verification_event(
+                    event_type=VerificationAuditEventType.VERIFICATION_STARTED,
+                    correlation_id=corr_id,
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    actor=worker_id,
+                    execution_id=execution_id,
+                    action_receipt_id=action_receipt_id,
+                    scope="STEP",
+                    tool_id=tool_id,
+                    probe_tool_id=spec.probe_tool_id,
+                    verification_method=VerificationMethod.READ_BACK_PROBE.value,
+                )
+                verif_status = VerificationStatus.FAILED
+                expected_summary = {"probe_arg_mapping": dict(spec.probe_arg_mapping)}
+                observed_summary = {"action_output": action_output_dict}
+                mismatch_reason = str(exc)
+                is_recoverable = can_attempt_recovery
+            else:
+                tool_targets = dict(state.get("tool_target_resources") or {})
+                probe_target_res = tool_targets.get(spec.probe_tool_id, target_res)
+                delays = spec.retry_delays_ms or (0,)
+
+                for attempt_idx, delay_ms in enumerate(delays, start=1):
+                    if attempt_idx > 1 and delay_ms > 0:
+                        usage_check = gateway.get_task_verification_probe_usage(
+                            task_id,
+                            max_probes_override=budget.max_verification_probes_per_task,
+                        )
+                        if usage_check.remaining > 0:
+                            time.sleep(min(int(delay_ms), 500) / 1000.0)
+
+                    probe_intent = VerificationProbeIntent(
+                        tenant_id=tenant_id,
+                        actor_user_id=owner_user_id,
+                        agent_id=state["agent_id"],
+                        instance_id=state["instance_id"],
+                        task_id=task_id,
+                        execution_id=execution_id,
+                        parent_action_receipt_id=action_receipt_id,
+                        logical_step_id=f"verify:{logical_step_id}:attempt-{attempt_idx}",
+                        probe_tool_id=spec.probe_tool_id,
+                        probe_tool_version=spec.probe_tool_version,
+                        arguments=probe_args,
+                        target_resource=probe_target_res,
+                        worker_id=worker_id,
+                        claim_epoch=claim_epoch,
+                        correlation_id=corr_id,
+                        resume_token_id=resume_token_id,
+                        max_verification_probes_per_task=budget.max_verification_probes_per_task,
+                    )
+                    try:
+                        probe_res = gateway.execute_verification_probe(probe_intent)
+                    except StaleClaimEpochFencedError:
+                        raise
+                    except TaskCancelledOrNotRunnableError as exc:
+                        return {
+                            "pending_step_verification": None,
+                            "halt_reason": "TASK_CANCELLED",
+                            "halt_message": str(exc),
+                            "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+                            "next_route": "stop",
+                            "steps_executed": steps_executed,
+                        }
+                    except TaskNotRunnableError as exc:
+                        return {
+                            "pending_step_verification": None,
+                            "halt_reason": "TASK_NOT_RUNNABLE",
+                            "halt_message": str(exc),
+                            "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+                            "next_route": "stop",
+                            "steps_executed": steps_executed,
+                        }
+                    except VerificationProbeBudgetExceededError as exc:
+                        verif_status = VerificationStatus.UNVERIFIED
+                        expected_summary = {
+                            "probe_tool": f"{spec.probe_tool_id}@{spec.probe_tool_version}"
+                        }
+                        observed_summary = {
+                            "probes_used": exc.probes_used,
+                            "max_probes": exc.max_probes,
+                        }
+                        mismatch_reason = (
+                            f"Verification probe budget exhausted "
+                            f"({exc.probes_used}/{exc.max_probes})"
+                        )
+                        is_recoverable = False
+                        break
+                    except SafeRetryableToolError as exc:
+                        has_more_attempts = attempt_idx < len(delays)
+                        if has_more_attempts:
+                            rem = gateway.get_task_verification_probe_usage(
+                                task_id,
+                                max_probes_override=budget.max_verification_probes_per_task,
+                            ).remaining
+                            if rem > 0:
+                                continue
+                        verif_status = VerificationStatus.UNVERIFIED
+                        expected_summary = {
+                            "probe_tool": f"{spec.probe_tool_id}@{spec.probe_tool_version}"
+                        }
+                        observed_summary = {"error_code": exc.error_code}
+                        mismatch_reason = (
+                            f"Verification probe {spec.probe_tool_id}@{spec.probe_tool_version} "
+                            f"failed ({exc.error_code}): {exc}"
+                        )
+                        is_recoverable = False
+                        break
+                    except GatewayError as exc:
+                        err_code = getattr(exc, "error_code", None)
+                        err_label = (
+                            f"{type(exc).__name__}:{err_code}"
+                            if err_code
+                            else type(exc).__name__
+                        )
+                        verif_status = VerificationStatus.UNVERIFIED
+                        expected_summary = {
+                            "probe_tool": f"{spec.probe_tool_id}@{spec.probe_tool_version}"
+                        }
+                        observed_summary = {
+                            "error_type": type(exc).__name__,
+                            "error_code": err_code,
+                        }
+                        mismatch_reason = (
+                            f"Verification probe {spec.probe_tool_id}@{spec.probe_tool_version} "
+                            f"failed ({err_label}): {exc}"
+                        )
+                        is_recoverable = False
+                        break
+
+                    last_probe_receipt_id = probe_res.receipt_id
+                    eval_res = evaluate_postcondition_assertions(
+                        spec.assertions,
+                        action_args=action_args,
+                        action_output=action_output_dict,
+                        target_payload=probe_res.output,
+                    )
+                    expected_summary = eval_res.expected_summary
+                    observed_summary = eval_res.observed_summary
+                    if eval_res.passed:
+                        verif_status = VerificationStatus.VERIFIED
+                        mismatch_reason = None
+                        is_recoverable = False
+                        break
+
+                    has_more_attempts = attempt_idx < len(delays)
+                    if has_more_attempts:
+                        rem = gateway.get_task_verification_probe_usage(
+                            task_id,
+                            max_probes_override=budget.max_verification_probes_per_task,
+                        ).remaining
+                        if rem > 0:
+                            continue
+                    verif_status = VerificationStatus.FAILED
+                    mismatch_reason = eval_res.mismatch_reason
+                    is_recoverable = can_attempt_recovery
+                    break
+
+        verif_record = task_manager.record_verification_evidence(
+            tenant_id=tenant_id,
+            task_id=task_id,
+            execution_id=execution_id,
+            scope=VerificationScope.STEP,
+            action_receipt_id=action_receipt_id,
+            probe_receipt_id=last_probe_receipt_id,
+            tool_id=tool_id,
+            verification_method=verif_method,
+            status=verif_status,
+            expected_summary=expected_summary,
+            observed_summary=observed_summary,
+            mismatch_reason=mismatch_reason,
+            recoverable=is_recoverable,
+            actor=worker_id,
+            correlation_id=corr_id,
+        )
+
+        action_receipt = gateway.get_receipt(action_receipt_id)
+        operation_key: list[str] | None = None
+        if action_receipt is not None and action_receipt.get("canonical_arguments_hash"):
+            operation_key = [
+                str(action_receipt["tool_id"]),
+                str(action_receipt["tool_version"]),
+                str(action_receipt["target_resource"]),
+                str(action_receipt["canonical_arguments_hash"]),
+            ]
+
+        step_verifications = [dict(item) for item in (state.get("step_verifications") or [])]
+        if verif_status == VerificationStatus.VERIFIED and operation_key is not None:
+            for prior in step_verifications:
+                if (
+                    prior.get("operation_key") == operation_key
+                    and prior.get("recoverable") is True
+                    and prior.get("status") == VerificationStatus.FAILED.value
+                    and prior.get("superseded_by_receipt_id") is None
+                ):
+                    prior["superseded_by_receipt_id"] = str(action_receipt_id)
+
+        step_entry = {
+            "verification_id": str(verif_record.verification_id),
+            "action_receipt_id": str(action_receipt_id),
+            "probe_receipt_id": str(last_probe_receipt_id) if last_probe_receipt_id else None,
+            "logical_step_id": logical_step_id,
+            "tool_id": tool_id,
+            "tool_version": tool_version,
+            "target_resource": target_res,
+            "operation_key": operation_key,
+            "policy": spec.policy.value,
+            "method": verif_method.value,
+            "status": verif_status.value,
+            "mismatch_reason": verif_record.mismatch_reason,
+            "recoverable": is_recoverable,
+            "non_idempotent": is_non_idempotent,
+            "superseded_by_receipt_id": None,
+        }
+        step_verifications.append(step_entry)
+
+        blocked_non_idemp = list(state.get("blocked_non_idempotent_tools") or [])
+        if verif_status != VerificationStatus.VERIFIED and is_non_idempotent:
+            if tool_id not in blocked_non_idemp:
+                blocked_non_idemp.append(tool_id)
+
+        last_tool_result = dict(state.get("last_tool_result") or {})
+        last_tool_result["verification"] = {
+            "verification_id": str(verif_record.verification_id),
+            "status": verif_status.value,
+            "policy": spec.policy.value,
+            "probe_receipt_id": str(last_probe_receipt_id) if last_probe_receipt_id else None,
+            "recoverable": is_recoverable,
+            "mismatch_reason": verif_record.mismatch_reason,
+        }
+
+        messages_out = list(state.get("messages") or [])
+        if verif_status == VerificationStatus.VERIFIED:
+            messages_out.append(
+                ModelMessage(
+                    role=ModelRole.TOOL,
+                    content=tool_msg_content,
+                    tool_call_id=call_id,
+                    tool_name=tool_id,
+                    provenance=provenance_str,
+                ).to_dict()
+            )
+            return _drain_next_queued_tool_or_reason(
+                state,
+                cfg,
+                messages_out=messages_out,
+                steps_executed=steps_executed,
+                extra={
+                    "pending_step_verification": None,
+                    "step_verifications": step_verifications,
+                    "blocked_non_idempotent_tools": blocked_non_idemp,
+                    "last_tool_result": last_tool_result,
+                },
+            )
+
+        if is_non_idempotent:
+            guidance = (
+                f"Tool {tool_id!r} is non-idempotent and returned an ambiguous or failed "
+                "postcondition verification. Automatic retry is prohibited to prevent duplicate "
+                "side effects. Do NOT re-call this tool; report the unverified/failed state."
+            )
+        elif is_recoverable:
+            guidance = (
+                "Postcondition verification failed despite transport success. Do NOT claim the "
+                "goal succeeded. Inspect the mismatch and take a bounded corrective action if appropriate."
+            )
+        else:
+            guidance = (
+                "Postcondition verification could not confirm the expected outcome and automatic "
+                "recovery is unavailable or exhausted. Do NOT claim verified completion."
+            )
+
+        feedback_payload = {
+            "tool_output": raw_action_output,
+            "verification": {
+                "status": verif_status.value,
+                "policy": spec.policy.value,
+                "verification_id": str(verif_record.verification_id),
+                "action_receipt_id": str(action_receipt_id),
+                "probe_receipt_id": str(last_probe_receipt_id) if last_probe_receipt_id else None,
+                "recoverable": is_recoverable,
+                "non_idempotent": is_non_idempotent,
+                "mismatch_reason": verif_record.mismatch_reason,
+                "expected": verif_record.expected_summary,
+                "observed": verif_record.observed_summary,
+                "guidance": guidance,
+            },
+        }
+        messages_out.append(
+            ModelMessage(
+                role=ModelRole.TOOL,
+                content=json.dumps(feedback_payload),
+                tool_call_id=call_id,
+                tool_name=tool_id,
+                provenance=provenance_str,
+            ).to_dict()
+        )
+
+        # If a REQUIRED step failed/unverified or a deterministic assertion failed, abort any
+        # queued dependent tool calls in the current batch and return to reasoning immediately.
+        if (
+            verif_status == VerificationStatus.FAILED
+            or spec.policy == VerificationPolicy.REQUIRED
+        ):
+            queued = list(state.get("queued_tool_calls") or [])
+            if verif_status == VerificationStatus.UNVERIFIED:
+                skip_reason = (
+                    f"Skipped and not executed because prior step {tool_id!r} could not be "
+                    "verified (UNVERIFIED)."
+                )
+            else:
+                skip_reason = (
+                    f"Skipped and not executed because prior step {tool_id!r} failed "
+                    "postcondition verification (FAILED)."
+                )
+            for skipped_tc in queued:
+                messages_out.append(
+                    ModelMessage(
+                        role=ModelRole.TOOL,
+                        content=json.dumps(
+                            {
+                                "status": "SKIPPED_AFTER_VERIFICATION_FAILURE",
+                                "executed": False,
+                                "prior_tool_id": tool_id,
+                                "prior_verification_status": verif_status.value,
+                                "reason": skip_reason,
+                            }
+                        ),
+                        tool_call_id=str(skipped_tc["call_id"]),
+                        tool_name=str(skipped_tc["tool_id"]),
+                        provenance="internal_trusted",
+                    ).to_dict()
+                )
+            new_recovery_attempts = (
+                recovery_attempts + 1 if is_recoverable else recovery_attempts
+            )
+            return {
+                "messages": messages_out,
+                "pending_tool_call": None,
+                "queued_tool_calls": [],
+                "pending_approval_id": None,
+                "tool_retry_count": 0,
+                "pending_step_verification": None,
+                "step_verifications": step_verifications,
+                "verification_recovery_attempts": new_recovery_attempts,
+                "blocked_non_idempotent_tools": blocked_non_idemp,
+                "last_tool_result": last_tool_result,
+                "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+                "next_route": "reason",
+                "steps_executed": steps_executed,
+            }
+
+        # BEST_EFFORT step with UNVERIFIED status may continue draining remaining queued calls.
+        return _drain_next_queued_tool_or_reason(
+            state,
+            cfg,
+            messages_out=messages_out,
+            steps_executed=steps_executed,
+            extra={
+                "pending_step_verification": None,
+                "step_verifications": step_verifications,
+                "blocked_non_idempotent_tools": blocked_non_idemp,
+                "last_tool_result": last_tool_result,
+            },
+        )
+
+    def _verify_goal_node(state: AgentRuntimeState, config: RunnableConfig) -> dict[str, Any]:
+        cfg = config["configurable"]
+        task_id = UUID(state["task_id"])
+        tenant_id = UUID(state["tenant_id"])
+        execution_id = UUID(state["execution_id"])
+        worker_id = str(cfg["worker_id"])
+        corr_id = UUID(str(cfg["correlation_id"])) if cfg.get("correlation_id") else uuid4()
+        budget = TaskBudget.from_dict(state["budget"])
+        steps_used = int(state.get("steps_used") or 0)
+        steps_executed = list(state.get("steps_executed") or [])
+        steps_executed.append("verify_goal")
+
+        step_verifications = [dict(item) for item in (state.get("step_verifications") or [])]
+        if not step_verifications:
+            summary = task_manager.summarize_task_verification(task_id, tenant_id=tenant_id)
+            return {
+                "verification_summary": summary.to_dict(),
+                "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+                "next_route": "conclude",
+                "steps_executed": steps_executed,
+            }
+
+        active_steps = [
+            s for s in step_verifications if s.get("superseded_by_receipt_id") is None
+        ]
+        unmet_required = [
+            s
+            for s in active_steps
+            if s.get("policy") == VerificationPolicy.REQUIRED.value
+            and s.get("status") != VerificationStatus.VERIFIED.value
+        ]
+
+        if unmet_required:
+            goal_recovery_used = int(state.get("goal_verification_recovery_attempts") or 0)
+            probe_usage = gateway.get_task_verification_probe_usage(
+                task_id,
+                max_probes_override=budget.max_verification_probes_per_task,
+            )
+            can_recover_at_goal = (
+                goal_recovery_used < _MAX_GOAL_VERIFICATION_RECOVERY_ATTEMPTS
+                and steps_used < budget.max_steps
+                and all(
+                    bool(s.get("recoverable")) and not bool(s.get("non_idempotent"))
+                    for s in unmet_required
+                )
+                and (
+                    probe_usage.remaining > 0
+                    or all(
+                        s.get("method") != VerificationMethod.READ_BACK_PROBE.value
+                        for s in unmet_required
+                    )
+                )
+            )
+            reasons = [
+                f"{s.get('tool_id')}: {s.get('mismatch_reason') or s.get('status')}"
+                for s in unmet_required
+            ]
+            primary_reason = "; ".join(reasons)
+
+            if can_recover_at_goal:
+                audit_service.record_event(
+                    correlation_id=corr_id,
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    event_type="COMPLETION_GATE_BLOCKED",
+                    actor=worker_id,
+                    outcome=AuditOutcome.FAILURE,
+                    details={
+                        "unmet_required_tools": [s.get("tool_id") for s in unmet_required],
+                        "reasons": reasons,
+                        "goal_recovery_attempt": goal_recovery_used + 1,
+                    },
+                )
+                messages_out = list(state.get("messages") or [])
+                messages_out.append(
+                    ModelMessage(
+                        role=ModelRole.USER,
+                        content=(
+                            "[VERIFICATION_COMPLETION_GATE_BLOCKED] Task completion blocked because "
+                            f"required postcondition verification did not pass ({primary_reason}). "
+                            "Do not claim the action succeeded; perform a bounded corrective action "
+                            "if safe or explain the failure."
+                        ),
+                    ).to_dict()
+                )
+                return {
+                    "messages": messages_out,
+                    "final_answer": None,
+                    "goal_verification_recovery_attempts": goal_recovery_used + 1,
+                    "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+                    "next_route": "reason",
+                    "steps_executed": steps_executed,
+                }
+
+            task_manager.record_verification_evidence(
+                tenant_id=tenant_id,
+                task_id=task_id,
+                execution_id=execution_id,
+                scope=VerificationScope.GOAL,
+                verification_method=VerificationMethod.EVIDENCE_PRESENCE,
+                status=VerificationStatus.FAILED,
+                expected_summary={
+                    "required_verified_tools": [s.get("tool_id") for s in unmet_required]
+                },
+                observed_summary={
+                    "unmet_statuses": {
+                        str(s.get("logical_step_id")): str(s.get("status"))
+                        for s in unmet_required
+                    }
+                },
+                mismatch_reason=primary_reason,
+                recoverable=False,
+                actor=worker_id,
+                correlation_id=corr_id,
+            )
+            summary = task_manager.summarize_task_verification(task_id, tenant_id=tenant_id)
+            return {
+                "verification_summary": summary.to_dict(),
+                "halt_reason": "VERIFICATION_FAILED",
+                "halt_message": primary_reason,
+                "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+                "next_route": "stop",
+                "steps_executed": steps_executed,
+            }
+
+        unverified_best_effort = [
+            s
+            for s in active_steps
+            if s.get("status") != VerificationStatus.VERIFIED.value
+        ]
+        if unverified_best_effort:
+            goal_status = VerificationStatus.UNVERIFIED
+            goal_reason = (
+                str(unverified_best_effort[-1].get("mismatch_reason") or "").strip()
+                or "Best-effort verification could not independently confirm the outcome"
+            )
+        else:
+            goal_status = VerificationStatus.VERIFIED
+            goal_reason = None
+
+        task_manager.record_verification_evidence(
+            tenant_id=tenant_id,
+            task_id=task_id,
+            execution_id=execution_id,
+            scope=VerificationScope.GOAL,
+            verification_method=VerificationMethod.EVIDENCE_PRESENCE,
+            status=goal_status,
+            expected_summary={"checked_steps": len(active_steps)},
+            observed_summary={
+                "verified_steps": sum(
+                    1
+                    for s in active_steps
+                    if s.get("status") == VerificationStatus.VERIFIED.value
+                ),
+                "unverified_steps": len(unverified_best_effort),
+            },
+            mismatch_reason=goal_reason,
+            recoverable=False,
+            actor=worker_id,
+            correlation_id=corr_id,
+        )
+        summary = task_manager.summarize_task_verification(task_id, tenant_id=tenant_id)
+        return {
+            "verification_summary": summary.to_dict(),
+            "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+            "next_route": "conclude",
+            "steps_executed": steps_executed,
+        }
+
     def _conclude_node(state: AgentRuntimeState, config: RunnableConfig) -> dict[str, Any]:
         steps_executed = list(state.get("steps_executed") or [])
         steps_executed.append("conclude")
@@ -1622,6 +2413,8 @@ def build_agent_state_graph(
     builder.add_node("clarify", _clarification_node)
     builder.add_node("approval", _approval_node)
     builder.add_node("execute_tool", _execute_tool_node)
+    builder.add_node("verify_step", _verify_step_node)
+    builder.add_node("verify_goal", _verify_goal_node)
     builder.add_node("conclude", _conclude_node)
 
     builder.add_edge(START, "reason")
@@ -1633,6 +2426,7 @@ def build_agent_state_graph(
             "clarify": "clarify",
             "approval": "approval",
             "execute_tool": "execute_tool",
+            "verify_goal": "verify_goal",
             "conclude": "conclude",
             "stop": END,
         },
@@ -1653,7 +2447,27 @@ def build_agent_state_graph(
         {
             "reason": "reason",
             "execute_tool": "execute_tool",
+            "verify_step": "verify_step",
             "approval": "approval",
+            "stop": END,
+        },
+    )
+    builder.add_conditional_edges(
+        "verify_step",
+        _route_next,
+        {
+            "reason": "reason",
+            "execute_tool": "execute_tool",
+            "approval": "approval",
+            "stop": END,
+        },
+    )
+    builder.add_conditional_edges(
+        "verify_goal",
+        _route_next,
+        {
+            "conclude": "conclude",
+            "reason": "reason",
             "stop": END,
         },
     )

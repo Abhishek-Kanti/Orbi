@@ -8,7 +8,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from orbi.modules.mod03_tasks import TaskStatus
+from orbi.modules.mod03_tasks import TaskStatus, VerificationStatus
 from orbi.modules.mod07_tool_registry import ToolDefinition
 
 
@@ -185,6 +185,10 @@ class ModelGenerateResponse:
     clarification_request: dict[str, Any] | None = None
 
 
+DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK = 6
+HARD_MAX_VERIFICATION_PROBES_PER_TASK = 6
+
+
 @dataclass(frozen=True)
 class TaskBudget:
     """Hard per-task execution guardrails enforced across LangGraph turns."""
@@ -194,6 +198,7 @@ class TaskBudget:
     max_execution_seconds: float = 120.0
     max_spend_usd: float = 0.0
     max_safe_tool_retries: int = 2
+    max_verification_probes_per_task: int = DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK
 
     def __post_init__(self) -> None:
         if self.max_steps < 1:
@@ -206,6 +211,14 @@ class TaskBudget:
             raise ValueError("max_spend_usd must be >= 0")
         if self.max_safe_tool_retries < 0:
             raise ValueError("max_safe_tool_retries must be >= 0")
+        if (
+            self.max_verification_probes_per_task < 0
+            or self.max_verification_probes_per_task > HARD_MAX_VERIFICATION_PROBES_PER_TASK
+        ):
+            raise ValueError(
+                "max_verification_probes_per_task must be between 0 and "
+                f"{HARD_MAX_VERIFICATION_PROBES_PER_TASK}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize budget constraints into JSON-safe checkpoint dictionary."""
@@ -215,6 +228,7 @@ class TaskBudget:
             "max_execution_seconds": float(self.max_execution_seconds),
             "max_spend_usd": float(self.max_spend_usd),
             "max_safe_tool_retries": int(self.max_safe_tool_retries),
+            "max_verification_probes_per_task": int(self.max_verification_probes_per_task),
         }
 
     @classmethod
@@ -226,6 +240,12 @@ class TaskBudget:
             max_execution_seconds=float(data["max_execution_seconds"]),
             max_spend_usd=float(data["max_spend_usd"]),
             max_safe_tool_retries=int(data.get("max_safe_tool_retries", 2)),
+            max_verification_probes_per_task=int(
+                data.get(
+                    "max_verification_probes_per_task",
+                    DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK,
+                )
+            ),
         )
 
 
@@ -269,5 +289,7 @@ class TurnOutcome:
     usage: BudgetUsage = field(default_factory=BudgetUsage)
     error_code: str | None = None
     error_message: str | None = None
+    verification_status: VerificationStatus | None = None
+    verification_summary: dict[str, Any] | None = None
     trace_id: UUID | None = None
     correlation_id: UUID | None = None

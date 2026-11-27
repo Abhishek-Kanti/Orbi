@@ -191,6 +191,7 @@ class OrbiRuntimeContainer:
                 audit_service=self.audit_service,
                 approval_hmac_secret=hmac_secret,
                 allow_sensitive_tool_execution=False,
+                max_verification_probes_per_task=self.settings.max_verification_probes_per_task,
             )
 
             if self.settings.memory_tools_enabled:

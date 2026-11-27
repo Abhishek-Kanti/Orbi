@@ -15,7 +15,12 @@ from psycopg.types.json import Jsonb
 from orbi.db.pool import DatabasePools
 from orbi.logging_config import log_context, log_event
 from orbi.modules.mod03_tasks import TaskExecutionSnapshot, TaskStatePort, TaskStatus
-from orbi.modules.mod07_tool_registry import SensitivityTier, ToolDefinition, ToolRegistry
+from orbi.modules.mod07_tool_registry import (
+    SensitivityTier,
+    ToolDefinition,
+    ToolRegistry,
+    parse_semver,
+)
 from orbi.modules.mod08_gateway.errors import (
     ApprovalInvalidatedError,
     ApprovalRequiredError,
@@ -24,6 +29,7 @@ from orbi.modules.mod08_gateway.errors import (
     GatewayError,
     ImmutableRetryIdentityError,
     InvalidToolArgumentsError,
+    InvalidVerificationProbeError,
     SafeRetryableToolError,
     StaleClaimEpochFencedError,
     TaskCancelledOrNotRunnableError,
@@ -32,21 +38,28 @@ from orbi.modules.mod08_gateway.errors import (
     ToolAdapterNotRegisteredError,
     UncertainExecutionEscalationError,
     UnknownOrDisabledToolError,
+    VerificationProbeBudgetExceededError,
+    VerificationProbeNotReadOnlyError,
 )
 from orbi.modules.mod08_gateway.models import (
+    DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK,
+    HARD_MAX_VERIFICATION_PROBES_PER_TASK,
+    ReceiptKind,
     ReceiptStatus,
     ReconciliationProbe,
     ToolAdapter,
     ToolCallIntent,
     ToolExecutionContext,
     ToolExecutionResult,
+    VerificationProbeBudgetUsage,
+    VerificationProbeIntent,
 )
 from orbi.modules.mod08_gateway.sanitization import (
     provenance_for_adapter,
     sanitize_tool_output,
 )
 from orbi.modules.mod09_authz import AuthorizationService, format_ref
-from orbi.modules.mod15_audit import AuditOutcome, AuditService
+from orbi.modules.mod15_audit import AuditOutcome, AuditService, VerificationAuditEventType
 from orbi.security import (
     compute_approval_binding_digest,
     compute_canonical_arguments_hash,
@@ -77,6 +90,8 @@ _RECEIPT_COLUMNS = """
     provider_reference_id,
     sanitized_output,
     error_code,
+    receipt_kind,
+    parent_action_receipt_id,
     created_at,
     updated_at
 """
@@ -117,6 +132,7 @@ class ToolExecutionGateway:
         clock: Callable[[], datetime] | None = None,
         approval_hmac_secret: bytes | str | None = None,
         allow_sensitive_tool_execution: bool = False,
+        max_verification_probes_per_task: int = DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK,
         _v02_approval_execution_unlock_token: str | None = None,
     ) -> None:
         if allow_sensitive_tool_execution and (
@@ -126,6 +142,16 @@ class ToolExecutionGateway:
                 "allow_sensitive_tool_execution=True is prohibited in the Orbi v0.1 runtime: "
                 "SENSITIVE_WRITE and IRREVERSIBLE tools must remain hard-blocked until v0.2"
             )
+        if (
+            isinstance(max_verification_probes_per_task, bool)
+            or not isinstance(max_verification_probes_per_task, int)
+            or max_verification_probes_per_task < 0
+            or max_verification_probes_per_task > HARD_MAX_VERIFICATION_PROBES_PER_TASK
+        ):
+            raise ValueError(
+                "max_verification_probes_per_task must be an integer between 0 and "
+                f"{HARD_MAX_VERIFICATION_PROBES_PER_TASK}"
+            )
         self._pools = pools
         self._tool_registry = tool_registry
         self._authz_service = authz_service
@@ -134,6 +160,7 @@ class ToolExecutionGateway:
         self._clock = clock or _default_clock
         self._approval_hmac_secret = _coerce_secret(approval_hmac_secret)
         self._allow_sensitive_tool_execution = bool(allow_sensitive_tool_execution)
+        self._max_verification_probes_per_task = int(max_verification_probes_per_task)
         self._adapters: dict[str, ToolAdapter] = {}
         self._reconciliation_probes: dict[str, ReconciliationProbe] = {}
 
@@ -183,6 +210,43 @@ class ToolExecutionGateway:
                 """,
                 (task_id, execution_id, logical_step_id),
             ).fetchone()
+
+    def get_task_verification_probe_usage(
+        self,
+        task_id: UUID,
+        *,
+        max_probes_override: int | None = None,
+    ) -> VerificationProbeBudgetUsage:
+        """Return persisted task-scoped verification probe budget usage across all executions."""
+        effective_max = self._max_verification_probes_per_task
+        if max_probes_override is not None:
+            if (
+                isinstance(max_probes_override, bool)
+                or not isinstance(max_probes_override, int)
+                or max_probes_override < 0
+                or max_probes_override > HARD_MAX_VERIFICATION_PROBES_PER_TASK
+            ):
+                raise ValueError(
+                    "max_probes_override must be an integer between 0 and "
+                    f"{HARD_MAX_VERIFICATION_PROBES_PER_TASK}"
+                )
+            effective_max = min(effective_max, max_probes_override)
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS probe_count
+                FROM orbi_app.step_execution_receipts
+                WHERE task_id = %s AND receipt_kind = 'VERIFICATION_PROBE'
+                """,
+                (task_id,),
+            ).fetchone()
+        used = int(row["probe_count"]) if row is not None else 0
+        return VerificationProbeBudgetUsage(
+            task_id=task_id,
+            probes_used=used,
+            max_probes=effective_max,
+            remaining=max(0, effective_max - used),
+        )
 
     def _audit(
         self,
@@ -365,19 +429,90 @@ class ToolExecutionGateway:
 
     def execute_tool_intent(self, intent: ToolCallIntent) -> ToolExecutionResult:
         """Execute a tool call strictly through MOD-08 Gates 1-8 (fail closed)."""
+        return self._execute_with_logging(
+            intent,
+            receipt_kind=ReceiptKind.ACTION,
+            parent_action_receipt_id=None,
+            max_verification_probes=None,
+        )
+
+    def execute_verification_probe(
+        self,
+        intent: VerificationProbeIntent,
+    ) -> ToolExecutionResult:
+        """Execute a READ_ONLY verification probe linked to an existing action receipt (fail closed).
+
+        Reuses MOD-08's authorization, schema validation, sanitization, receipt, and claim-epoch
+        enforcement while strictly prohibiting non-READ_ONLY tools, never modifying or replaying the
+        parent action receipt, and enforcing the task-scoped verification probe cap.
+        """
+        if (
+            isinstance(intent.max_verification_probes_per_task, bool)
+            or not isinstance(intent.max_verification_probes_per_task, int)
+            or intent.max_verification_probes_per_task < 0
+            or intent.max_verification_probes_per_task > HARD_MAX_VERIFICATION_PROBES_PER_TASK
+        ):
+            raise InvalidToolArgumentsError(
+                "max_verification_probes_per_task must be an integer between 0 and "
+                f"{HARD_MAX_VERIFICATION_PROBES_PER_TASK}"
+            )
+        effective_probe_cap = min(
+            self._max_verification_probes_per_task,
+            intent.max_verification_probes_per_task,
+        )
+        wrapped_intent = ToolCallIntent(
+            tenant_id=intent.tenant_id,
+            actor_user_id=intent.actor_user_id,
+            agent_id=intent.agent_id,
+            instance_id=intent.instance_id,
+            task_id=intent.task_id,
+            execution_id=intent.execution_id,
+            logical_step_id=intent.logical_step_id,
+            tool_id=intent.probe_tool_id,
+            arguments=intent.arguments,
+            target_resource=intent.target_resource,
+            worker_id=intent.worker_id,
+            claim_epoch=intent.claim_epoch,
+            correlation_id=intent.correlation_id,
+            tool_version=intent.probe_tool_version,
+            expected_task_version=intent.expected_task_version,
+            resume_token_id=intent.resume_token_id,
+            approval_id=None,
+        )
+        return self._execute_with_logging(
+            wrapped_intent,
+            receipt_kind=ReceiptKind.VERIFICATION_PROBE,
+            parent_action_receipt_id=intent.parent_action_receipt_id,
+            max_verification_probes=effective_probe_cap,
+        )
+
+    def _execute_with_logging(
+        self,
+        intent: ToolCallIntent,
+        *,
+        receipt_kind: ReceiptKind,
+        parent_action_receipt_id: UUID | None,
+        max_verification_probes: int | None,
+    ) -> ToolExecutionResult:
         correlation_id = intent.correlation_id or uuid4()
         started = time.monotonic()
         log_meta: dict[str, Any] = {
             "tool_id": intent.tool_id,
             "logical_step_id": intent.logical_step_id,
+            "receipt_kind": receipt_kind.value,
             "argument_keys": sorted(str(k) for k in intent.arguments.keys()),
         }
+        if parent_action_receipt_id is not None:
+            log_meta["parent_action_receipt_id"] = str(parent_action_receipt_id)
         with log_context(correlation_id=correlation_id, task_id=intent.task_id):
             try:
                 result = self._execute_tool_intent_core(
                     intent,
                     correlation_id=correlation_id,
                     log_meta=log_meta,
+                    receipt_kind=receipt_kind,
+                    parent_action_receipt_id=parent_action_receipt_id,
+                    max_verification_probes=max_verification_probes,
                 )
             except (
                 UnknownOrDisabledToolError,
@@ -391,6 +526,9 @@ class ToolExecutionGateway:
                 TaskNotRunnableError,
                 ImmutableRetryIdentityError,
                 ToolAdapterNotRegisteredError,
+                VerificationProbeNotReadOnlyError,
+                InvalidVerificationProbeError,
+                VerificationProbeBudgetExceededError,
             ) as exc:
                 log_event(
                     _LOGGER,
@@ -441,10 +579,15 @@ class ToolExecutionGateway:
                 )
                 raise
 
+            executed_event = (
+                "gateway.verification_probe.executed"
+                if receipt_kind == ReceiptKind.VERIFICATION_PROBE
+                else "gateway.tool.executed"
+            )
             log_event(
                 _LOGGER,
                 logging.INFO,
-                "gateway.tool.executed",
+                executed_event,
                 f"Executed governed tool {result.tool_id}",
                 module="MOD-08",
                 task_id=intent.task_id,
@@ -462,12 +605,76 @@ class ToolExecutionGateway:
             )
             return result
 
+    def _validate_parent_action_receipt(
+        self,
+        *,
+        intent: ToolCallIntent,
+        resolved_probe_tool: ToolDefinition,
+        parent_action_receipt_id: UUID,
+        correlation_id: UUID,
+    ) -> dict[str, Any]:
+        """Read-only validation of the parent ACTION receipt and its pinned probe contract."""
+        parent = self.get_receipt(parent_action_receipt_id)
+        failure_reason: str | None = None
+        if parent is None:
+            failure_reason = "PARENT_RECEIPT_NOT_FOUND"
+        elif parent["receipt_kind"] != ReceiptKind.ACTION.value:
+            failure_reason = "PARENT_RECEIPT_NOT_ACTION"
+        elif (
+            parent["tenant_id"] != intent.tenant_id
+            or parent["task_id"] != intent.task_id
+            or parent["execution_id"] != intent.execution_id
+        ):
+            failure_reason = "PARENT_RECEIPT_IDENTITY_MISMATCH"
+        elif parent["status"] != ReceiptStatus.CONFIRMED_SUCCESS.value:
+            failure_reason = f"PARENT_RECEIPT_STATUS_{parent['status']}"
+        else:
+            parent_tool = self._tool_registry.get_tool_definition(
+                parent["tool_id"],
+                version=parent["tool_version"],
+                include_disabled=True,
+            )
+            if (
+                parent_tool is not None
+                and parent_tool.verification_spec is not None
+                and parent_tool.verification_spec.probe_tool_id is not None
+            ):
+                spec = parent_tool.verification_spec
+                if (
+                    resolved_probe_tool.tool_id != spec.probe_tool_id
+                    or resolved_probe_tool.tool_version != spec.probe_tool_version
+                ):
+                    failure_reason = "PARENT_VERIFICATION_SPEC_MISMATCH"
+
+        if failure_reason is not None:
+            self._audit(
+                intent=intent,
+                correlation_id=correlation_id,
+                event_type="gateway.verification_probe.invalid_parent_receipt",
+                outcome=AuditOutcome.DENIED,
+                actor=intent.worker_id,
+                details={
+                    "parent_action_receipt_id": str(parent_action_receipt_id),
+                    "probe_tool_id": intent.tool_id,
+                    "probe_tool_version": resolved_probe_tool.tool_version,
+                    "reason": failure_reason,
+                },
+            )
+            raise InvalidVerificationProbeError(
+                f"Invalid parent_action_receipt_id {parent_action_receipt_id}: {failure_reason}"
+            )
+        assert parent is not None
+        return parent
+
     def _execute_tool_intent_core(
         self,
         intent: ToolCallIntent,
         *,
         correlation_id: UUID,
         log_meta: dict[str, Any],
+        receipt_kind: ReceiptKind = ReceiptKind.ACTION,
+        parent_action_receipt_id: UUID | None = None,
+        max_verification_probes: int | None = None,
     ) -> ToolExecutionResult:
         now = _as_utc(self._clock())
 
@@ -476,10 +683,49 @@ class ToolExecutionGateway:
         if not intent.worker_id or not intent.worker_id.strip():
             raise InvalidToolArgumentsError("worker_id must not be empty")
 
+        is_verification_probe = receipt_kind == ReceiptKind.VERIFICATION_PROBE
+        pinned_probe_version: str | None = intent.tool_version
+        if is_verification_probe:
+            if pinned_probe_version is None or not pinned_probe_version.strip():
+                self._audit(
+                    intent=intent,
+                    correlation_id=correlation_id,
+                    event_type="gateway.verification_probe.missing_version",
+                    outcome=AuditOutcome.DENIED,
+                    actor=intent.worker_id,
+                    details={
+                        "probe_tool_id": intent.tool_id,
+                        "parent_action_receipt_id": (
+                            str(parent_action_receipt_id) if parent_action_receipt_id else None
+                        ),
+                    },
+                )
+                raise InvalidVerificationProbeError(
+                    "Verification probe execution requires an explicit pinned probe_tool_version"
+                )
+            pinned_probe_version = pinned_probe_version.strip()
+            try:
+                parse_semver(pinned_probe_version)
+            except ValueError as exc:
+                self._audit(
+                    intent=intent,
+                    correlation_id=correlation_id,
+                    event_type="gateway.verification_probe.invalid_version",
+                    outcome=AuditOutcome.DENIED,
+                    actor=intent.worker_id,
+                    details={
+                        "probe_tool_id": intent.tool_id,
+                        "probe_tool_version": pinned_probe_version,
+                    },
+                )
+                raise InvalidVerificationProbeError(
+                    f"Invalid verification probe_tool_version {pinned_probe_version!r}: {exc}"
+                ) from exc
+
         # Gate 1: Existence & Schema validation against MOD-07
         tool: ToolDefinition | None = self._tool_registry.get_tool_definition(
             intent.tool_id,
-            version=intent.tool_version,
+            version=pinned_probe_version if is_verification_probe else intent.tool_version,
             include_disabled=False,
         )
         if tool is None:
@@ -490,7 +736,7 @@ class ToolExecutionGateway:
                 outcome=AuditOutcome.DENIED,
                 details={
                     "tool_id": intent.tool_id,
-                    "tool_version": intent.tool_version,
+                    "tool_version": pinned_probe_version if is_verification_probe else intent.tool_version,
                 },
             )
             raise UnknownOrDisabledToolError(
@@ -498,6 +744,27 @@ class ToolExecutionGateway:
             )
         log_meta["tool_version"] = tool.tool_version
         log_meta["sensitivity_tier"] = tool.sensitivity_tier.value
+
+        if is_verification_probe and tool.sensitivity_tier != SensitivityTier.READ_ONLY:
+            self._audit(
+                intent=intent,
+                correlation_id=correlation_id,
+                event_type="gateway.verification_probe.non_readonly_blocked",
+                outcome=AuditOutcome.DENIED,
+                actor=intent.worker_id,
+                details={
+                    "tool_id": tool.tool_id,
+                    "tool_version": tool.tool_version,
+                    "sensitivity_tier": tool.sensitivity_tier.value,
+                    "parent_action_receipt_id": (
+                        str(parent_action_receipt_id) if parent_action_receipt_id else None
+                    ),
+                },
+            )
+            raise VerificationProbeNotReadOnlyError(
+                f"Verification probe path only permits READ_ONLY tools; "
+                f"{tool.tool_id!r} has sensitivity_tier={tool.sensitivity_tier.value}"
+            )
 
         try:
             canonical_target_resource = format_ref("resource", intent.target_resource)
@@ -526,6 +793,18 @@ class ToolExecutionGateway:
             snapshot=pre_snapshot,
             now=now,
         )
+
+        if is_verification_probe:
+            if parent_action_receipt_id is None:
+                raise InvalidVerificationProbeError(
+                    "Verification probe requires a parent_action_receipt_id"
+                )
+            self._validate_parent_action_receipt(
+                intent=intent,
+                resolved_probe_tool=tool,
+                parent_action_receipt_id=parent_action_receipt_id,
+                correlation_id=correlation_id,
+            )
 
         # Gate 3: Stage-2 OpenFGA Authorization (fail closed on deny or unavailability)
         authz_result = self._authz_service.authorize_tool_execution(
@@ -642,6 +921,7 @@ class ToolExecutionGateway:
 
         provenance = provenance_for_adapter(tool.adapter_type)
         identity_violation_details: dict[str, Any] | None = None
+        probe_budget_exceeded: tuple[int, int] | None = None
         existing_receipt: dict[str, Any] | None = None
 
         with self._pools.app_connection() as conn:
@@ -664,6 +944,8 @@ class ToolExecutionGateway:
                     or existing_receipt["target_resource"] != canonical_target_resource
                     or existing_receipt["approval_id"] != intent.approval_id
                     or existing_receipt["action_idempotency_key"] != action_key
+                    or existing_receipt["receipt_kind"] != receipt_kind.value
+                    or existing_receipt["parent_action_receipt_id"] != parent_action_receipt_id
                 )
                 if mismatch:
                     identity_violation_details = {
@@ -672,6 +954,8 @@ class ToolExecutionGateway:
                         "attempted_key": action_key,
                         "persisted_tool": f"{existing_receipt['tool_id']}@{existing_receipt['tool_version']}",
                         "attempted_tool": f"{tool.tool_id}@{tool.tool_version}",
+                        "persisted_receipt_kind": existing_receipt["receipt_kind"],
+                        "attempted_receipt_kind": receipt_kind.value,
                     }
                 elif existing_receipt["status"] == ReceiptStatus.DISPATCHING.value:
                     conn.execute(
@@ -684,63 +968,117 @@ class ToolExecutionGateway:
                     )
                     existing_receipt["status"] = ReceiptStatus.UNKNOWN_OUTCOME.value
             else:
-                new_receipt_id = uuid4()
-                existing_receipt = conn.execute(
-                    f"""
-                    INSERT INTO orbi_app.step_execution_receipts (
-                        receipt_id,
-                        tenant_id,
-                        task_id,
-                        execution_id,
-                        logical_step_id,
-                        tool_id,
-                        tool_version,
-                        canonical_arguments_hash,
-                        target_resource,
-                        approval_id,
-                        action_idempotency_key,
-                        external_idempotency_mode,
-                        reconciliation_probe_tool_id,
-                        status,
-                        policy_version
+                if is_verification_probe:
+                    effective_cap = (
+                        self._max_verification_probes_per_task
+                        if max_verification_probes is None
+                        else min(self._max_verification_probes_per_task, max_verification_probes)
                     )
-                    VALUES (
-                        %(receipt_id)s,
-                        %(tenant_id)s,
-                        %(task_id)s,
-                        %(execution_id)s,
-                        %(logical_step_id)s,
-                        %(tool_id)s,
-                        %(tool_version)s,
-                        %(canonical_arguments_hash)s,
-                        %(target_resource)s,
-                        %(approval_id)s,
-                        %(action_idempotency_key)s,
-                        %(external_idempotency_mode)s,
-                        %(reconciliation_probe_tool_id)s,
-                        %(status)s,
-                        %(policy_version)s
+                    conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext('orbi:probe_budget:' || %s))",
+                        (str(intent.task_id),),
                     )
-                    RETURNING {_RECEIPT_COLUMNS}
-                    """,
-                    {
-                        "receipt_id": new_receipt_id,
-                        "tenant_id": intent.tenant_id,
-                        "task_id": intent.task_id,
-                        "execution_id": intent.execution_id,
-                        "logical_step_id": intent.logical_step_id,
-                        "tool_id": tool.tool_id,
-                        "tool_version": tool.tool_version,
-                        "canonical_arguments_hash": canonical_args_hash,
-                        "target_resource": canonical_target_resource,
-                        "approval_id": intent.approval_id,
-                        "action_idempotency_key": action_key,
-                        "external_idempotency_mode": tool.external_idempotency_mode.value,
-                        "reconciliation_probe_tool_id": tool.reconciliation_probe_tool_id,
-                        "status": ReceiptStatus.PREPARED.value,
-                        "policy_version": effective_policy_version,
-                    },
-                ).fetchone()
+                    count_row = conn.execute(
+                        """
+                        SELECT COUNT(*) AS probe_count
+                        FROM orbi_app.step_execution_receipts
+                        WHERE task_id = %s AND receipt_kind = 'VERIFICATION_PROBE'
+                        """,
+                        (intent.task_id,),
+                    ).fetchone()
+                    probes_used = int(count_row["probe_count"]) if count_row is not None else 0
+                    if probes_used >= effective_cap:
+                        probe_budget_exceeded = (probes_used, effective_cap)
+
+                if probe_budget_exceeded is None:
+                    new_receipt_id = uuid4()
+                    existing_receipt = conn.execute(
+                        f"""
+                        INSERT INTO orbi_app.step_execution_receipts (
+                            receipt_id,
+                            tenant_id,
+                            task_id,
+                            execution_id,
+                            logical_step_id,
+                            tool_id,
+                            tool_version,
+                            canonical_arguments_hash,
+                            target_resource,
+                            approval_id,
+                            action_idempotency_key,
+                            external_idempotency_mode,
+                            reconciliation_probe_tool_id,
+                            status,
+                            policy_version,
+                            receipt_kind,
+                            parent_action_receipt_id
+                        )
+                        VALUES (
+                            %(receipt_id)s,
+                            %(tenant_id)s,
+                            %(task_id)s,
+                            %(execution_id)s,
+                            %(logical_step_id)s,
+                            %(tool_id)s,
+                            %(tool_version)s,
+                            %(canonical_arguments_hash)s,
+                            %(target_resource)s,
+                            %(approval_id)s,
+                            %(action_idempotency_key)s,
+                            %(external_idempotency_mode)s,
+                            %(reconciliation_probe_tool_id)s,
+                            %(status)s,
+                            %(policy_version)s,
+                            %(receipt_kind)s,
+                            %(parent_action_receipt_id)s
+                        )
+                        RETURNING {_RECEIPT_COLUMNS}
+                        """,
+                        {
+                            "receipt_id": new_receipt_id,
+                            "tenant_id": intent.tenant_id,
+                            "task_id": intent.task_id,
+                            "execution_id": intent.execution_id,
+                            "logical_step_id": intent.logical_step_id,
+                            "tool_id": tool.tool_id,
+                            "tool_version": tool.tool_version,
+                            "canonical_arguments_hash": canonical_args_hash,
+                            "target_resource": canonical_target_resource,
+                            "approval_id": intent.approval_id,
+                            "action_idempotency_key": action_key,
+                            "external_idempotency_mode": tool.external_idempotency_mode.value,
+                            "reconciliation_probe_tool_id": tool.reconciliation_probe_tool_id,
+                            "status": ReceiptStatus.PREPARED.value,
+                            "policy_version": effective_policy_version,
+                            "receipt_kind": receipt_kind.value,
+                            "parent_action_receipt_id": parent_action_receipt_id,
+                        },
+                    ).fetchone()
+
+        if probe_budget_exceeded is not None:
+            probes_used, effective_cap = probe_budget_exceeded
+            self._audit(
+                intent=intent,
+                correlation_id=correlation_id,
+                event_type="VERIFICATION_PROBE_BUDGET_EXCEEDED",
+                outcome=AuditOutcome.DENIED,
+                actor=intent.worker_id,
+                details={
+                    "tool_id": tool.tool_id,
+                    "parent_action_receipt_id": (
+                        str(parent_action_receipt_id) if parent_action_receipt_id else None
+                    ),
+                    "probes_used": probes_used,
+                    "max_probes": effective_cap,
+                },
+            )
+            raise VerificationProbeBudgetExceededError(
+                f"Task {intent.task_id} exhausted verification probe budget "
+                f"({probes_used}/{effective_cap})",
+                task_id=intent.task_id,
+                probes_used=probes_used,
+                max_probes=effective_cap,
+            )
 
         if identity_violation_details is not None:
             self._audit(
@@ -770,6 +1108,10 @@ class ToolExecutionGateway:
                 actor=intent.worker_id,
                 details={
                     "receipt_id": str(receipt_id),
+                    "receipt_kind": receipt_kind.value,
+                    "parent_action_receipt_id": (
+                        str(parent_action_receipt_id) if parent_action_receipt_id else None
+                    ),
                     "action_idempotency_key": action_key,
                     "tool_id": tool.tool_id,
                     "tool_version": tool.tool_version,
@@ -787,6 +1129,8 @@ class ToolExecutionGateway:
                 output=replayed_output,
                 provider_reference_id=existing_receipt["provider_reference_id"],
                 replayed_from_receipt=True,
+                receipt_kind=receipt_kind,
+                parent_action_receipt_id=parent_action_receipt_id,
             )
 
         if receipt_status == ReceiptStatus.CONFIRMED_FAILURE_TERMINAL:
@@ -1109,6 +1453,21 @@ class ToolExecutionGateway:
             ) from exc
 
         # Gate 6 & 7: Governed Adapter Dispatch
+        if is_verification_probe:
+            self._audit_service.record_verification_event(
+                event_type=VerificationAuditEventType.VERIFICATION_STARTED,
+                correlation_id=correlation_id,
+                tenant_id=intent.tenant_id,
+                task_id=intent.task_id,
+                actor=intent.worker_id,
+                execution_id=intent.execution_id,
+                action_receipt_id=parent_action_receipt_id,
+                probe_receipt_id=receipt_id,
+                scope="STEP",
+                probe_tool_id=tool.tool_id,
+                verification_method="READ_BACK_PROBE",
+                details={"probe_tool_version": tool.tool_version},
+            )
         try:
             raw_output = adapter(exec_ctx, dict(intent.arguments))
         except SafeRetryableToolError as exc:
@@ -1288,6 +1647,10 @@ class ToolExecutionGateway:
             actor=intent.worker_id,
             details={
                 "receipt_id": str(receipt_id),
+                "receipt_kind": receipt_kind.value,
+                "parent_action_receipt_id": (
+                    str(parent_action_receipt_id) if parent_action_receipt_id else None
+                ),
                 "action_idempotency_key": action_key,
                 "tool_id": tool.tool_id,
                 "tool_version": tool.tool_version,
@@ -1309,6 +1672,8 @@ class ToolExecutionGateway:
             output=sanitized_output,
             provider_reference_id=provider_ref,
             cancelled_after_external_commit=cancelled_race,
+            receipt_kind=receipt_kind,
+            parent_action_receipt_id=parent_action_receipt_id,
         )
 
     def _verify_approval_binding(

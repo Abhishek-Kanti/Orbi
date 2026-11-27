@@ -20,6 +20,17 @@ class ReceiptStatus(StrEnum):
     UNKNOWN_OUTCOME = "UNKNOWN_OUTCOME"
 
 
+class ReceiptKind(StrEnum):
+    """Distinguishes governed action receipts from READ_ONLY verification probe receipts."""
+
+    ACTION = "ACTION"
+    VERIFICATION_PROBE = "VERIFICATION_PROBE"
+
+
+DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK = 6
+HARD_MAX_VERIFICATION_PROBES_PER_TASK = 6
+
+
 class OutputProvenance(StrEnum):
     """Trust provenance attached to sanitized observations leaving MOD-08."""
 
@@ -69,6 +80,40 @@ class ToolExecutionContext:
 
 
 @dataclass(frozen=True)
+class VerificationProbeIntent:
+    """Structured READ_ONLY verification probe intent submitted to MOD-08."""
+
+    tenant_id: UUID
+    actor_user_id: UUID
+    agent_id: str
+    instance_id: str
+    task_id: UUID
+    execution_id: UUID
+    parent_action_receipt_id: UUID
+    logical_step_id: str
+    probe_tool_id: str
+    arguments: Mapping[str, Any]
+    target_resource: str
+    worker_id: str
+    claim_epoch: int
+    correlation_id: UUID | None = None
+    probe_tool_version: str | None = None
+    expected_task_version: int | None = None
+    resume_token_id: UUID | None = None
+    max_verification_probes_per_task: int = DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK
+
+
+@dataclass(frozen=True)
+class VerificationProbeBudgetUsage:
+    """Task-scoped verification probe budget accounting snapshot."""
+
+    task_id: UUID
+    probes_used: int
+    max_probes: int
+    remaining: int
+
+
+@dataclass(frozen=True)
 class ToolExecutionResult:
     """Normalized Gateway outcome returned cleanly to callers."""
 
@@ -84,6 +129,8 @@ class ToolExecutionResult:
     replayed_from_receipt: bool = False
     reconciled_via_probe: bool = False
     cancelled_after_external_commit: bool = False
+    receipt_kind: ReceiptKind = ReceiptKind.ACTION
+    parent_action_receipt_id: UUID | None = None
 
 
 ToolAdapter = Callable[[ToolExecutionContext, Mapping[str, Any]], Mapping[str, Any]]

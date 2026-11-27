@@ -205,6 +205,7 @@ def test_m5_exact_schema_tables(db_pools: DatabasePools) -> None:
         "tenants",
         "tool_definitions",
         "users",
+        "verification_records",
     ]
 
 

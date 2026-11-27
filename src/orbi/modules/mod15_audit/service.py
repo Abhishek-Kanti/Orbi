@@ -23,6 +23,23 @@ class AuditOutcome(StrEnum):
     FAILURE = "FAILURE"
 
 
+class VerificationAuditEventType(StrEnum):
+    """Canonical MOD-15 audit event types for Verification Loop V1."""
+
+    VERIFICATION_STARTED = "VERIFICATION_STARTED"
+    VERIFICATION_PASSED = "VERIFICATION_PASSED"
+    VERIFICATION_FAILED = "VERIFICATION_FAILED"
+    VERIFICATION_UNVERIFIED = "VERIFICATION_UNVERIFIED"
+
+
+_VERIFICATION_EVENT_OUTCOMES: dict[VerificationAuditEventType, AuditOutcome] = {
+    VerificationAuditEventType.VERIFICATION_STARTED: AuditOutcome.INFO,
+    VerificationAuditEventType.VERIFICATION_PASSED: AuditOutcome.SUCCESS,
+    VerificationAuditEventType.VERIFICATION_FAILED: AuditOutcome.FAILURE,
+    VerificationAuditEventType.VERIFICATION_UNVERIFIED: AuditOutcome.INFO,
+}
+
+
 class AuditService:
     """Append-only audit writer and reader for ``orbi_app.audit_events``."""
 
@@ -124,6 +141,65 @@ class AuditService:
                 (audit_event_id,),
             ).fetchone()
 
+    def record_verification_event(
+        self,
+        *,
+        event_type: VerificationAuditEventType | str,
+        correlation_id: UUID,
+        tenant_id: UUID,
+        task_id: UUID,
+        actor: str,
+        execution_id: UUID | None = None,
+        verification_id: UUID | None = None,
+        action_receipt_id: UUID | None = None,
+        probe_receipt_id: UUID | None = None,
+        scope: str | None = None,
+        tool_id: str | None = None,
+        probe_tool_id: str | None = None,
+        verification_method: str | None = None,
+        status: str | None = None,
+        recoverable: bool | None = None,
+        mismatch_reason: str | None = None,
+        details: Mapping[str, Any] | None = None,
+        conn: psycopg.Connection[dict[str, Any]] | None = None,
+    ) -> UUID:
+        """Persist a redacted verification audit event with standardized task/receipt linkage."""
+        normalized_event = VerificationAuditEventType(event_type)
+        outcome = _VERIFICATION_EVENT_OUTCOMES[normalized_event]
+        payload: dict[str, Any] = dict(details or {})
+        if execution_id is not None:
+            payload["execution_id"] = str(execution_id)
+        if verification_id is not None:
+            payload["verification_id"] = str(verification_id)
+        if action_receipt_id is not None:
+            payload["action_receipt_id"] = str(action_receipt_id)
+        if probe_receipt_id is not None:
+            payload["probe_receipt_id"] = str(probe_receipt_id)
+        if scope is not None:
+            payload["scope"] = str(scope)
+        if tool_id is not None:
+            payload["tool_id"] = str(tool_id)
+        if probe_tool_id is not None:
+            payload["probe_tool_id"] = str(probe_tool_id)
+        if verification_method is not None:
+            payload["verification_method"] = str(verification_method)
+        if status is not None:
+            payload["status"] = str(status)
+        if recoverable is not None:
+            payload["recoverable"] = bool(recoverable)
+        if mismatch_reason is not None:
+            payload["mismatch_reason"] = str(mismatch_reason)
+        return self.record_event(
+            correlation_id=correlation_id,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            event_type=normalized_event.value,
+            actor=actor,
+            outcome=outcome,
+            details=payload,
+            conn=conn,
+        )
+
     def list_by_correlation(self, correlation_id: UUID) -> list[dict[str, Any]]:
         """List audit events for a correlation ID in chronological order."""
         with self._pools.app_connection() as conn:
@@ -145,4 +221,52 @@ class AuditService:
                 ORDER BY created_at ASC, audit_event_id ASC
                 """,
                 (correlation_id,),
+            ).fetchall()
+
+    def list_by_task(
+        self,
+        task_id: UUID,
+        *,
+        event_types: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
+        """List audit events for a task ID in chronological order, optionally filtered by type."""
+        with self._pools.app_connection() as conn:
+            if event_types:
+                return conn.execute(
+                    """
+                    SELECT
+                        audit_event_id,
+                        tenant_id,
+                        correlation_id,
+                        task_id,
+                        interaction_id,
+                        event_type,
+                        actor,
+                        outcome,
+                        details,
+                        created_at
+                    FROM orbi_app.audit_events
+                    WHERE task_id = %s AND event_type = ANY(%s)
+                    ORDER BY created_at ASC, audit_event_id ASC
+                    """,
+                    (task_id, list(event_types)),
+                ).fetchall()
+            return conn.execute(
+                """
+                SELECT
+                    audit_event_id,
+                    tenant_id,
+                    correlation_id,
+                    task_id,
+                    interaction_id,
+                    event_type,
+                    actor,
+                    outcome,
+                    details,
+                    created_at
+                FROM orbi_app.audit_events
+                WHERE task_id = %s
+                ORDER BY created_at ASC, audit_event_id ASC
+                """,
+                (task_id,),
             ).fetchall()

@@ -295,6 +295,15 @@ class OrbiSettings(BaseSettings):
         le=10,
         description="Maximum number of conversational structured user choices allowed per task.",
     )
+    max_verification_probes_per_task: int = Field(
+        default=6,
+        ge=0,
+        le=6,
+        description=(
+            "Hard per-task ceiling on READ_ONLY verification probes (reserved separately from "
+            "reasoning max_steps and persisted across executions of the same task)."
+        ),
+    )
     default_max_steps_per_task: int = Field(
         default=8,
         ge=1,

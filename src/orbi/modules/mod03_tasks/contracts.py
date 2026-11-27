@@ -11,6 +11,8 @@ from uuid import UUID, uuid4
 
 import psycopg
 
+from orbi.modules.mod07_tool_registry import VerificationMethod
+
 
 class TaskStatus(StrEnum):
     """Canonical MOD-03 task lifecycle states (HLD Section D.1)."""
@@ -112,6 +114,22 @@ class OutboxStatus(StrEnum):
     PROCESSING = "PROCESSING"
     PROCESSED = "PROCESSED"
     SUPERSEDED = "SUPERSEDED"
+
+
+class VerificationScope(StrEnum):
+    """Granularity of a persisted verification evidence record."""
+
+    STEP = "STEP"
+    GOAL = "GOAL"
+
+
+class VerificationStatus(StrEnum):
+    """Orthogonal verification verdict persisted independently of ``TaskStatus``."""
+
+    NOT_REQUIRED = "NOT_REQUIRED"
+    VERIFIED = "VERIFIED"
+    UNVERIFIED = "UNVERIFIED"
+    FAILED = "FAILED"
 
 
 @dataclass(frozen=True)
@@ -339,6 +357,52 @@ class ReconcileSummary:
     expired_approvals: int
     requeued_outbox_events: int
     released_stale_task_leases: int
+
+
+@dataclass(frozen=True)
+class VerificationRecord:
+    """Append-only row from ``orbi_app.verification_records``."""
+
+    verification_id: UUID
+    tenant_id: UUID
+    task_id: UUID
+    execution_id: UUID
+    scope: VerificationScope
+    action_receipt_id: UUID | None
+    probe_receipt_id: UUID | None
+    tool_id: str | None
+    verification_method: VerificationMethod
+    status: VerificationStatus
+    expected_summary: dict[str, Any]
+    observed_summary: dict[str, Any]
+    mismatch_reason: str | None
+    recoverable: bool
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class VerificationSummary:
+    """Authoritative Option-A task verification summary orthogonal to ``TaskStatus``."""
+
+    status: VerificationStatus
+    checked_steps: int
+    verified_steps: int
+    unverified_steps: int
+    failed_steps: int
+    evidence_ids: tuple[UUID, ...] = ()
+    disclosure_note: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-safe summary structure for ``tasks.result_payload['verification']``."""
+        return {
+            "status": self.status.value,
+            "checked_steps": int(self.checked_steps),
+            "verified_steps": int(self.verified_steps),
+            "unverified_steps": int(self.unverified_steps),
+            "failed_steps": int(self.failed_steps),
+            "evidence_ids": [str(eid) for eid in self.evidence_ids],
+            "disclosure_note": self.disclosure_note,
+        }
 
 
 class TaskStatePort(Protocol):

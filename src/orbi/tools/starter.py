@@ -15,10 +15,14 @@ from orbi.modules.mod07_tool_registry import (
     AdapterType,
     ExternalIdempotencyMode,
     IsolationZone,
+    PostconditionAssertion,
     ResourceRelation,
     SensitivityTier,
     ToolDefinition,
     ToolRegistry,
+    ToolVerificationSpec,
+    VerificationMethod,
+    VerificationPolicy,
 )
 from orbi.modules.mod08_gateway import (
     TerminalToolError,
@@ -126,10 +130,10 @@ def build_list_notes_definition() -> ToolDefinition:
 
 
 def build_add_note_definition() -> ToolDefinition:
-    """Return MOD-07 metadata contract for ``notes.add_note`` (LOW_RISK_WRITE)."""
+    """Return MOD-07 metadata contract for ``notes.add_note`` (LOW_RISK_WRITE, verified via ``notes.list_notes@1.0.0``)."""
     return ToolDefinition(
         tool_id=NOTES_ADD_NOTE_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Add Personal Note",
         description="Persist a personal note under the Gateway-authorized notes resource.",
         adapter_type=AdapterType.NATIVE_PYTHON,
@@ -175,6 +179,28 @@ def build_add_note_definition() -> ToolDefinition:
         idempotent=False,
         external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
         required_resource_relation=ResourceRelation.WRITER,
+        verification_spec=ToolVerificationSpec(
+            policy=VerificationPolicy.REQUIRED,
+            method=VerificationMethod.READ_BACK_PROBE,
+            probe_tool_id=NOTES_LIST_NOTES_ID,
+            probe_tool_version="1.0.0",
+            probe_arg_mapping={"query": "action_output.title"},
+            assertions=(
+                PostconditionAssertion(
+                    kind="contains",
+                    probe_field="notes[*].note_id",
+                    expected_from="action_output",
+                    expected_path_or_value="note_id",
+                ),
+                PostconditionAssertion(
+                    kind="contains",
+                    probe_field="notes[*].title",
+                    expected_from="action_output",
+                    expected_path_or_value="title",
+                ),
+            ),
+            retry_delays_ms=(0, 50),
+        ),
     )
 
 

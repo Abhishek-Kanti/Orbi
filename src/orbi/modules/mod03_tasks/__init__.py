@@ -24,6 +24,10 @@ from orbi.modules.mod03_tasks.contracts import (
     TaskRecord,
     TaskStatePort,
     TaskStatus,
+    VerificationRecord,
+    VerificationScope,
+    VerificationStatus,
+    VerificationSummary,
     WaitingReason,
 )
 from orbi.modules.mod03_tasks.errors import (
@@ -38,6 +42,12 @@ from orbi.modules.mod03_tasks.errors import (
 )
 from orbi.modules.mod03_tasks.manager import TaskManager
 from orbi.modules.mod03_tasks.store import PostgresTaskStateStore
+from orbi.modules.mod03_tasks.verification import (
+    MAX_VERIFICATION_MISMATCH_REASON_CHARS,
+    MAX_VERIFICATION_SUMMARY_BYTES,
+    sanitize_verification_mismatch_reason,
+    sanitize_verification_summary,
+)
 from orbi.modules.mod03_tasks.worker import DurableTaskWorker
 
 __all__ = [
@@ -57,6 +67,8 @@ __all__ = [
     "InteractionSubmissionResult",
     "InteractionType",
     "InvalidTaskStateTransitionError",
+    "MAX_VERIFICATION_MISMATCH_REASON_CHARS",
+    "MAX_VERIFICATION_SUMMARY_BYTES",
     "OptimisticLockError",
     "OutboxEventRecord",
     "OutboxEventType",
@@ -75,5 +87,11 @@ __all__ = [
     "TaskRecord",
     "TaskStatePort",
     "TaskStatus",
+    "VerificationRecord",
+    "VerificationScope",
+    "VerificationStatus",
+    "VerificationSummary",
     "WaitingReason",
+    "sanitize_verification_mismatch_reason",
+    "sanitize_verification_summary",
 ]

@@ -90,3 +90,28 @@ class UncertainExecutionEscalationError(GatewayError):
         self.action_idempotency_key = action_idempotency_key
         self.tool_id = tool_id
         self.target_resource = target_resource
+
+
+class VerificationProbeNotReadOnlyError(GatewayError):
+    """Raised when a non-``READ_ONLY`` tool is submitted to ``execute_verification_probe``."""
+
+
+class InvalidVerificationProbeError(GatewayError):
+    """Raised when a verification probe references a missing, mismatched, or invalid parent receipt."""
+
+
+class VerificationProbeBudgetExceededError(GatewayError):
+    """Raised when a task exhausts its bounded, task-scoped verification probe budget."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        task_id: UUID,
+        probes_used: int,
+        max_probes: int,
+    ) -> None:
+        super().__init__(message)
+        self.task_id = task_id
+        self.probes_used = probes_used
+        self.max_probes = max_probes
