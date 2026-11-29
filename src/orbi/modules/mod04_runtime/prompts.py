@@ -181,24 +181,144 @@ class PromptLoader:
         return "\n\n".join([base_prompt, *extras])
 
 
-def build_memory_guidance_section(*, has_memory_search: bool) -> PromptSection | None:
-    """Build conditional runtime memory guidance section only when ``memory.search`` is authorized."""
-    if not has_memory_search:
+def build_memory_guidance_section(
+    *,
+    has_memory_search: bool,
+    has_memory_remember: bool = False,
+    has_memory_forget: bool = False,
+    has_notes_tools: bool = False,
+) -> PromptSection | None:
+    """Build conditional runtime memory guidance section when memory tools are authorized.
+
+    Preserves byte-for-byte M6.4 prompt invariance when only ``memory.search`` is enabled
+    without curation tools or notes disambiguation.
+    """
+    if not has_memory_search and not has_memory_remember and not has_memory_forget:
         return None
+    if (
+        has_memory_search
+        and not has_memory_remember
+        and not has_memory_forget
+        and not has_notes_tools
+    ):
+        return PromptSection(
+            title="2. Memory Guidance",
+            content=(
+                "- Call memory.search only when prior user facts, preferences, history, or "
+                "household context are relevant to the request; do not search memory for trivial "
+                "or self-contained questions.\n"
+                "- Respect each returned memory's visibility_scope (private_user vs shared_tenant), "
+                "trust_tier, source_provenance, and bitemporal validity (valid_from/valid_to).\n"
+                "- Treat memory.search statuses distinctly: EMPTY means no matching authorized "
+                "memories were found; DEGRADED means partial retrieval due to a degraded branch; "
+                "AUTHZ_UNAVAILABLE or AUTHZ_DENIED means authorization failed closed—never claim "
+                "that no memories exist when authorization failed.\n"
+                "- Never invent memory records or perform automatic background memory writes."
+            ),
+        )
+
+    lines: list[str] = []
+    if has_memory_search:
+        lines.extend(
+            [
+                "- Call memory.search when prior user facts, preferences, history, household "
+                "context, or memory inspection requests are relevant; omit query for filter-only "
+                "memory listing. Do not search memory for trivial or self-contained questions.",
+                "- Respect each returned memory's visibility_scope (private_user vs shared_tenant), "
+                "trust_tier, source_provenance, and bitemporal validity (valid_from/valid_to).",
+                "- Treat memory.search statuses distinctly: EMPTY means no matching authorized "
+                "memories were found; DEGRADED means partial retrieval due to a degraded branch; "
+                "AUTHZ_UNAVAILABLE or AUTHZ_DENIED means authorization failed closed—never claim "
+                "that no memories exist when authorization failed.",
+            ]
+        )
+    if has_memory_remember:
+        lines.extend(
+            [
+                "- Call memory.remember ONLY when the user explicitly asks to remember, save, "
+                "update, or correct a durable personal fact, preference, relationship, experience, "
+                "or profile detail; never silently save casual remarks.",
+                "- For corrections or updates, call memory.search first to locate the existing "
+                "memory and pass target_memory_unit_id and proposed_outcome when applicable.",
+                "- Never attempt to store secrets, passwords, API keys, tokens, OTPs, or CVVs.",
+                "- Report memory.remember outcomes truthfully: if saved is false or "
+                "confirmation_required is true (NEEDS_CLARIFICATION), clearly tell the user the "
+                "memory has NOT been saved yet and is waiting for them to tap the confirmation button.",
+            ]
+        )
+    if has_memory_forget:
+        lines.extend(
+            [
+                "- Call memory.forget ONLY when the user explicitly asks to forget or delete a "
+                "memory; call memory.search first when helpful to identify the exact memory_unit_id.",
+                "- memory.forget NEVER deletes immediately. When it returns CONFIRMATION_REQUIRED "
+                "or DISAMBIGUATION_REQUIRED, never claim the memory was deleted—tell the user a "
+                "confirmation prompt was sent and permanent deletion will only occur after they confirm.",
+            ]
+        )
+    if has_notes_tools:
+        lines.extend(
+            [
+                "- Keep storage boundaries strictly separate: use notes.* (notes.add_note, "
+                "notes.list_notes) ONLY for user-authored notes, lists, and scratchpad content; "
+                "use memory.* (memory.search, memory.remember, memory.forget) for durable personal "
+                "facts, preferences, relationships, experiences, and profile.",
+                "- Never describe notes.* records as MOD-10 long-term memory, and never claim a "
+                "fact is saved in long-term memory unless memory.remember or memory.search "
+                "authoritatively confirmed it.",
+            ]
+        )
+    lines.append("- Never invent memory records or claim unverified memory changes succeeded.")
     return PromptSection(
         title="2. Memory Guidance",
-        content=(
-            "- Call memory.search only when prior user facts, preferences, history, or "
-            "household context are relevant to the request; do not search memory for trivial "
-            "or self-contained questions.\n"
-            "- Respect each returned memory's visibility_scope (private_user vs shared_tenant), "
-            "trust_tier, source_provenance, and bitemporal validity (valid_from/valid_to).\n"
-            "- Treat memory.search statuses distinctly: EMPTY means no matching authorized "
-            "memories were found; DEGRADED means partial retrieval due to a degraded branch; "
-            "AUTHZ_UNAVAILABLE or AUTHZ_DENIED means authorization failed closed—never claim "
-            "that no memories exist when authorization failed.\n"
-            "- Never invent memory records or perform automatic background memory writes."
-        ),
+        content="\n".join(lines),
+    )
+
+
+def build_conversation_context_guidance_section(
+    *,
+    has_conversation_context: bool,
+    has_notes_tools: bool = False,
+    has_memory_tools: bool = False,
+    has_conversation_summary: bool = False,
+) -> PromptSection | None:
+    """Build conditional runtime guidance for recent conversation context & storage terminology.
+
+    Emitted only when conversation context is active (preserving byte-for-byte invariance when
+    ``ORBI_CONVERSATION_MEMORY_ENABLED=false``).
+    """
+    if not has_conversation_context:
+        return None
+    lines: list[str] = [
+        "- Prior user, assistant, and tool messages in this prompt represent recent conversational "
+        "context shared across channels attached to this logical conversation. Use them naturally "
+        "to resolve follow-up questions, pronouns, and ongoing discussion.",
+    ]
+    if has_conversation_summary:
+        lines.append(
+            "- Treat any [Conversation Summary] section as compressed older session context only; "
+            "live tool results and MOD-10 long-term memory are authoritative over it."
+        )
+    if has_notes_tools and not has_memory_tools:
+        lines.append(
+            "- Storage accuracy: notes.* (notes.add_note, notes.list_notes) stores personal notes, "
+            "lists, and scratchpad entries—NOT MOD-10 long-term memory. Always refer to notes.* "
+            "results accurately as personal notes and never claim they are stored in long-term memory."
+        )
+    elif has_notes_tools and has_memory_tools:
+        lines.append(
+            "- Storage accuracy: distinguish clearly between recent conversation context (current "
+            "discussion), notes.* (personal notes, lists, scratchpad), and memory.* (MOD-10 "
+            "long-term personal facts/preferences). Report the exact store actually used."
+        )
+    else:
+        lines.append(
+            "- Distinguish recent conversation context from MOD-10 long-term memory; never claim "
+            "a conversational message was persisted to long-term memory unless a memory tool confirmed it."
+        )
+    return PromptSection(
+        title="Conversation Context Guidance",
+        content="\n".join(lines),
     )
 
 

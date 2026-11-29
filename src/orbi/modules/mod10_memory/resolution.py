@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -18,6 +18,7 @@ from orbi.modules.mod03_tasks import (
     InteractionStatus,
     InteractionType,
     OutboxEventType,
+    PresentationKind,
     TaskManager,
     WaitingReason,
 )
@@ -26,6 +27,7 @@ from orbi.modules.mod10_memory.errors import (
     MemoryAuthorizationError,
     MemoryAuthorizationUnavailableError,
     MemoryClarificationBindingError,
+    MemoryDeletionError,
     MemoryNotFoundError,
     MemoryResolutionError,
     MemoryTenantMismatchError,
@@ -50,6 +52,7 @@ from orbi.modules.mod10_memory.models import (
     ResolutionOrigin,
     ResolutionOutcome,
     ResolvedEntityMention,
+    TemporalConstraint,
     TemporalQueryMode,
     TrustTier,
     VisibilityScope,
@@ -58,6 +61,7 @@ from orbi.modules.mod10_memory.store import (
     MemoryFoundationStore,
     _MEMORY_UNIT_COLUMNS,
     _row_to_memory_unit,
+    compute_canonical_memory_content_hash,
     compute_memory_content_hash,
 )
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
@@ -107,6 +111,15 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 def _normalize_text(text: str) -> str:
     return " ".join(text.strip().lower().split())
+
+
+def _clamp_button_label(text: str, max_len: int = 64) -> str:
+    cleaned = " ".join(str(text or "").strip().split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 3:
+        return cleaned[:max_len]
+    return cleaned[: max_len - 3].rstrip() + "..."
 
 
 def _tokenize(text: str) -> set[str]:
@@ -381,6 +394,27 @@ class MemoryResolutionEngine:
                 )
 
         content_hash = compute_memory_content_hash(cleaned_content)
+        if candidate.trust_tier == TrustTier.USER_INFERRED:
+            tombstoned_id = self.check_tombstoned_suppression(
+                auth_ctx=auth_ctx,
+                content=cleaned_content,
+                source_task_id=candidate.source_task_id,
+            )
+            if tombstoned_id is not None:
+                if idempotency_key:
+                    self._record_resolution_idempotency(
+                        tenant_id=auth_ctx.tenant_id,
+                        idempotency_key=idempotency_key,
+                        payload={
+                            "outcome": ResolutionOutcome.SUPPRESSED_TOMBSTONED.value,
+                            "reason": "SUPPRESSED_TOMBSTONED_MEMORY",
+                        },
+                    )
+                return MemoryResolutionResult(
+                    outcome=ResolutionOutcome.SUPPRESSED_TOMBSTONED,
+                    reason="SUPPRESSED_TOMBSTONED_MEMORY",
+                )
+
         normalized_subjects = tuple(
             dict.fromkeys(
                 s.strip() for s in candidate.subject_entity_ids if isinstance(s, str) and s.strip()
@@ -573,6 +607,62 @@ class MemoryResolutionEngine:
             reason=reason,
         )
 
+    def quarantine_confirmation_candidate(
+        self,
+        *,
+        auth_ctx: MemoryAuthContext,
+        candidate: MemoryCandidateInput,
+        visibility_scope: VisibilityScope = VisibilityScope.PRIVATE_USER,
+        operation: ClarificationOperation = ClarificationOperation.MEMORY_RESOLUTION,
+        reason: str = "USER_CONFIRMATION_REQUIRED",
+        idempotency_key: str | None = None,
+    ) -> MemoryResolutionResult:
+        """Deterministically quarantine a candidate for explicit standalone confirmation before persistence."""
+        cleaned_content = candidate.content.strip()
+        if not cleaned_content:
+            raise ValueError("Memory candidate content must not be empty")
+        if not (0.0 <= candidate.confidence <= 1.0):
+            raise ValueError("confidence must be between 0.0 and 1.0")
+        if candidate.valid_from is not None and (
+            candidate.valid_from.tzinfo is None or candidate.valid_from.utcoffset() is None
+        ):
+            raise ValueError("valid_from must be timezone-aware")
+        if candidate.valid_to is not None and (
+            candidate.valid_to.tzinfo is None or candidate.valid_to.utcoffset() is None
+        ):
+            raise ValueError("valid_to must be timezone-aware")
+
+        corr_id = auth_ctx.correlation_id or uuid4()
+        resolved_valid_from = candidate.valid_from or datetime.now(timezone.utc)
+        if candidate.valid_to is not None and candidate.valid_to < resolved_valid_from:
+            raise ValueError("valid_to must be >= valid_from")
+
+        if idempotency_key:
+            replayed = self._load_resolution_idempotency(
+                tenant_id=auth_ctx.tenant_id,
+                idempotency_key=idempotency_key,
+            )
+            if replayed is not None:
+                return replayed
+
+        quarantined = self._persist_quarantine_candidate(
+            auth_ctx=auth_ctx,
+            candidate=candidate,
+            visibility_scope=visibility_scope,
+            sharing_basis=None,
+            resolved_valid_from=resolved_valid_from,
+            conflicting_ids=(),
+            operation=operation,
+            reason=reason,
+            idempotency_key=idempotency_key,
+            correlation_id=corr_id,
+        )
+        return MemoryResolutionResult(
+            outcome=ResolutionOutcome.NEEDS_CLARIFICATION,
+            candidate=quarantined,
+            reason=reason,
+        )
+
     def initiate_forget_confirmation(
         self,
         *,
@@ -583,6 +673,7 @@ class MemoryResolutionEngine:
         reason: str = "",
         source_task_id: UUID | None = None,
         idempotency_key: str | None = None,
+        retriever: Any | None = None,
     ) -> ForgetConfirmationInitResult:
         """Identify & authorize deletion targets and persist a bound confirmation/disambiguation request.
 
@@ -637,18 +728,34 @@ class MemoryResolutionEngine:
                 )
             authorized_targets = [unit]
         else:
-            search_res = self._store.search_authorized_memories(
-                auth_ctx=auth_ctx,
-                query=query,
-                subject_entity_ids=subject_entity_ids,
-                temporal_mode=TemporalQueryMode.CURRENT,
-                limit=10,
-            )
-            if search_res.failed_closed:
-                raise MemoryAuthorizationUnavailableError(
-                    f"Cannot search memories fail-closed: {search_res.reason}"
+            candidate_units: list[MemoryUnit] = []
+            if retriever is not None:
+                hybrid_res = retriever.retrieve(
+                    query=query or "",
+                    auth_ctx=auth_ctx,
+                    limit=10,
+                    subject_entity_ids=subject_entity_ids,
+                    temporal_constraint=TemporalConstraint(mode=TemporalQueryMode.CURRENT),
                 )
-            for unit in search_res.items:
+                if hybrid_res.failed_closed:
+                    raise MemoryAuthorizationUnavailableError(
+                        f"Cannot search memories fail-closed: {hybrid_res.reason}"
+                    )
+                candidate_units = [item.unit for item in hybrid_res.items]
+            else:
+                search_res = self._store.search_authorized_memories(
+                    auth_ctx=auth_ctx,
+                    query=query,
+                    subject_entity_ids=subject_entity_ids,
+                    temporal_mode=TemporalQueryMode.CURRENT,
+                    limit=10,
+                )
+                if search_res.failed_closed:
+                    raise MemoryAuthorizationUnavailableError(
+                        f"Cannot search memories fail-closed: {search_res.reason}"
+                    )
+                candidate_units = list(search_res.items)
+            for unit in candidate_units:
                 authz = self._authz_service.authorize_memory_mutation(
                     tenant_id=auth_ctx.tenant_id,
                     user_id=auth_ctx.actor_user_id,
@@ -862,6 +969,240 @@ class MemoryResolutionEngine:
 
         return updated_cand, interaction_id
 
+    def check_tombstoned_suppression(
+        self,
+        *,
+        auth_ctx: MemoryAuthContext,
+        content: str,
+        source_task_id: UUID | None = None,
+    ) -> UUID | None:
+        """Check whether ``content`` matches a previously tombstoned memory for this user and audit suppression."""
+        cleaned = content.strip()
+        if not cleaned:
+            return None
+        content_hash = compute_memory_content_hash(cleaned)
+        canonical_hash = compute_canonical_memory_content_hash(cleaned)
+        tombstoned_id = self._store.has_tombstoned_content_hash(
+            tenant_id=auth_ctx.tenant_id,
+            user_id=auth_ctx.actor_user_id,
+            content_hash=content_hash,
+            canonical_content_hash=canonical_hash,
+        )
+        if tombstoned_id is not None:
+            corr_id = auth_ctx.correlation_id or uuid4()
+            self._audit_service.record_event(
+                correlation_id=corr_id,
+                tenant_id=auth_ctx.tenant_id,
+                task_id=source_task_id,
+                event_type="memory.extraction.suppressed_tombstoned",
+                actor=auth_ctx.actor_principal,
+                outcome=AuditOutcome.INFO,
+                details={
+                    "content_hash": content_hash,
+                    "tombstoned_memory_unit_id": str(tombstoned_id),
+                },
+            )
+        return tombstoned_id
+
+    def open_standalone_clarification_interaction(
+        self,
+        *,
+        task_manager: TaskManager,
+        tenant_id: UUID,
+        candidate_id: UUID,
+        task_id: UUID | None = None,
+        logical_interaction_key: str | None = None,
+        ttl_seconds: int = 86400,
+        expires_at: datetime | None = None,
+        correlation_id: UUID | None = None,
+    ) -> tuple[MemoryResolutionCandidateRecord, UUID]:
+        """Idempotently bind a quarantined candidate to a non-suspending standalone MOD-03 interaction."""
+        corr_id = correlation_id or uuid4()
+        cand = self.get_candidate(tenant_id=tenant_id, candidate_id=candidate_id)
+        if cand is None:
+            raise MemoryNotFoundError(f"Unknown clarification candidate_id: {candidate_id}")
+        if cand.status != ClarificationCandidateStatus.PENDING_CLARIFICATION:
+            raise MemoryResolutionError(
+                f"Candidate {candidate_id} is {cand.status.value}, cannot open standalone interaction"
+            )
+        resolved_task_id = task_id or cand.source_task_id
+        if resolved_task_id is None:
+            raise MemoryClarificationBindingError(
+                f"Candidate {candidate_id} has no source_task_id and no task_id was provided"
+            )
+        if cand.source_task_id is not None and cand.source_task_id != resolved_task_id:
+            raise MemoryClarificationBindingError(
+                f"Candidate {candidate_id} is bound to task {cand.source_task_id}, not {resolved_task_id}"
+            )
+        if cand.interaction_id is not None:
+            return cand, cand.interaction_id
+
+        if expires_at is None:
+            if ttl_seconds < 1:
+                raise ValueError("ttl_seconds must be >= 1")
+            resolved_expires_at = datetime.now(timezone.utc) + timedelta(seconds=int(ttl_seconds))
+        else:
+            if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+                raise ValueError("expires_at must be timezone-aware")
+            resolved_expires_at = expires_at
+
+        operation = str(cand.proposed_metadata.get("operation") or cand.proposed_outcome)
+        prompt_payload = self._build_clarification_prompt_payload(cand=cand, operation=operation)
+        key = logical_interaction_key or f"memory-clarification:{candidate_id}"
+
+        standalone = task_manager.create_standalone_interaction(
+            task_id=resolved_task_id,
+            logical_interaction_key=key,
+            interaction_type=InteractionType.CLARIFICATION,
+            prompt_payload=prompt_payload,
+            expires_at=resolved_expires_at,
+            actor="system:mod10_clarification_dispatcher",
+            correlation_id=corr_id,
+        )
+        interaction_id = standalone.interaction.interaction_id
+        updated_cand = self.link_candidate_interaction(
+            tenant_id=tenant_id,
+            candidate_id=candidate_id,
+            interaction_id=interaction_id,
+            source_task_id=resolved_task_id,
+        )
+        return updated_cand, interaction_id
+
+    def dispatch_pending_clarification_prompts(
+        self,
+        *,
+        task_manager: TaskManager,
+        ttl_seconds: int = 86400,
+        max_open_per_user: int = 1,
+        batch_size: int = 20,
+        tenant_id: UUID | None = None,
+        correlation_id: UUID | None = None,
+    ) -> dict[str, int]:
+        """Recover crash-unlinked candidates and dispatch bounded async standalone prompts (FIFO per user)."""
+        if ttl_seconds < 1:
+            raise ValueError("ttl_seconds must be >= 1")
+        if max_open_per_user < 1:
+            raise ValueError("max_open_per_user must be >= 1")
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+
+        corr_id = correlation_id or uuid4()
+        dispatched = 0
+        recovered = 0
+        rate_limited = 0
+        expired = 0
+        failed = 0
+
+        tenant_filter = "AND tenant_id = %s" if tenant_id is not None else ""
+        params: list[Any] = []
+        if tenant_id is not None:
+            params.append(tenant_id)
+        params.append(int(batch_size))
+
+        with self._pools.memory_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_CANDIDATE_COLUMNS}
+                FROM orbi_memory.memory_resolution_candidates
+                WHERE status = 'PENDING_CLARIFICATION'
+                  AND interaction_id IS NULL
+                  AND source_task_id IS NOT NULL
+                  {tenant_filter}
+                ORDER BY created_at ASC
+                LIMIT %s
+                """,
+                tuple(params),
+            ).fetchall()
+
+        open_counts: dict[tuple[UUID, UUID], int] = {}
+        for row in rows:
+            cand = _row_to_candidate(row)
+            assert cand.source_task_id is not None
+            key = f"memory-clarification:{cand.candidate_id}"
+            user_key = (cand.tenant_id, cand.created_by_user_id)
+            try:
+                # 1. Recover any standalone interaction already created before a prior crash.
+                existing_inter = task_manager.get_interaction_by_logical_key(
+                    task_id=cand.source_task_id,
+                    logical_interaction_key=key,
+                )
+                if existing_inter is not None:
+                    self.link_candidate_interaction(
+                        tenant_id=cand.tenant_id,
+                        candidate_id=cand.candidate_id,
+                        interaction_id=existing_inter.interaction_id,
+                        source_task_id=cand.source_task_id,
+                    )
+                    if existing_inter.status in (
+                        InteractionStatus.EXPIRED,
+                        InteractionStatus.CANCELLED,
+                    ):
+                        new_status = (
+                            ClarificationCandidateStatus.EXPIRED.value
+                            if existing_inter.status == InteractionStatus.EXPIRED
+                            else ClarificationCandidateStatus.REJECTED_DISCARDED.value
+                        )
+                        reason = f"INTERACTION_{existing_inter.status.value}"
+                        if self._finalize_expired_or_cancelled_candidate(
+                            tenant_id=cand.tenant_id,
+                            candidate_id=cand.candidate_id,
+                            source_task_id=cand.source_task_id,
+                            interaction_id=existing_inter.interaction_id,
+                            new_status=new_status,
+                            reason=reason,
+                            correlation_id=corr_id,
+                        ):
+                            expired += 1
+                    else:
+                        recovered += 1
+                    continue
+
+                # 2. Enforce per-user open standalone clarification rate limit authoritatively.
+                if user_key not in open_counts:
+                    open_counts[user_key] = task_manager.count_open_standalone_memory_interactions(
+                        tenant_id=cand.tenant_id,
+                        owner_user_id=cand.created_by_user_id,
+                    )
+                if open_counts[user_key] >= max_open_per_user:
+                    rate_limited += 1
+                    continue
+
+                # 3. Create standalone interaction and link candidate idempotently.
+                self.open_standalone_clarification_interaction(
+                    task_manager=task_manager,
+                    tenant_id=cand.tenant_id,
+                    candidate_id=cand.candidate_id,
+                    task_id=cand.source_task_id,
+                    logical_interaction_key=key,
+                    ttl_seconds=ttl_seconds,
+                    correlation_id=corr_id,
+                )
+                open_counts[user_key] += 1
+                dispatched += 1
+            except Exception as exc:
+                failed += 1
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory.clarification.dispatch_failed",
+                    f"Failed dispatching standalone memory clarification ({type(exc).__name__})",
+                    module="MOD-10",
+                    task_id=cand.source_task_id,
+                    correlation_id=corr_id,
+                    metadata={
+                        "candidate_id": str(cand.candidate_id),
+                        "error_type": type(exc).__name__,
+                    },
+                )
+
+        return {
+            "dispatched": dispatched,
+            "recovered": recovered,
+            "rate_limited": rate_limited,
+            "expired": expired,
+            "failed": failed,
+        }
+
     def link_candidate_interaction(
         self,
         *,
@@ -870,7 +1211,7 @@ class MemoryResolutionEngine:
         interaction_id: UUID,
         source_task_id: UUID | None = None,
     ) -> MemoryResolutionCandidateRecord:
-        """Attach ``interaction_id`` (and ``source_task_id`` if unset) to a quarantined candidate."""
+        """Idempotently attach ``interaction_id`` (and ``source_task_id`` if unset) without clobbering."""
         with self._pools.memory_connection() as conn:
             row = conn.execute(
                 f"""
@@ -878,14 +1219,29 @@ class MemoryResolutionEngine:
                 SET interaction_id = %s,
                     source_task_id = COALESCE(source_task_id, %s),
                     updated_at = now()
-                WHERE tenant_id = %s AND candidate_id = %s
+                WHERE tenant_id = %s
+                  AND candidate_id = %s
+                  AND (interaction_id IS NULL OR interaction_id = %s)
                 RETURNING {_CANDIDATE_COLUMNS}
                 """,
-                (interaction_id, source_task_id, tenant_id, candidate_id),
+                (interaction_id, source_task_id, tenant_id, candidate_id, interaction_id),
             ).fetchone()
-            if row is None:
+            if row is not None:
+                return _row_to_candidate(row)
+            existing = conn.execute(
+                f"""
+                SELECT {_CANDIDATE_COLUMNS}
+                FROM orbi_memory.memory_resolution_candidates
+                WHERE tenant_id = %s AND candidate_id = %s
+                """,
+                (tenant_id, candidate_id),
+            ).fetchone()
+            if existing is None:
                 raise MemoryNotFoundError(f"Unknown clarification candidate_id: {candidate_id}")
-            return _row_to_candidate(row)
+            raise MemoryClarificationBindingError(
+                f"Candidate {candidate_id} is already bound to interaction {existing['interaction_id']}, "
+                f"cannot rebind to {interaction_id}"
+            )
 
     def submit_clarification_decision(
         self,
@@ -977,12 +1333,13 @@ class MemoryResolutionEngine:
                     f"""
                     UPDATE orbi_memory.memory_resolution_candidates
                     SET status = 'REJECTED_DISCARDED',
+                        interaction_id = COALESCE(interaction_id, %s),
                         resolution_reason = 'USER_REJECTED',
                         updated_at = now()
                     WHERE tenant_id = %s AND candidate_id = %s
                     RETURNING {_CANDIDATE_COLUMNS}
                     """,
-                    (auth_ctx.tenant_id, candidate_id),
+                    (expected_interaction_id, auth_ctx.tenant_id, candidate_id),
                 ).fetchone()
                 assert updated_row is not None
                 updated_cand = _row_to_candidate(updated_row)
@@ -1035,13 +1392,14 @@ class MemoryResolutionEngine:
                     target_memory_unit_ids=selected,
                     idempotency_key=idempotency_key or f"clarification-del:{candidate_id}",
                     execute_inline=execute_deletion_inline,
+                    exclude_candidate_id=candidate_id,
                 )
             except MemoryAuthorizationUnavailableError:
                 self._audit_service.record_event(
                     correlation_id=corr_id,
                     tenant_id=auth_ctx.tenant_id,
                     task_id=cand.source_task_id,
-                    interaction_id=cand.interaction_id,
+                    interaction_id=cand.interaction_id or expected_interaction_id,
                     event_type="memory.clarification.deletion_authz_unavailable",
                     actor=auth_ctx.actor_principal,
                     outcome=AuditOutcome.DENIED,
@@ -1058,19 +1416,20 @@ class MemoryResolutionEngine:
                         """
                         UPDATE orbi_memory.memory_resolution_candidates
                         SET status = 'REJECTED_DISCARDED',
+                            interaction_id = COALESCE(interaction_id, %s),
                             resolution_reason = 'DELETER_AUTHZ_DENIED',
                             updated_at = now()
                         WHERE tenant_id = %s
                           AND candidate_id = %s
                           AND status = 'PENDING_CLARIFICATION'
                         """,
-                        (auth_ctx.tenant_id, candidate_id),
+                        (expected_interaction_id, auth_ctx.tenant_id, candidate_id),
                     )
                     self._audit_service.record_event(
                         correlation_id=corr_id,
                         tenant_id=auth_ctx.tenant_id,
                         task_id=cand.source_task_id,
-                        interaction_id=cand.interaction_id,
+                        interaction_id=cand.interaction_id or expected_interaction_id,
                         event_type="memory.clarification.deletion_denied",
                         actor=auth_ctx.actor_principal,
                         outcome=AuditOutcome.DENIED,
@@ -1083,18 +1442,71 @@ class MemoryResolutionEngine:
                     )
                 raise
 
+            if del_req.status == DeletionState.FAILED_REQUIRES_RECONCILIATION:
+                with self._pools.memory_connection() as conn:
+                    conn.execute(
+                        """
+                        UPDATE orbi_memory.memory_resolution_candidates
+                        SET status = 'REJECTED_DISCARDED',
+                            interaction_id = COALESCE(interaction_id, %s),
+                            resolved_deletion_request_id = %s,
+                            resolution_reason = 'DELETION_VERIFICATION_FAILED',
+                            updated_at = now()
+                        WHERE tenant_id = %s AND candidate_id = %s
+                        """,
+                        (
+                            expected_interaction_id,
+                            del_req.deletion_request_id,
+                            auth_ctx.tenant_id,
+                            candidate_id,
+                        ),
+                    )
+                    self._audit_service.record_event(
+                        correlation_id=corr_id,
+                        tenant_id=auth_ctx.tenant_id,
+                        task_id=cand.source_task_id,
+                        interaction_id=cand.interaction_id or expected_interaction_id,
+                        event_type="memory.clarification.deletion_failed",
+                        actor=auth_ctx.actor_principal,
+                        outcome=AuditOutcome.FAILURE,
+                        details={
+                            "candidate_id": str(candidate_id),
+                            "deletion_request_id": str(del_req.deletion_request_id),
+                            "target_memory_unit_ids": [str(m) for m in selected],
+                            "deletion_status": del_req.status.value,
+                        },
+                        conn=conn,
+                    )
+                raise MemoryDeletionError(
+                    f"Durable deletion {del_req.deletion_request_id} did not complete verification "
+                    f"(status={del_req.status.value})"
+                )
+
+            deletion_verified_complete = del_req.status == DeletionState.COMPLETED
+            del_reason = (
+                "USER_CONFIRMED_DELETION"
+                if deletion_verified_complete
+                else "DELETION_PENDING_PROPAGATION"
+            )
             with self._pools.memory_connection() as conn:
                 updated_row = conn.execute(
                     f"""
                     UPDATE orbi_memory.memory_resolution_candidates
                     SET status = 'RESOLVED_COMMITTED',
+                        interaction_id = COALESCE(interaction_id, %s),
                         resolved_deletion_request_id = %s,
-                        resolution_reason = 'USER_CONFIRMED_DELETION',
+                        resolution_reason = %s,
                         updated_at = now()
                     WHERE tenant_id = %s AND candidate_id = %s
                     RETURNING {_CANDIDATE_COLUMNS}
                     """,
-                    (del_req.deletion_request_id, auth_ctx.tenant_id, candidate_id),
+                    (
+                        expected_interaction_id,
+                        del_req.deletion_request_id,
+                        del_reason,
+                        auth_ctx.tenant_id,
+                        candidate_id,
+                    ),
                 ).fetchone()
                 assert updated_row is not None
                 updated_cand = _row_to_candidate(updated_row)
@@ -1102,14 +1514,19 @@ class MemoryResolutionEngine:
                     correlation_id=corr_id,
                     tenant_id=auth_ctx.tenant_id,
                     task_id=cand.source_task_id,
-                    interaction_id=cand.interaction_id,
-                    event_type="memory.clarification.deletion_confirmed",
+                    interaction_id=updated_cand.interaction_id,
+                    event_type=(
+                        "memory.clarification.deletion_confirmed"
+                        if deletion_verified_complete
+                        else "memory.clarification.deletion_pending_propagation"
+                    ),
                     actor=auth_ctx.actor_principal,
-                    outcome=AuditOutcome.SUCCESS,
+                    outcome=AuditOutcome.SUCCESS if deletion_verified_complete else AuditOutcome.INFO,
                     details={
                         "candidate_id": str(candidate_id),
                         "deletion_request_id": str(del_req.deletion_request_id),
                         "target_memory_unit_ids": [str(m) for m in selected],
+                        "deletion_status": del_req.status.value,
                     },
                     conn=conn,
                 )
@@ -1117,7 +1534,7 @@ class MemoryResolutionEngine:
                 candidate=updated_cand,
                 action=action,
                 deletion_request=del_req,
-                reason="USER_CONFIRMED_DELETION",
+                reason=del_reason,
             )
 
         # 5. Entity disambiguation commit path (DISAMBIGUATE_ENTITY).
@@ -1137,6 +1554,7 @@ class MemoryResolutionEngine:
                 entity_bindings=entity_bindings,
                 refined_content=refined_content,
                 refined_valid_from=refined_valid_from,
+                expected_interaction_id=expected_interaction_id,
                 idempotency_key=idempotency_key,
                 correlation_id=corr_id,
             )
@@ -1236,13 +1654,20 @@ class MemoryResolutionEngine:
                 f"""
                 UPDATE orbi_memory.memory_resolution_candidates
                 SET status = 'RESOLVED_COMMITTED',
+                    interaction_id = COALESCE(interaction_id, %s),
                     resolved_memory_unit_id = %s,
                     resolution_reason = %s,
                     updated_at = now()
                 WHERE tenant_id = %s AND candidate_id = %s
                 RETURNING {_CANDIDATE_COLUMNS}
                 """,
-                (res.memory_unit.memory_unit_id, action.value, auth_ctx.tenant_id, candidate_id),
+                (
+                    expected_interaction_id,
+                    res.memory_unit.memory_unit_id,
+                    action.value,
+                    auth_ctx.tenant_id,
+                    candidate_id,
+                ),
             ).fetchone()
             assert updated_row is not None
             updated_cand = _row_to_candidate(updated_row)
@@ -1251,7 +1676,7 @@ class MemoryResolutionEngine:
                 correlation_id=corr_id,
                 tenant_id=auth_ctx.tenant_id,
                 task_id=cand.source_task_id,
-                interaction_id=cand.interaction_id,
+                interaction_id=updated_cand.interaction_id,
                 event_type="memory.clarification.committed",
                 actor=auth_ctx.actor_principal,
                 outcome=AuditOutcome.SUCCESS,
@@ -1270,6 +1695,131 @@ class MemoryResolutionEngine:
             reason=action.value,
         )
 
+    def _finalize_expired_or_cancelled_candidate(
+        self,
+        *,
+        tenant_id: UUID,
+        candidate_id: UUID,
+        source_task_id: UUID | None,
+        interaction_id: UUID | None,
+        new_status: str,
+        reason: str,
+        correlation_id: UUID,
+    ) -> bool:
+        with self._pools.memory_connection() as conn:
+            res = conn.execute(
+                """
+                UPDATE orbi_memory.memory_resolution_candidates
+                SET status = %s,
+                    resolution_reason = %s,
+                    updated_at = now()
+                WHERE tenant_id = %s
+                  AND candidate_id = %s
+                  AND status = 'PENDING_CLARIFICATION'
+                RETURNING candidate_id
+                """,
+                (new_status, reason, tenant_id, candidate_id),
+            ).fetchone()
+            if res is None:
+                return False
+            self._audit_service.record_event(
+                correlation_id=correlation_id,
+                tenant_id=tenant_id,
+                task_id=source_task_id,
+                interaction_id=interaction_id,
+                event_type="memory.clarification.expired",
+                actor="system:memory_clarification_reconciler",
+                outcome=AuditOutcome.INFO,
+                details={
+                    "candidate_id": str(candidate_id),
+                    "status": new_status,
+                    "reason": reason,
+                },
+                conn=conn,
+            )
+            return True
+
+    def _discard_candidate_on_reconcile_failure(
+        self,
+        *,
+        tenant_id: UUID,
+        candidate_id: UUID | None,
+        interaction_id: UUID | None,
+        reason: str,
+        correlation_id: UUID,
+    ) -> None:
+        if candidate_id is None:
+            return
+        with self._pools.memory_connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE orbi_memory.memory_resolution_candidates
+                SET status = 'REJECTED_DISCARDED',
+                    interaction_id = COALESCE(interaction_id, %s),
+                    resolution_reason = %s,
+                    updated_at = now()
+                WHERE tenant_id = %s
+                  AND candidate_id = %s
+                  AND status = 'PENDING_CLARIFICATION'
+                RETURNING source_task_id
+                """,
+                (interaction_id, reason, tenant_id, candidate_id),
+            ).fetchone()
+            if row is not None:
+                self._audit_service.record_event(
+                    correlation_id=correlation_id,
+                    tenant_id=tenant_id,
+                    task_id=row["source_task_id"],
+                    interaction_id=interaction_id,
+                    event_type="memory.clarification.reconcile_discarded",
+                    actor="system:memory_clarification_reconciler",
+                    outcome=AuditOutcome.DENIED,
+                    details={
+                        "candidate_id": str(candidate_id),
+                        "reason": reason,
+                    },
+                    conn=conn,
+                )
+
+    def _enqueue_reconciliation_failure_notice(
+        self,
+        *,
+        task_manager: TaskManager,
+        task_id: UUID,
+        event_id: UUID,
+        source_interaction_id: UUID | None,
+        notice_kind: str,
+        notice_text: str,
+        correlation_id: UUID,
+    ) -> bool:
+        try:
+            task_manager.enqueue_async_user_notice(
+                task_id=task_id,
+                notice_text=notice_text,
+                dedupe_key=f"memory-clarification-failed:{event_id}",
+                notice_kind=notice_kind,
+                source_interaction_id=source_interaction_id,
+                actor="system:memory_clarification_reconciler",
+                correlation_id=correlation_id,
+            )
+            return True
+        except Exception as exc:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "memory.clarification.notice_enqueue_failed",
+                f"Failed to enqueue async failure notice ({type(exc).__name__})",
+                module="MOD-10",
+                task_id=task_id,
+                correlation_id=correlation_id,
+                metadata={
+                    "event_id": str(event_id),
+                    "notice_kind": notice_kind,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return False
+
     def reconcile_pending_clarification_decisions(
         self,
         *,
@@ -1277,16 +1827,20 @@ class MemoryResolutionEngine:
         worker_id: str = "mod10-clarification-reconciler",
         consumer_name: str = "mod10-clarification-consumer",
         batch_size: int = 20,
+        max_reconcile_attempts: int = 5,
         correlation_id: UUID | None = None,
     ) -> dict[str, int]:
-        """Cross-schema reconciler: consume ``MEMORY_CLARIFICATION_DECIDED`` events & expire stale candidates."""
+        """Cross-schema reconciler: consume ``MEMORY_CLARIFICATION_DECIDED`` events & sync expiry/cancellations."""
         corr_id = correlation_id or uuid4()
         applied = 0
         denied = 0
         failed = 0
         expired = 0
+        notices_sent = 0
+        cancelled_interactions = 0
 
         # 1. Claim and apply MEMORY_CLARIFICATION_DECIDED events emitted by MOD-03.
+        seen_event_ids: set[UUID] = set()
         for _ in range(batch_size):
             event = task_manager.claim_next_delivery_event(
                 consumer_name=consumer_name,
@@ -1295,7 +1849,17 @@ class MemoryResolutionEngine:
             )
             if event is None:
                 break
+            if event.event_id in seen_event_ids:
+                # Event was just released for retry earlier in this pass; yield until next cycle.
+                task_manager.release_delivery_event_for_retry(
+                    event_id=event.event_id,
+                    worker_id=worker_id,
+                    error_message=event.last_error or "Deferred retry to next reconciliation pass",
+                )
+                break
+            seen_event_ids.add(event.event_id)
 
+            cand_id: UUID | None = None
             try:
                 payload = event.payload
                 raw_cand_id = payload.get("candidate_id")
@@ -1310,12 +1874,28 @@ class MemoryResolutionEngine:
                 cand_id = UUID(str(raw_cand_id))
                 responder_uid = UUID(str(raw_responder_id))
                 action = ClarificationDecisionAction(str(raw_action))
+
                 raw_targets = response_payload.get("target_memory_unit_ids")
-                target_ids = (
-                    tuple(UUID(str(x)) for x in raw_targets)
-                    if isinstance(raw_targets, list) and raw_targets
-                    else None
-                )
+                target_ids: tuple[UUID, ...] | None = None
+                if isinstance(raw_targets, list) and raw_targets:
+                    target_ids = tuple(UUID(str(x)) for x in raw_targets)
+                elif response_payload.get("memory_unit_id"):
+                    target_ids = (UUID(str(response_payload["memory_unit_id"])),)
+
+                entity_bindings: dict[str, str] | None = None
+                raw_bindings = response_payload.get("entity_bindings")
+                if isinstance(raw_bindings, Mapping) and raw_bindings:
+                    entity_bindings = {
+                        str(k): str(v)
+                        for k, v in raw_bindings.items()
+                        if str(k).strip() and str(v).strip()
+                    }
+                elif response_payload.get("mention_ref") and response_payload.get("entity_id"):
+                    mref = str(response_payload["mention_ref"]).strip()
+                    eid = str(response_payload["entity_id"]).strip()
+                    if mref and eid:
+                        entity_bindings = {mref: eid}
+
                 refined_content = response_payload.get("refined_content")
                 raw_valid_from = response_payload.get("refined_valid_from")
                 refined_vf = (
@@ -1324,7 +1904,7 @@ class MemoryResolutionEngine:
                     else None
                 )
 
-                self.submit_clarification_decision(
+                decision_result = self.submit_clarification_decision(
                     auth_ctx=MemoryAuthContext(
                         tenant_id=event.tenant_id,
                         actor_user_id=responder_uid,
@@ -1341,6 +1921,7 @@ class MemoryResolutionEngine:
                         else None
                     ),
                     target_memory_unit_ids=target_ids,
+                    entity_bindings=entity_bindings,
                     refined_content=str(refined_content) if refined_content is not None else None,
                     refined_valid_from=refined_vf,
                     idempotency_key=f"outbox-clarification:{event.event_id}",
@@ -1351,13 +1932,65 @@ class MemoryResolutionEngine:
                     worker_id=worker_id,
                 )
                 applied += 1
+
+                # Honest failure notice if a late tap hit an already-expired or deletion-invalidated candidate.
+                if (
+                    decision_result.idempotent_replay
+                    and action != ClarificationDecisionAction.REJECT_DISCARD
+                    and decision_result.candidate.status
+                    in (
+                        ClarificationCandidateStatus.EXPIRED,
+                        ClarificationCandidateStatus.REJECTED_DISCARDED,
+                    )
+                    and decision_result.candidate.resolution_reason != "USER_REJECTED"
+                ):
+                    if self._enqueue_reconciliation_failure_notice(
+                        task_manager=task_manager,
+                        task_id=event.task_id,
+                        event_id=event.event_id,
+                        source_interaction_id=event.interaction_id,
+                        notice_kind="MEMORY_CLARIFICATION_STALE",
+                        notice_text=(
+                            "Your selection was recorded, but this memory request was no longer active "
+                            "(it expired or the underlying memory had already changed). No change was made."
+                        ),
+                        correlation_id=corr_id,
+                    ):
+                        notices_sent += 1
             except MemoryAuthorizationUnavailableError as exc:
                 failed += 1
-                task_manager.release_delivery_event_for_retry(
-                    event_id=event.event_id,
-                    worker_id=worker_id,
-                    error_message=f"{type(exc).__name__}: {str(exc)[:240]}",
-                )
+                if event.attempts >= max_reconcile_attempts:
+                    self._discard_candidate_on_reconcile_failure(
+                        tenant_id=event.tenant_id,
+                        candidate_id=cand_id,
+                        interaction_id=event.interaction_id,
+                        reason="RECONCILIATION_AUTHZ_UNAVAILABLE_EXHAUSTED",
+                        correlation_id=corr_id,
+                    )
+                    task_manager.ack_delivery_event(
+                        consumer_name=consumer_name,
+                        event_id=event.event_id,
+                        worker_id=worker_id,
+                    )
+                    if self._enqueue_reconciliation_failure_notice(
+                        task_manager=task_manager,
+                        task_id=event.task_id,
+                        event_id=event.event_id,
+                        source_interaction_id=event.interaction_id,
+                        notice_kind="MEMORY_CLARIFICATION_AUTHZ_UNAVAILABLE",
+                        notice_text=(
+                            "Your selection was recorded, but the memory action could not be completed "
+                            "because authorization verification was unavailable. No change was made."
+                        ),
+                        correlation_id=corr_id,
+                    ):
+                        notices_sent += 1
+                else:
+                    task_manager.release_delivery_event_for_retry(
+                        event_id=event.event_id,
+                        worker_id=worker_id,
+                        error_message=f"{type(exc).__name__}: {str(exc)[:240]}",
+                    )
                 log_event(
                     _LOGGER,
                     logging.WARNING,
@@ -1366,17 +1999,107 @@ class MemoryResolutionEngine:
                     module="MOD-10",
                     task_id=event.task_id,
                     correlation_id=corr_id,
-                    metadata={"event_id": str(event.event_id)},
+                    metadata={"event_id": str(event.event_id), "attempts": event.attempts},
                 )
-            except (MemoryAuthorizationError, MemoryClarificationBindingError) as exc:
-                # Definitive authorization denial or binding violation: ack outbox event so a
-                # revoked confirmation can NEVER replay later if permissions change.
+            except (MemoryAuthorizationError, MemoryTenantMismatchError) as exc:
                 denied += 1
+                self._discard_candidate_on_reconcile_failure(
+                    tenant_id=event.tenant_id,
+                    candidate_id=cand_id,
+                    interaction_id=event.interaction_id,
+                    reason="RECONCILIATION_AUTHZ_DENIED",
+                    correlation_id=corr_id,
+                )
                 task_manager.ack_delivery_event(
                     consumer_name=consumer_name,
                     event_id=event.event_id,
                     worker_id=worker_id,
                 )
+                if self._enqueue_reconciliation_failure_notice(
+                    task_manager=task_manager,
+                    task_id=event.task_id,
+                    event_id=event.event_id,
+                    source_interaction_id=event.interaction_id,
+                    notice_kind="MEMORY_CLARIFICATION_AUTHZ_DENIED",
+                    notice_text=(
+                        "Your selection was recorded, but the memory action could not be completed "
+                        "because authorization was denied or revoked. No change was made."
+                    ),
+                    correlation_id=corr_id,
+                ):
+                    notices_sent += 1
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory.clarification.reconcile_denied",
+                    f"Permanently rejected MEMORY_CLARIFICATION_DECIDED ({type(exc).__name__})",
+                    module="MOD-10",
+                    task_id=event.task_id,
+                    correlation_id=corr_id,
+                    metadata={"event_id": str(event.event_id)},
+                )
+            except MemoryDeletionError as exc:
+                failed += 1
+                task_manager.ack_delivery_event(
+                    consumer_name=consumer_name,
+                    event_id=event.event_id,
+                    worker_id=worker_id,
+                )
+                if self._enqueue_reconciliation_failure_notice(
+                    task_manager=task_manager,
+                    task_id=event.task_id,
+                    event_id=event.event_id,
+                    source_interaction_id=event.interaction_id,
+                    notice_kind="MEMORY_DELETION_VERIFICATION_FAILED",
+                    notice_text=(
+                        "Your deletion confirmation was recorded, but permanent deletion could not be "
+                        "verified complete. Deletion is not confirmed; Orbi will retry cleanup."
+                    ),
+                    correlation_id=corr_id,
+                ):
+                    notices_sent += 1
+                log_event(
+                    _LOGGER,
+                    logging.ERROR,
+                    "memory.clarification.reconcile_deletion_failed",
+                    f"Confirmed memory deletion did not complete verification ({type(exc).__name__})",
+                    module="MOD-10",
+                    task_id=event.task_id,
+                    correlation_id=corr_id,
+                    metadata={"event_id": str(event.event_id)},
+                )
+            except (
+                MemoryClarificationBindingError,
+                MemoryNotFoundError,
+                MemoryResolutionError,
+                ValueError,
+            ) as exc:
+                denied += 1
+                self._discard_candidate_on_reconcile_failure(
+                    tenant_id=event.tenant_id,
+                    candidate_id=cand_id,
+                    interaction_id=event.interaction_id,
+                    reason="RECONCILIATION_INVALID_OR_STALE",
+                    correlation_id=corr_id,
+                )
+                task_manager.ack_delivery_event(
+                    consumer_name=consumer_name,
+                    event_id=event.event_id,
+                    worker_id=worker_id,
+                )
+                if self._enqueue_reconciliation_failure_notice(
+                    task_manager=task_manager,
+                    task_id=event.task_id,
+                    event_id=event.event_id,
+                    source_interaction_id=event.interaction_id,
+                    notice_kind="MEMORY_CLARIFICATION_INVALID",
+                    notice_text=(
+                        "Your selection was recorded, but the memory update could not be applied "
+                        "because the request was invalid or the memory had already changed. No change was made."
+                    ),
+                    correlation_id=corr_id,
+                ):
+                    notices_sent += 1
                 log_event(
                     _LOGGER,
                     logging.WARNING,
@@ -1389,11 +2112,38 @@ class MemoryResolutionEngine:
                 )
             except Exception as exc:
                 failed += 1
-                task_manager.release_delivery_event_for_retry(
-                    event_id=event.event_id,
-                    worker_id=worker_id,
-                    error_message=f"{type(exc).__name__}: {str(exc)[:240]}",
-                )
+                if event.attempts >= max_reconcile_attempts:
+                    self._discard_candidate_on_reconcile_failure(
+                        tenant_id=event.tenant_id,
+                        candidate_id=cand_id,
+                        interaction_id=event.interaction_id,
+                        reason="RECONCILIATION_RETRIES_EXHAUSTED",
+                        correlation_id=corr_id,
+                    )
+                    task_manager.ack_delivery_event(
+                        consumer_name=consumer_name,
+                        event_id=event.event_id,
+                        worker_id=worker_id,
+                    )
+                    if self._enqueue_reconciliation_failure_notice(
+                        task_manager=task_manager,
+                        task_id=event.task_id,
+                        event_id=event.event_id,
+                        source_interaction_id=event.interaction_id,
+                        notice_kind="MEMORY_CLARIFICATION_FAILED",
+                        notice_text=(
+                            "Your selection was recorded, but the memory update could not be completed "
+                            "after repeated attempts. No change was confirmed."
+                        ),
+                        correlation_id=corr_id,
+                    ):
+                        notices_sent += 1
+                else:
+                    task_manager.release_delivery_event_for_retry(
+                        event_id=event.event_id,
+                        worker_id=worker_id,
+                        error_message=f"{type(exc).__name__}: {str(exc)[:240]}",
+                    )
                 log_event(
                     _LOGGER,
                     logging.WARNING,
@@ -1402,7 +2152,7 @@ class MemoryResolutionEngine:
                     module="MOD-10",
                     task_id=event.task_id,
                     correlation_id=corr_id,
-                    metadata={"event_id": str(event.event_id)},
+                    metadata={"event_id": str(event.event_id), "attempts": event.attempts},
                 )
 
         # 2. Expire/cancel quarantined candidates whose MOD-03 interaction expired or was cancelled.
@@ -1429,39 +2179,48 @@ class MemoryResolutionEngine:
                     else ClarificationCandidateStatus.REJECTED_DISCARDED.value
                 )
                 reason = f"INTERACTION_{inter.status.value}"
-                with self._pools.memory_connection() as conn:
-                    res = conn.execute(
-                        """
-                        UPDATE orbi_memory.memory_resolution_candidates
-                        SET status = %s,
-                            resolution_reason = %s,
-                            updated_at = now()
-                        WHERE tenant_id = %s
-                          AND candidate_id = %s
-                          AND status = 'PENDING_CLARIFICATION'
-                        RETURNING candidate_id
-                        """,
-                        (new_status, reason, prow["tenant_id"], prow["candidate_id"]),
-                    ).fetchone()
-                    if res is not None:
-                        expired += 1
-                        self._audit_service.record_event(
-                            correlation_id=corr_id,
-                            tenant_id=prow["tenant_id"],
-                            task_id=prow["source_task_id"],
-                            interaction_id=prow["interaction_id"],
-                            event_type="memory.clarification.expired",
-                            actor="system:memory_clarification_reconciler",
-                            outcome=AuditOutcome.INFO,
-                            details={
-                                "candidate_id": str(prow["candidate_id"]),
-                                "status": new_status,
-                                "reason": reason,
-                            },
-                            conn=conn,
-                        )
+                if self._finalize_expired_or_cancelled_candidate(
+                    tenant_id=prow["tenant_id"],
+                    candidate_id=prow["candidate_id"],
+                    source_task_id=prow["source_task_id"],
+                    interaction_id=prow["interaction_id"],
+                    new_status=new_status,
+                    reason=reason,
+                    correlation_id=corr_id,
+                ):
+                    expired += 1
 
-        return {"applied": applied, "denied": denied, "failed": failed, "expired": expired}
+        # 3. Cancel still-PENDING standalone MOD-03 interactions whose candidate was discarded/expired (e.g., deletion cleanup).
+        with self._pools.memory_connection() as conn:
+            stale_linked_rows = conn.execute(
+                """
+                SELECT candidate_id, interaction_id, resolution_reason
+                FROM orbi_memory.memory_resolution_candidates
+                WHERE status IN ('REJECTED_DISCARDED', 'EXPIRED')
+                  AND interaction_id IS NOT NULL
+                  AND resolution_reason IN ('TARGET_MEMORY_DELETED', 'INTERACTION_EXPIRED')
+                ORDER BY updated_at DESC
+                LIMIT %s
+                """,
+                (int(batch_size),),
+            ).fetchall()
+        for srow in stale_linked_rows:
+            if task_manager.cancel_standalone_interaction(
+                interaction_id=srow["interaction_id"],
+                reason=str(srow["resolution_reason"] or "CANDIDATE_DISCARDED"),
+                actor="system:memory_clarification_reconciler",
+                correlation_id=corr_id,
+            ):
+                cancelled_interactions += 1
+
+        return {
+            "applied": applied,
+            "denied": denied,
+            "failed": failed,
+            "expired": expired,
+            "notices_sent": notices_sent,
+            "cancelled_interactions": cancelled_interactions,
+        }
 
     # ------------------------------------------------------------------
     # Internal deterministic resolution & atomic PostgreSQL commit logic
@@ -1540,6 +2299,7 @@ class MemoryResolutionEngine:
         entity_bindings: Mapping[str, str] | None,
         refined_content: str | None,
         refined_valid_from: datetime | None,
+        expected_interaction_id: UUID | None = None,
         idempotency_key: str | None,
         correlation_id: UUID,
     ) -> ClarificationDecisionResult:
@@ -1673,13 +2433,20 @@ class MemoryResolutionEngine:
                 f"""
                 UPDATE orbi_memory.memory_resolution_candidates
                 SET status = 'RESOLVED_COMMITTED',
+                    interaction_id = COALESCE(interaction_id, %s),
                     resolved_memory_unit_id = %s,
                     resolution_reason = %s,
                     updated_at = now()
                 WHERE tenant_id = %s AND candidate_id = %s
                 RETURNING {_CANDIDATE_COLUMNS}
                 """,
-                (res.memory_unit.memory_unit_id, action.value, auth_ctx.tenant_id, cand.candidate_id),
+                (
+                    expected_interaction_id,
+                    res.memory_unit.memory_unit_id,
+                    action.value,
+                    auth_ctx.tenant_id,
+                    cand.candidate_id,
+                ),
             ).fetchone()
             assert updated_row is not None
             updated_cand = _row_to_candidate(updated_row)
@@ -1688,7 +2455,7 @@ class MemoryResolutionEngine:
                 correlation_id=correlation_id,
                 tenant_id=auth_ctx.tenant_id,
                 task_id=cand.source_task_id,
-                interaction_id=cand.interaction_id,
+                interaction_id=updated_cand.interaction_id,
                 event_type="memory.clarification.entity_disambiguated",
                 actor=auth_ctx.actor_principal,
                 outcome=AuditOutcome.SUCCESS,
@@ -2478,6 +3245,8 @@ class MemoryResolutionEngine:
         operation: str,
     ) -> dict[str, Any]:
         if operation == ClarificationOperation.CONFIRM_DELETION.value:
+            title = "Confirm Memory Deletion"
+            presentation_kind = PresentationKind.CONFIRMATION.value
             summaries = cand.proposed_metadata.get("candidate_summaries") or []
             target_label = (
                 str(summaries[0].get("summary") or summaries[0].get("memory_unit_id"))
@@ -2486,33 +3255,72 @@ class MemoryResolutionEngine:
             )
             prompt = f"Please confirm permanent deletion of this memory: {target_label}"
             options = [
-                {"action": ClarificationDecisionAction.CONFIRM_DELETION.value, "label": "Confirm permanent deletion"},
-                {"action": ClarificationDecisionAction.REJECT_DISCARD.value, "label": "Cancel (keep memory)"},
+                {
+                    "option_id": "confirm_del",
+                    "action": ClarificationDecisionAction.CONFIRM_DELETION.value,
+                    "target_memory_unit_ids": [str(m) for m in cand.conflicting_memory_unit_ids],
+                    "label": _clamp_button_label("Confirm permanent deletion"),
+                    "style": "danger",
+                },
+                {
+                    "option_id": "cancel",
+                    "action": ClarificationDecisionAction.REJECT_DISCARD.value,
+                    "label": _clamp_button_label("Cancel (keep memory)"),
+                    "style": "secondary",
+                },
             ]
         elif operation == ClarificationOperation.DISAMBIGUATE_DELETION.value:
+            title = "Select Memory to Delete"
+            presentation_kind = PresentationKind.CHOICE.value
             summaries = cand.proposed_metadata.get("candidate_summaries") or []
-            prompt = "Multiple matching memories were found. Select which memory ID(s) to permanently delete, or cancel."
-            options = [
-                {
-                    "action": ClarificationDecisionAction.CONFIRM_DELETION.value,
-                    "memory_unit_id": str(item.get("memory_unit_id")),
-                    "label": f"Delete: {item.get('summary') or item.get('memory_unit_id')}",
-                }
-                for item in summaries
-            ]
+            prompt = "Multiple matching memories were found. Select which memory to permanently delete, or cancel."
+            options = []
+            for idx, item in enumerate(summaries):
+                uid_str = str(item.get("memory_unit_id") or "").strip()
+                if not uid_str:
+                    continue
+                options.append(
+                    {
+                        "option_id": f"del_{idx}",
+                        "action": ClarificationDecisionAction.CONFIRM_DELETION.value,
+                        "memory_unit_id": uid_str,
+                        "target_memory_unit_ids": [uid_str],
+                        "label": _clamp_button_label(f"Delete: {item.get('summary') or uid_str}"),
+                        "style": "danger",
+                    }
+                )
             options.append(
-                {"action": ClarificationDecisionAction.REJECT_DISCARD.value, "label": "Cancel (keep all)"}
+                {
+                    "option_id": "cancel",
+                    "action": ClarificationDecisionAction.REJECT_DISCARD.value,
+                    "label": _clamp_button_label("Cancel (keep all)"),
+                    "style": "secondary",
+                }
             )
         elif operation == ClarificationOperation.CONFIRM_SHARE.value:
+            title = "Confirm Memory Sharing"
+            presentation_kind = PresentationKind.CONFIRMATION.value
             prompt = (
                 f"Confirm sharing this memory with scope '{cand.visibility_scope.value}': "
                 f"{cand.proposed_summary}"
             )
             options = [
-                {"action": ClarificationDecisionAction.CONFIRM_SHARE.value, "label": "Confirm sharing"},
-                {"action": ClarificationDecisionAction.REJECT_DISCARD.value, "label": "Cancel (do not save/share)"},
+                {
+                    "option_id": "confirm_share",
+                    "action": ClarificationDecisionAction.CONFIRM_SHARE.value,
+                    "label": _clamp_button_label("Confirm sharing"),
+                    "style": "primary",
+                },
+                {
+                    "option_id": "cancel",
+                    "action": ClarificationDecisionAction.REJECT_DISCARD.value,
+                    "label": _clamp_button_label("Cancel (keep private)"),
+                    "style": "secondary",
+                },
             ]
         elif operation == ClarificationOperation.DISAMBIGUATE_ENTITY.value:
+            title = "Clarify Memory Entity"
+            presentation_kind = PresentationKind.CHOICE.value
             ambiguous = cand.proposed_metadata.get("ambiguous_mentions") or []
             mention_names = ", ".join(
                 str(m.get("surface_name") or m.get("mention_ref") or "entity")
@@ -2524,58 +3332,118 @@ class MemoryResolutionEngine:
                 f"{cand.proposed_summary}"
             )
             options = []
+            opt_idx = 0
             for item in ambiguous:
                 if not isinstance(item, Mapping):
                     continue
-                mref = str(item.get("mention_ref") or "")
+                mref = str(item.get("mention_ref") or "").strip()
                 for opt in item.get("candidate_options") or ():
                     if isinstance(opt, Mapping):
-                        options.append(
-                            {
-                                "action": ClarificationDecisionAction.RESOLVE_ENTITY_EXISTING.value,
-                                "mention_ref": mref,
-                                "entity_id": str(opt.get("entity_id") or ""),
-                                "label": str(opt.get("distinguishing_summary") or opt.get("display_label") or ""),
-                            }
+                        eid = str(opt.get("entity_id") or "").strip()
+                        raw_label = str(
+                            opt.get("distinguishing_summary")
+                            or opt.get("display_label")
+                            or eid
                         )
+                        if mref and eid:
+                            options.append(
+                                {
+                                    "option_id": f"ent_{opt_idx}",
+                                    "action": ClarificationDecisionAction.RESOLVE_ENTITY_EXISTING.value,
+                                    "mention_ref": mref,
+                                    "entity_id": eid,
+                                    "entity_bindings": {mref: eid},
+                                    "label": _clamp_button_label(raw_label),
+                                    "style": "primary",
+                                }
+                            )
+                            opt_idx += 1
             options.append(
                 {
+                    "option_id": "ent_new",
                     "action": ClarificationDecisionAction.RESOLVE_ENTITY_NEW.value,
-                    "label": "Create a new separate entity",
+                    "label": _clamp_button_label("Create a new separate entity"),
+                    "style": "secondary",
                 }
             )
             options.append(
                 {
+                    "option_id": "cancel",
                     "action": ClarificationDecisionAction.REJECT_DISCARD.value,
-                    "label": "Discard proposed memory",
+                    "label": _clamp_button_label("Discard proposed memory"),
+                    "style": "secondary",
                 }
             )
+        elif not cand.conflicting_memory_unit_ids:
+            presentation_kind = PresentationKind.CONFIRMATION.value
+            reason_code = str(cand.resolution_reason or "")
+            if cand.is_sensitive or "TIER_B_SENSITIVE" in reason_code:
+                title = "Confirm Saving Sensitive Memory"
+                prompt = (
+                    "This memory contains sensitive personal information. Confirm if you want "
+                    f"Orbi to save it privately (private_user, never auto-shared): {cand.proposed_summary}"
+                )
+            elif "TOMBSTONED" in reason_code:
+                title = "Confirm Re-Saving Deleted Memory"
+                prompt = (
+                    "A matching memory was previously deleted. Confirm if you want to save this "
+                    f"as a new private memory: {cand.proposed_summary}"
+                )
+            else:
+                title = "Confirm Saving Memory"
+                prompt = f"Please confirm saving this private memory: {cand.proposed_summary}"
+            options = [
+                {
+                    "option_id": "confirm_save",
+                    "action": ClarificationDecisionAction.COMMIT_CREATE.value,
+                    "label": _clamp_button_label("Confirm and save privately"),
+                    "style": "primary",
+                },
+                {
+                    "option_id": "cancel",
+                    "action": ClarificationDecisionAction.REJECT_DISCARD.value,
+                    "label": _clamp_button_label("Cancel (do not save)"),
+                    "style": "secondary",
+                },
+            ]
         else:
+            title = "Clarify Memory Update"
+            presentation_kind = PresentationKind.CLARIFICATION.value
             prompt = (
                 f"Clarification needed before updating memory ({cand.resolution_reason or 'conflict'}): "
                 f"{cand.proposed_summary}"
             )
             options = [
                 {
+                    "option_id": "supersede_new",
                     "action": ClarificationDecisionAction.COMMIT_SUPERSEDE_SUCCESSION.value,
-                    "label": "Update as a new change (keep history)",
+                    "label": _clamp_button_label("Update as a new change (keep history)"),
+                    "style": "primary",
                 },
                 {
+                    "option_id": "correct_old",
                     "action": ClarificationDecisionAction.COMMIT_SUPERSEDE_CORRECTION.value,
-                    "label": "Correct previous mistake",
+                    "label": _clamp_button_label("Correct previous mistake"),
+                    "style": "primary",
                 },
                 {
+                    "option_id": "refine",
                     "action": ClarificationDecisionAction.COMMIT_REFINE.value,
-                    "label": "Refine existing memory",
+                    "label": _clamp_button_label("Refine existing memory"),
+                    "style": "secondary",
                 },
                 {
+                    "option_id": "cancel",
                     "action": ClarificationDecisionAction.REJECT_DISCARD.value,
-                    "label": "Discard proposed change",
+                    "label": _clamp_button_label("Discard proposed change"),
+                    "style": "secondary",
                 },
             ]
 
         return {
             "clarification_kind": "MEMORY_CLARIFICATION",
+            "presentation_kind": presentation_kind,
+            "title": title,
             "candidate_id": str(cand.candidate_id),
             "proposed_operation": operation,
             "target_memory_unit_ids": [str(m) for m in cand.conflicting_memory_unit_ids],

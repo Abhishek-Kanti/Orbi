@@ -181,11 +181,19 @@ _TRIVIAL_GREETING_ACK_RE = re.compile(
 )
 
 _EXPLICIT_FORGET_INTENT_RE = re.compile(
-    r"(?i)\b(?:forget\s+(?:that|about|my|this|everything|what\s+you\s+know)|"
-    r"delete\s+(?:the\s+|my\s+)?memor(?:y|ies)|"
-    r"erase\s+(?:the\s+|my\s+)?memor(?:y|ies)|"
-    r"remove\s+(?:the\s+|my\s+)?memor(?:y|ies)|"
+    r"(?i)\b(?:"
+    r"forget\s+(?:that|about|my|our|this|everything|what\s+you\s+(?:know|remember)|i\b|he\b|she\b|we\b|they\b)|"
+    r"(?:please\s+)?forget\s+(?:the\s+)?memor(?:y|ies)|"
+    r"(?:delete|erase|remove|clear|wipe)\s+(?:all\s+)?(?:the\s+|my\s+|our\s+)?memor(?:y|ies)|"
     r"stop\s+remembering)\b"
+)
+
+_MEMORY_INSPECTION_META_RE = re.compile(
+    r"(?i)(?:"
+    r"\bwhat\s+(?:do\s+you\s+remember|memories\s+do\s+you\s+(?:have|store|keep))\b|"
+    r"\b(?:list|show|tell\s+me|check|inspect)\s+(?:all\s+)?(?:what\s+you\s+remember|my\s+memor(?:y|ies)|the\s+memor(?:y|ies))\b|"
+    r"\bdo\s+you\s+remember\s+(?:anything\s+about|what\s+i)\b"
+    r")"
 )
 
 _DECLARATIVE_FACT_CUE_RE = re.compile(
@@ -291,6 +299,9 @@ def evaluate_tier1_skip_filter(user_utterance: str) -> Tier1SkipDecision:
 
     if _EXPLICIT_FORGET_INTENT_RE.search(cleaned):
         return Tier1SkipDecision(should_skip=True, reason="EXPLICIT_FORGET_INTENT")
+
+    if _MEMORY_INSPECTION_META_RE.search(cleaned):
+        return Tier1SkipDecision(should_skip=True, reason="MEMORY_INSPECTION_META_TURN")
 
     snap = prepare_bounded_extraction_snapshot(cleaned, max_chars=4000)
     if snap.snapshot_text is None:

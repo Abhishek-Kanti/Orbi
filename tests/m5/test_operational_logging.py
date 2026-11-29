@@ -993,3 +993,95 @@ def test_independent_child_task_gets_new_trace_id_and_parent_trace_linkage(
     finally:
         shutdown_logging()
         clear_log_secrets()
+
+
+def test_pretty_console_formatter_readable_redacted_and_jsonl_preserved(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    logger_name = f"orbi.mod08_gateway.pretty_{uuid4().hex[:6]}"
+    log_dir = tmp_path / "pretty_logs"
+    secret = "sk-proj-PrettyConsoleSecret987654321"
+    task_id = uuid4()
+
+    try:
+        settings = OrbiSettings(
+            _env_file=None,
+            log_level="INFO",
+            log_dir=str(log_dir),
+            log_file_name="pretty.jsonl",
+            log_to_console=True,
+            log_console_format="pretty",
+            log_to_file=True,
+            model_api_key=SecretStr(secret),
+        )
+        state = configure_logging(settings, logger_name=logger_name)
+        assert state.console_handler is not None
+        assert state.file_handler is not None
+
+        logger = logging.getLogger(logger_name)
+        with log_context(task_id=task_id):
+            # Quiet redundant event: suppressed on pretty console at INFO, still written to JSONL.
+            log_event(
+                logger,
+                logging.INFO,
+                "task.created",
+                "Created task in MOD-03",
+                module="MOD-03",
+                metadata={"status": "QUEUED"},
+            )
+            # Key user-facing lifecycle event with secret + excluded private content.
+            log_event(
+                logger,
+                logging.INFO,
+                "gateway.tool.executed",
+                f"Executed governed tool memory.remember with leak={secret}",
+                module="MOD-08",
+                duration_ms=142.0,
+                metadata={
+                    "tool_id": "memory.remember",
+                    "tool_version": "1.1.0",
+                    "status": "CONFIRMED_SUCCESS",
+                    "argument_keys": ["content"],
+                    "body": "PRIVATE USER TEXT SHOULD NOT APPEAR",
+                },
+            )
+        shutdown_logging(logger_name=logger_name)
+
+        stderr_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+        assert len(stderr_lines) == 1
+        line = stderr_lines[0]
+        assert not line.startswith("{")
+        assert "[MOD-08]" in line
+        assert f"[{str(task_id)[:8]}]" in line
+        assert "Tool executed" in line
+        assert "memory.remember@1.1.0 -> CONFIRMED_SUCCESS" in line
+        assert "(142ms)" in line
+        assert secret not in line
+        assert "PRIVATE USER TEXT" not in line
+
+        # JSONL file preserves BOTH events in strict JSON format.
+        records = _read_jsonl(log_dir / "pretty.jsonl")
+        assert [r["event"] for r in records] == ["task.created", "gateway.tool.executed"]
+        assert secret not in (log_dir / "pretty.jsonl").read_text(encoding="utf-8")
+
+        # Explicit json console mode still emits raw JSON on stderr.
+        json_settings = OrbiSettings(
+            _env_file=None,
+            log_level="INFO",
+            log_dir=str(log_dir),
+            log_file_name="pretty_json_mode.jsonl",
+            log_to_console=True,
+            log_console_format="json",
+            log_to_file=False,
+        )
+        configure_logging(json_settings, logger_name=logger_name)
+        log_event(logger, logging.INFO, "gateway.tool.executed", "JSON mode check", module="MOD-08")
+        shutdown_logging(logger_name=logger_name)
+        json_stderr = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+        assert len(json_stderr) == 1
+        parsed = json.loads(json_stderr[0])
+        assert parsed["event"] == "gateway.tool.executed"
+    finally:
+        shutdown_logging(logger_name=logger_name)
+        clear_log_secrets()

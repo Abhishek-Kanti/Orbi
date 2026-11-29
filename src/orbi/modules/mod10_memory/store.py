@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -125,6 +126,9 @@ _DELETION_REQUEST_COLUMNS = """
 """
 
 
+_CANONICAL_HASH_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
 def compute_memory_content_hash(content: str) -> str:
     """Compute canonical SHA-256 hex digest of normalized memory content.
 
@@ -132,6 +136,13 @@ def compute_memory_content_hash(content: str) -> str:
     and for redacted audit digests — NEVER as a cross-scope or fusion merge key.
     """
     normalized = " ".join(content.strip().split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def compute_canonical_memory_content_hash(content: str) -> str:
+    """Compute case- and punctuation-insensitive SHA-256 digest for tombstone anti-resurrection."""
+    tokens = _CANONICAL_HASH_TOKEN_RE.findall(content.lower())
+    normalized = " ".join(tokens) if tokens else " ".join(content.strip().lower().split())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -1660,7 +1671,7 @@ class MemoryFoundationStore:
             )
             unit_rows = conn.execute(
                 """
-                SELECT memory_unit_id, tenant_id, content_hash, deletion_state, deletion_request_id
+                SELECT memory_unit_id, tenant_id, content, content_hash, deletion_state, deletion_request_id
                 FROM orbi_memory.memory_units
                 WHERE memory_unit_id = ANY(%s)
                 ORDER BY memory_unit_id ASC
@@ -1729,6 +1740,11 @@ class MemoryFoundationStore:
                 "target_memory_unit_ids": [str(m) for m in targets],
                 "content_hashes": {
                     str(r["memory_unit_id"]): str(r["content_hash"]) for r in unit_rows
+                },
+                "canonical_content_hashes": {
+                    str(r["memory_unit_id"]): compute_canonical_memory_content_hash(str(r["content"]))
+                    for r in unit_rows
+                    if isinstance(r.get("content"), str) and r["content"].strip()
                 },
                 "embedding_ids": sorted({str(r["embedding_id"]) for r in embedding_rows}),
                 "graph_assertion_ids": sorted({str(r["assertion_id"]) for r in assertion_rows}),
@@ -1816,6 +1832,7 @@ class MemoryFoundationStore:
         tenant_id: UUID,
         deletion_request_id: UUID,
         actor: str = "system:memory_deletion_worker",
+        exclude_candidate_id: UUID | None = None,
         correlation_id: UUID | None = None,
     ) -> tuple[DeletionRequestRecord, UUID | None]:
         """Phase 2 of durable deletion: scrub plaintext, set ``PENDING_PROPAGATION``, enqueue ``DELETE`` outbox."""
@@ -1875,6 +1892,13 @@ class MemoryFoundationStore:
                 outbox_event_id = existing_outbox["event_id"]
             elif target_ids:
                 outbox_event_id = uuid4()
+                delete_payload: dict[str, Any] = {
+                    "deletion_request_id": str(deletion_request_id),
+                    "target_memory_unit_ids": [str(m) for m in target_ids],
+                    "deletion_dependency_manifest": req.deletion_dependency_manifest,
+                }
+                if exclude_candidate_id is not None:
+                    delete_payload["exclude_candidate_id"] = str(exclude_candidate_id)
                 conn.execute(
                     """
                     INSERT INTO orbi_memory.memory_sync_outbox (
@@ -1891,13 +1915,7 @@ class MemoryFoundationStore:
                         outbox_event_id,
                         tenant_id,
                         target_ids[0],
-                        Jsonb(
-                            {
-                                "deletion_request_id": str(deletion_request_id),
-                                "target_memory_unit_ids": [str(m) for m in target_ids],
-                                "deletion_dependency_manifest": req.deletion_dependency_manifest,
-                            }
-                        ),
+                        Jsonb(delete_payload),
                     ),
                 )
 
@@ -1940,6 +1958,7 @@ class MemoryFoundationStore:
         idempotency_key: str | None = None,
         execute_inline: bool = True,
         max_attempts: int = 5,
+        exclude_candidate_id: UUID | None = None,
     ) -> DeletionRequestRecord:
         """Run durable deletion Phases 1->2 (and optionally attempt inline Phase 3 propagation)."""
         corr_id = auth_ctx.correlation_id or uuid4()
@@ -1955,6 +1974,7 @@ class MemoryFoundationStore:
             tenant_id=auth_ctx.tenant_id,
             deletion_request_id=req.deletion_request_id,
             actor=auth_ctx.actor_principal,
+            exclude_candidate_id=exclude_candidate_id,
             correlation_id=corr_id,
         )
         if execute_inline and outbox_event_id is not None:
@@ -2282,10 +2302,13 @@ class MemoryFoundationStore:
                 correlation_id=correlation_id,
             )
             # Mark outbox row PROCESSED and finalize COMPLETED state + redacted audit.
+            raw_exclude = payload.get("exclude_candidate_id")
+            exclude_cand_id = UUID(str(raw_exclude)) if raw_exclude else None
             self._finalize_completed_deletion(
                 tenant_id=tenant_id,
                 deletion_request_id=deletion_request_id,
                 event_id=event_id,
+                exclude_candidate_id=exclude_cand_id,
                 correlation_id=correlation_id,
             )
             return True
@@ -2582,12 +2605,62 @@ class MemoryFoundationStore:
             "pruned_orphan_entities": pruned_orphan_entities,
         }
 
+    def has_tombstoned_content_hash(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        content_hash: str,
+        canonical_content_hash: str | None = None,
+    ) -> UUID | None:
+        """Return a tombstoned ``memory_unit_id`` matching exact or canonical hash for ``(tenant_id, user_id)``."""
+        with self._pools.memory_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT memory_unit_id
+                FROM orbi_memory.memory_units
+                WHERE tenant_id = %s
+                  AND created_by_user_id = %s
+                  AND content_hash = %s
+                  AND deletion_state != 'ACTIVE'
+                ORDER BY deleted_at DESC NULLS LAST, updated_at DESC
+                LIMIT 1
+                """,
+                (tenant_id, user_id, content_hash),
+            ).fetchone()
+            if row is not None:
+                return row["memory_unit_id"]
+            if canonical_content_hash:
+                req_row = conn.execute(
+                    """
+                    SELECT kv.key AS matched_unit_id
+                    FROM orbi_memory.memory_deletion_requests r
+                    CROSS JOIN LATERAL jsonb_each_text(
+                        COALESCE(r.deletion_dependency_manifest -> 'canonical_content_hashes', '{}'::jsonb)
+                    ) AS kv
+                    WHERE r.tenant_id = %s
+                      AND r.requested_by_user_id = %s
+                      AND r.status != 'FAILED_REQUIRES_RECONCILIATION'
+                      AND kv.value = %s
+                    ORDER BY r.updated_at DESC
+                    LIMIT 1
+                    """,
+                    (tenant_id, user_id, canonical_content_hash),
+                ).fetchone()
+                if req_row is not None and req_row.get("matched_unit_id"):
+                    try:
+                        return UUID(str(req_row["matched_unit_id"]))
+                    except ValueError:
+                        return None
+            return None
+
     def _finalize_completed_deletion(
         self,
         *,
         tenant_id: UUID,
         deletion_request_id: UUID,
         event_id: UUID | None,
+        exclude_candidate_id: UUID | None = None,
         correlation_id: UUID,
     ) -> DeletionRequestRecord:
         with self._pools.memory_connection() as conn:
@@ -2603,8 +2676,35 @@ class MemoryFoundationStore:
             assert req_row is not None
             req = _row_to_deletion_request(req_row)
             target_ids = list(req.target_memory_unit_ids)
+            raw_manifest_hashes = req.deletion_dependency_manifest.get("content_hashes")
+            deleted_hashes: set[str] = set()
+            if isinstance(raw_manifest_hashes, Mapping):
+                deleted_hashes.update(
+                    str(v) for v in raw_manifest_hashes.values() if isinstance(v, str) and v.strip()
+                )
+            elif isinstance(raw_manifest_hashes, list):
+                deleted_hashes.update(
+                    str(h) for h in raw_manifest_hashes if isinstance(h, str) and h.strip()
+                )
+            raw_canon_hashes = req.deletion_dependency_manifest.get("canonical_content_hashes")
+            deleted_canonical_hashes: set[str] = set()
+            if isinstance(raw_canon_hashes, Mapping):
+                deleted_canonical_hashes.update(
+                    str(v) for v in raw_canon_hashes.values() if isinstance(v, str) and v.strip()
+                )
 
             if target_ids:
+                hash_rows = conn.execute(
+                    """
+                    SELECT content_hash
+                    FROM orbi_memory.memory_units
+                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+                    """,
+                    (tenant_id, target_ids),
+                ).fetchall()
+                for hrow in hash_rows:
+                    if hrow.get("content_hash"):
+                        deleted_hashes.add(str(hrow["content_hash"]))
                 conn.execute(
                     """
                     UPDATE orbi_memory.memory_units
@@ -2634,6 +2734,64 @@ class MemoryFoundationStore:
                     """,
                     (tenant_id, event_id, str(deletion_request_id)),
                 )
+
+            # Discard stale PENDING_CLARIFICATION candidates linked to deleted memory units or matching content hashes.
+            discarded_candidate_ids: list[str] = []
+            if target_ids or deleted_hashes:
+                pending_cands = conn.execute(
+                    """
+                    SELECT candidate_id, created_by_user_id, conflicting_memory_unit_ids, proposed_content, interaction_id
+                    FROM orbi_memory.memory_resolution_candidates
+                    WHERE tenant_id = %s
+                      AND status = 'PENDING_CLARIFICATION'
+                    FOR UPDATE
+                    """,
+                    (tenant_id,),
+                ).fetchall()
+                target_id_set = set(target_ids)
+                for crow in pending_cands:
+                    cid = crow["candidate_id"]
+                    if exclude_candidate_id is not None and cid == exclude_candidate_id:
+                        continue
+                    c_conflicts = set(crow["conflicting_memory_unit_ids"] or ())
+                    refs_deleted = bool(c_conflicts & target_id_set)
+                    proposed_txt = str(crow["proposed_content"] or "")
+                    matches_deleted_hash = crow["created_by_user_id"] == req.requested_by_user_id and (
+                        (bool(deleted_hashes) and compute_memory_content_hash(proposed_txt) in deleted_hashes)
+                        or (
+                            bool(deleted_canonical_hashes)
+                            and compute_canonical_memory_content_hash(proposed_txt)
+                            in deleted_canonical_hashes
+                        )
+                    )
+                    if refs_deleted or matches_deleted_hash:
+                        conn.execute(
+                            """
+                            UPDATE orbi_memory.memory_resolution_candidates
+                            SET status = 'REJECTED_DISCARDED',
+                                resolution_reason = 'TARGET_MEMORY_DELETED',
+                                updated_at = now()
+                            WHERE tenant_id = %s
+                              AND candidate_id = %s
+                              AND status = 'PENDING_CLARIFICATION'
+                            """,
+                            (tenant_id, cid),
+                        )
+                        discarded_candidate_ids.append(str(cid))
+                if discarded_candidate_ids:
+                    self._audit_service.record_event(
+                        correlation_id=correlation_id,
+                        tenant_id=tenant_id,
+                        event_type="memory.clarification.discarded_after_deletion",
+                        actor=req.requested_by_principal,
+                        outcome=AuditOutcome.INFO,
+                        details={
+                            "deletion_request_id": str(deletion_request_id),
+                            "discarded_candidate_ids": discarded_candidate_ids,
+                            "target_memory_unit_ids": [str(m) for m in target_ids],
+                        },
+                        conn=conn,
+                    )
 
             updated_row = conn.execute(
                 f"""

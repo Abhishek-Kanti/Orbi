@@ -15,6 +15,7 @@ from orbi.modules.mod01_telegram.models import (
     ChannelBinding,
     OwnerBootstrapResult,
 )
+from orbi.modules.mod03_tasks import TaskManager
 from orbi.modules.mod06_agent_registry import AgentDefinition, AgentKind, AgentRegistry
 from orbi.modules.mod07_tool_registry import ToolRegistry
 from orbi.modules.mod08_gateway import ToolExecutionGateway
@@ -22,15 +23,19 @@ from orbi.modules.mod09_authz import AuthorizationService, TupleKey
 from orbi.modules.mod10_memory import (
     HybridMemoryRetriever,
     MemoryFoundationStore,
+    MemoryResolutionEngine,
     build_embedding_adapter,
 )
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.tools import (
+    MEMORY_FORGET_ID,
+    MEMORY_REMEMBER_ID,
     MEMORY_SEARCH_ID,
     NOTES_ADD_NOTE_ID,
     NOTES_LIST_NOTES_ID,
     UTILITY_GET_CURRENT_TIME_ID,
     default_memory_resource_for_user,
+    register_memory_curation_tools,
     register_memory_search_tool,
     register_starter_tools,
 )
@@ -265,6 +270,56 @@ def provision_user_memory_search_access(
     return mem_res
 
 
+def provision_user_memory_curation_access(
+    authz_service: AuthorizationService,
+    *,
+    tenant_id: UUID,
+    user_id: UUID,
+    agent_id: str,
+    instance_id: str,
+    actor: str = "system:owner_bootstrap",
+    correlation_id: UUID | None = None,
+) -> str:
+    """Provision per-user memory resource and OpenFGA tuples for search + explicit curation tools."""
+    mem_res = provision_user_memory_search_access(
+        authz_service,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        agent_id=agent_id,
+        instance_id=instance_id,
+        actor=actor,
+        correlation_id=correlation_id,
+    )
+    curation_tuples = [
+        TupleKey(
+            user=f"agent:{agent_id}",
+            relation="allowed_agent",
+            object=f"tool:{tid}",
+        )
+        for tid in (MEMORY_REMEMBER_ID, MEMORY_FORGET_ID)
+    ] + [
+        TupleKey(
+            user=f"user:{user_id}",
+            relation="allowed_user",
+            object=f"tool:{tid}",
+        )
+        for tid in (MEMORY_REMEMBER_ID, MEMORY_FORGET_ID)
+    ] + [
+        TupleKey(
+            user=f"instance:{instance_id}",
+            relation="allowed_instance",
+            object=f"tool:{tid}",
+        )
+        for tid in (MEMORY_REMEMBER_ID, MEMORY_FORGET_ID)
+    ]
+    authz_service.register_entity_tuples(
+        writes=curation_tuples,
+        actor=actor,
+        correlation_id=correlation_id,
+    )
+    return mem_res
+
+
 def bootstrap_initial_owner(
     *,
     pools: DatabasePools,
@@ -276,6 +331,8 @@ def bootstrap_initial_owner(
     binding_repo: ChannelBindingRepository,
     audit_service: AuditService,
     memory_retriever: HybridMemoryRetriever | None = None,
+    memory_resolution_engine: MemoryResolutionEngine | None = None,
+    task_manager: TaskManager | None = None,
     telegram_owner_user_id: int | None = None,
     correlation_id: UUID | None = None,
 ) -> OwnerBootstrapResult:
@@ -333,31 +390,59 @@ def bootstrap_initial_owner(
         NOTES_LIST_NOTES_ID,
         NOTES_ADD_NOTE_ID,
     ]
+    curation_enabled = bool(settings.memory_tools_enabled and settings.memory_curation_enabled)
     if settings.memory_tools_enabled:
         effective_retriever = memory_retriever
-        if effective_retriever is None:
+        effective_resolution_engine = memory_resolution_engine
+        if effective_retriever is None or (curation_enabled and effective_resolution_engine is None):
             try:
                 emb_adapter = build_embedding_adapter(settings)
             except Exception:
                 emb_adapter = None
-            mem_store = MemoryFoundationStore(
-                pools,
-                authz_service=authz_service,
+            mem_store = (
+                effective_resolution_engine.store
+                if effective_resolution_engine is not None
+                else MemoryFoundationStore(
+                    pools,
+                    authz_service=authz_service,
+                    audit_service=audit_service,
+                    embedding_adapter=emb_adapter,
+                )
+            )
+            if effective_retriever is None:
+                effective_retriever = HybridMemoryRetriever.from_store(
+                    pools,
+                    store=mem_store,
+                    embedding_adapter=emb_adapter,
+                )
+            if curation_enabled and effective_resolution_engine is None:
+                effective_resolution_engine = MemoryResolutionEngine(
+                    pools,
+                    store=mem_store,
+                    authz_service=authz_service,
+                    audit_service=audit_service,
+                )
+        if curation_enabled:
+            assert effective_resolution_engine is not None
+            register_memory_curation_tools(
+                tool_registry,
+                gateway,
+                effective_resolution_engine,
+                retriever=effective_retriever,
+                task_manager=task_manager,
                 audit_service=audit_service,
-                embedding_adapter=emb_adapter,
+                clarification_ttl_seconds=settings.memory_clarification_ttl_seconds,
+                actor="system:owner_bootstrap",
             )
-            effective_retriever = HybridMemoryRetriever.from_store(
-                pools,
-                store=mem_store,
-                embedding_adapter=emb_adapter,
+            configured_tool_ids.extend([MEMORY_SEARCH_ID, MEMORY_REMEMBER_ID, MEMORY_FORGET_ID])
+        else:
+            register_memory_search_tool(
+                tool_registry,
+                gateway,
+                retriever=effective_retriever,
+                actor="system:owner_bootstrap",
             )
-        register_memory_search_tool(
-            tool_registry,
-            gateway,
-            retriever=effective_retriever,
-            actor="system:owner_bootstrap",
-        )
-        configured_tool_ids.append(MEMORY_SEARCH_ID)
+            configured_tool_ids.append(MEMORY_SEARCH_ID)
 
     agent_registry.register_agent(
         AgentDefinition(
@@ -431,15 +516,26 @@ def bootstrap_initial_owner(
         correlation_id=corr_id,
     )
     if settings.memory_tools_enabled:
-        memory_res = provision_user_memory_search_access(
-            authz_service,
-            tenant_id=tenant_id,
-            user_id=owner_user_id,
-            agent_id=settings.default_agent_id,
-            instance_id=settings.instance_id,
-            actor="system:owner_bootstrap",
-            correlation_id=corr_id,
-        )
+        if curation_enabled:
+            memory_res = provision_user_memory_curation_access(
+                authz_service,
+                tenant_id=tenant_id,
+                user_id=owner_user_id,
+                agent_id=settings.default_agent_id,
+                instance_id=settings.instance_id,
+                actor="system:owner_bootstrap",
+                correlation_id=corr_id,
+            )
+        else:
+            memory_res = provision_user_memory_search_access(
+                authz_service,
+                tenant_id=tenant_id,
+                user_id=owner_user_id,
+                agent_id=settings.default_agent_id,
+                instance_id=settings.instance_id,
+                actor="system:owner_bootstrap",
+                correlation_id=corr_id,
+            )
 
     owner_binding_id: UUID | None = None
     if resolved_tg_owner_id is not None:
@@ -468,6 +564,7 @@ def bootstrap_initial_owner(
             "agent_id": settings.default_agent_id,
             "instance_id": settings.instance_id,
             "memory_tools_enabled": settings.memory_tools_enabled,
+            "memory_curation_enabled": curation_enabled,
         },
     )
 

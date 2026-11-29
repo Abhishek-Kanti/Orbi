@@ -1,6 +1,19 @@
 """MOD-04: LangGraph Agent Runtime & Provider-Independent ModelAdapter."""
 
 from orbi.modules.mod04_runtime.checkpointer import OrbiPostgresCheckpointer
+from orbi.modules.mod04_runtime.conversation_context import (
+    AssembledConversationContext,
+    ConversationContextAssembler,
+    ConversationContextBudget,
+    ConversationSummaryProviderPort,
+    compact_completed_turn_messages,
+    compact_tool_observation_for_history,
+    estimate_langchain_message_tokens,
+    estimate_model_message_tokens,
+    estimate_text_tokens,
+    sanitize_tool_pairings,
+    trim_langchain_messages_to_budget,
+)
 from orbi.modules.mod04_runtime.graph import (
     INTERACTION_REQUEST_CHOICE_ACTION,
     AgentRuntimeState,
@@ -54,6 +67,7 @@ from orbi.modules.mod04_runtime.prompts import (
     PromptLoader,
     PromptLoadError,
     PromptSection,
+    build_conversation_context_guidance_section,
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
 )
@@ -69,9 +83,13 @@ from orbi.modules.mod04_runtime.verification import (
 __all__ = [
     "AgentRuntime",
     "AgentRuntimeState",
+    "AssembledConversationContext",
     "AssembledMemoryContext",
     "AssertionEvaluationResult",
     "BudgetUsage",
+    "ConversationContextAssembler",
+    "ConversationContextBudget",
+    "ConversationSummaryProviderPort",
     "CostModel",
     "DEFAULT_CORE_SYSTEM_PROMPT_PATH",
     "INTERACTION_REQUEST_CHOICE_ACTION",
@@ -107,15 +125,23 @@ __all__ = [
     "TurnOutcome",
     "VerificationArgumentMappingError",
     "build_agent_state_graph",
+    "build_conversation_context_guidance_section",
     "build_interaction_request_choice_tool_spec",
     "build_interactive_choice_guidance_section",
     "build_memory_guidance_section",
     "build_probe_arguments",
+    "compact_completed_turn_messages",
+    "compact_tool_observation_for_history",
     "create_model_adapter",
+    "estimate_langchain_message_tokens",
+    "estimate_model_message_tokens",
+    "estimate_text_tokens",
     "evaluate_postcondition_assertions",
     "resolve_cohere_api_key",
     "resolve_field_path",
     "resolve_gemini_api_key",
+    "sanitize_tool_pairings",
     "to_provider_tool_name",
+    "trim_langchain_messages_to_budget",
     "validate_and_normalize_choice_request",
 ]

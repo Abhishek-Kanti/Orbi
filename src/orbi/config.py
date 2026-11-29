@@ -27,6 +27,7 @@ DEFAULT_EMBEDDING_DIMENSIONS = 1024
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 LogRotationMode = Literal["size", "time"]
+LogConsoleFormat = Literal["pretty", "json"]
 
 HOSTED_KEY_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
     {"google_genai", "cohere", "groq", "openai", "anthropic"}
@@ -155,8 +156,34 @@ class OrbiSettings(BaseSettings):
     memory_tools_enabled: bool = Field(
         default=False,
         description=(
-            "Explicit opt-in flag (ORBI_MEMORY_TOOLS_ENABLED) enabling memory tools on the "
-            "default live Telegram agent and runtime container."
+            "Explicit opt-in flag (ORBI_MEMORY_TOOLS_ENABLED) enabling read-only memory search "
+            "on the default live Telegram agent and runtime container."
+        ),
+    )
+    memory_curation_enabled: bool = Field(
+        default=False,
+        description=(
+            "Dedicated opt-in flag (ORBI_MEMORY_CURATION_ENABLED) gating explicit memory write "
+            "curation tools (`memory.remember`, `memory.forget`). Requires memory_tools_enabled=True; "
+            "remains False and inactive during M7 Stage 2A."
+        ),
+    )
+    memory_clarification_ttl_seconds: int = Field(
+        default=86400,
+        ge=60,
+        le=604800,
+        description=(
+            "Default TTL in seconds for async standalone memory clarification prompts "
+            "(default 24 hours; bounded between 60s and 7 days)."
+        ),
+    )
+    memory_clarification_max_open_per_user: int = Field(
+        default=1,
+        ge=1,
+        le=5,
+        description=(
+            "Maximum number of concurrent open async standalone memory clarification prompts "
+            "per user (default 1; bounded between 1 and 5)."
         ),
     )
     memory_context_max_results: int = Field(
@@ -182,6 +209,33 @@ class OrbiSettings(BaseSettings):
         ge=80,
         le=4000,
         description="Maximum character length for a single memory item's text inside model context.",
+    )
+
+    # Stage A: Channel-Independent Conversational Context (disabled by default; Stage B summaries deferred)
+    conversation_memory_enabled: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in flag (ORBI_CONVERSATION_MEMORY_ENABLED) enabling Stage A "
+            "channel-independent persistent recent conversational context across turns."
+        ),
+    )
+    conversation_recent_budget_tokens: int = Field(
+        default=2400,
+        ge=64,
+        le=32000,
+        description="Token budget for recent completed conversation turns packed into MOD-04.",
+    )
+    conversation_max_single_message_tokens: int = Field(
+        default=800,
+        ge=32,
+        le=16000,
+        description="Maximum token ceiling for an individual persisted history message during packing.",
+    )
+    conversation_tool_digest_max_chars: int = Field(
+        default=800,
+        ge=120,
+        le=8000,
+        description="Maximum characters retained per tool-result digest in persisted conversation history.",
     )
 
     # M6.5: Automatic Post-Turn Memory Extraction (disabled by default; strictly bounded)
@@ -440,7 +494,11 @@ class OrbiSettings(BaseSettings):
     )
     log_to_console: bool = Field(
         default=True,
-        description="Emit structured JSON logs to console (stderr).",
+        description="Emit operational logs to console (stderr).",
+    )
+    log_console_format: LogConsoleFormat = Field(
+        default="pretty",
+        description="Console log format ('pretty' for human-readable terminal output, 'json' for raw JSON).",
     )
     log_to_file: bool = Field(
         default=True,
@@ -452,6 +510,13 @@ class OrbiSettings(BaseSettings):
     def _normalize_log_level(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().upper()
+        return value
+
+    @field_validator("log_console_format", mode="before")
+    @classmethod
+    def _normalize_log_console_format(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
         return value
 
     @model_validator(mode="after")
@@ -497,6 +562,10 @@ class OrbiSettings(BaseSettings):
                 "memory_extraction_auto_supersede=True is not permitted in M6.5: "
                 "automatic corrections, refinements, successions, and conflicts must route "
                 "to NEEDS_CLARIFICATION with zero silent overwrites"
+            )
+        if self.memory_curation_enabled and not self.memory_tools_enabled:
+            raise ValueError(
+                "memory_curation_enabled=True requires memory_tools_enabled=True"
             )
         if self.memory_extraction_enabled and not self.memory_tools_enabled:
             raise ValueError(

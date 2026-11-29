@@ -12,6 +12,7 @@ from orbi.modules.mod01_telegram.bindings import (
     bootstrap_initial_owner,
     default_clock_resource_for_tenant,
     default_notes_resource_for_user,
+    provision_user_memory_curation_access,
     provision_user_memory_search_access,
 )
 from orbi.modules.mod01_telegram.callbacks import (
@@ -67,6 +68,7 @@ __all__ = [
     "format_telegram_messages",
     "is_telegram_parse_error",
     "markdown_to_telegram_html",
+    "provision_user_memory_curation_access",
     "provision_user_memory_search_access",
     "resolve_telegram_bot_token",
     "utf16_len",

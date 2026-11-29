@@ -182,6 +182,7 @@ class TaskRecord:
     updated_at: datetime
     trace_id: UUID = field(default_factory=uuid4)
     parent_trace_id: UUID | None = None
+    conversation_id: UUID | None = None
 
     def to_snapshot(self) -> TaskExecutionSnapshot:
         """Project this task row onto the lean ``TaskExecutionSnapshot`` contract."""

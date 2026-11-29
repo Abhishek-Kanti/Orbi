@@ -281,6 +281,267 @@ class StructuredJsonFormatter(logging.Formatter):
         return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
+_PRETTY_CONSOLE_QUIET_EVENTS: frozenset[str] = frozenset(
+    {
+        "telegram.update.processed",
+        "tool_registry.catalog_resolved",
+        "worker.turn.finished",
+        "delivery.iteration.finished",
+        "telegram.api.send_message.succeeded",
+        "task.created",
+        "task.claimed",
+        "task.completed",
+        "agent.turn.started",
+    }
+)
+
+
+class _PrettyConsoleNoiseFilter(logging.Filter):
+    """Suppress redundant low-level INFO echoes on human-readable console (kept in JSONL file)."""
+
+    def __init__(self, *, allow_verbose: bool = False) -> None:
+        super().__init__()
+        self._allow_verbose = allow_verbose
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self._allow_verbose or record.levelno >= logging.WARNING:
+            return True
+        orbi_event = getattr(record, "orbi_event", None)
+        if orbi_event and str(orbi_event) in _PRETTY_CONSOLE_QUIET_EVENTS:
+            return False
+        if record.name == "aiogram.event" and "Update id=" in record.getMessage():
+            return False
+        return True
+
+
+def _format_duration(duration_ms: float | None) -> str:
+    if duration_ms is None:
+        return ""
+    val = float(duration_ms)
+    if val >= 1000.0:
+        return f"({val / 1000.0:.2f}s)"
+    return f"({val:.0f}ms)"
+
+
+def _format_compact_value(val: Any) -> str:
+    if isinstance(val, list):
+        return "[" + ", ".join(str(v) for v in val) + "]"
+    return str(val)
+
+
+def _format_pretty_event_summary(
+    event: str | None,
+    message: str,
+    meta: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Return ``(headline, detail_str)`` for common Orbi lifecycle events."""
+    if event == "app.started":
+        parts = [
+            f"model={meta.get('model_provider')}/{meta.get('model_name')}",
+            f"telegram={meta.get('telegram_mode') if meta.get('telegram_enabled') else 'off'}",
+            f"conv_mem={meta.get('conversation_memory_enabled')}",
+            f"memory_tools={meta.get('memory_tools_enabled')}",
+            f"memory_curation={meta.get('memory_curation_enabled')}",
+            f"memory_extraction={meta.get('memory_extraction_enabled')}",
+        ]
+        return "Orbi runtime started", " ".join(parts)
+
+    if event == "conversation.context.assembled":
+        cid = str(meta.get("conversation_id") or "")[:8]
+        parts = [
+            f"conv={cid}",
+            f"turns={meta.get('included_turns')}",
+            f"tokens={meta.get('total_tokens')}/{meta.get('budget_tokens')}",
+        ]
+        if meta.get("omitted_turns"):
+            parts.append(f"omitted={meta.get('omitted_turns')}")
+        return "Conversation context loaded", " ".join(parts)
+
+    if event == "telegram.ingress.accepted":
+        parts = [
+            f"chat={meta.get('chat_type')}",
+            f"agent={meta.get('agent_id')}",
+            f"chars={meta.get('text_length')}",
+            f"update={meta.get('update_id')}",
+        ]
+        return "Telegram message received", " ".join(parts)
+
+    if event == "telegram.callback.accepted":
+        iid = str(meta.get("interaction_id") or "")[:8]
+        parts = [
+            f"interaction={iid}",
+            f"option={meta.get('selected_option_id')}",
+        ]
+        if meta.get("idempotent_replay"):
+            parts.append("replay=True")
+        return "Telegram button tapped", " ".join(parts)
+
+    if event == "tool.discovery.completed":
+        tools = meta.get("authorized_tool_ids") or []
+        denied = meta.get("denied_count", 0)
+        detail = f"authorized={_format_compact_value(tools)}"
+        if denied:
+            detail += f" denied={denied}"
+        return "Tools discovered", detail
+
+    if event == "model.request.completed":
+        parts = [
+            f"{meta.get('provider')}/{meta.get('model_name')}",
+            f"finish={meta.get('finish_reason')}",
+        ]
+        if meta.get("tool_call_count"):
+            parts.append(f"tool_calls={meta.get('tool_call_count')}")
+        parts.append(
+            f"tokens={meta.get('total_tokens')} ({meta.get('prompt_tokens')}in/{meta.get('completion_tokens')}out)"
+        )
+        return "LLM response", " ".join(parts)
+
+    if event == "gateway.tool.executed":
+        tool_ref = f"{meta.get('tool_id')}@{meta.get('tool_version')}"
+        parts = [f"{tool_ref} -> {meta.get('status')}"]
+        if meta.get("argument_keys"):
+            parts.append(f"args={_format_compact_value(meta['argument_keys'])}")
+        if meta.get("replayed"):
+            parts.append("replayed=True")
+        return "Tool executed", " ".join(parts)
+
+    if event == "gateway.verification_probe.executed":
+        tool_ref = f"{meta.get('tool_id')}@{meta.get('tool_version')}"
+        return "Verification probe", f"{tool_ref} -> {meta.get('status')}"
+
+    if event in ("agent.turn.completed", "agent.turn.suspended", "agent.turn.failed"):
+        parts = [
+            str(meta.get("status") or ""),
+            f"steps={meta.get('steps_used')}",
+            f"tokens={meta.get('total_tokens')}",
+        ]
+        if meta.get("resumed_from_checkpoint"):
+            parts.append("resumed=True")
+        if meta.get("error_code"):
+            parts.append(f"error={meta.get('error_code')}")
+        label = (
+            "Turn waiting for user"
+            if event == "agent.turn.suspended"
+            else "Turn failed"
+            if event == "agent.turn.failed"
+            else "Turn finished"
+        )
+        return label, " ".join(p for p in parts if p)
+
+    if event == "delivery.sent":
+        parts = [
+            f"channel={meta.get('channel')}",
+            f"msg_id={meta.get('external_message_id')}",
+        ]
+        if meta.get("attempt_count", 1) > 1:
+            parts.append(f"attempts={meta.get('attempt_count')}")
+        return "Reply delivered", " ".join(parts)
+
+    # Generic concise fallback: show sanitized message + compact key=value metadata.
+    detail_parts = [
+        f"{k}={_format_compact_value(v)}"
+        for k, v in meta.items()
+        if v is not None and k not in ("worker_id", "prompt_content_hash", "prompt_version")
+    ]
+    return message, " ".join(detail_parts[:6])
+
+
+class HumanReadableConsoleFormatter(logging.Formatter):
+    """Formats operational log records as clean, colorized, redacted single-line terminal output."""
+
+    _RESET = "\x1b[0m"
+    _DIM = "\x1b[2m"
+    _BOLD = "\x1b[1m"
+    _CYAN = "\x1b[36m"
+    _GREEN = "\x1b[32m"
+    _YELLOW = "\x1b[33m"
+    _RED = "\x1b[31m"
+    _MAGENTA = "\x1b[35m"
+    _BLUE = "\x1b[34m"
+
+    def __init__(self, *, use_color: bool | None = None) -> None:
+        super().__init__()
+        if use_color is None:
+            try:
+                self._use_color = bool(getattr(sys.stderr, "isatty", lambda: False)())
+            except Exception:
+                self._use_color = False
+        else:
+            self._use_color = bool(use_color)
+
+    def _c(self, text: str, *codes: str) -> str:
+        if not self._use_color or not codes:
+            return text
+        return f"{''.join(codes)}{text}{self._RESET}"
+
+    def format(self, record: logging.LogRecord) -> str:
+        ts = datetime.fromtimestamp(record.created).strftime("%H:%M:%S")
+        orbi_module = str(
+            getattr(record, "orbi_module", None)
+            or _infer_orbi_module(record.name)
+            or record.module
+        )
+        orbi_event = getattr(record, "orbi_event", None)
+        raw_task_id = getattr(record, "task_id", None) or _LOG_TASK_ID.get()
+        raw_duration = getattr(record, "duration_ms", None)
+        raw_metadata = getattr(record, "metadata", None)
+
+        safe_msg = sanitize_log_text(record.getMessage(), max_string_len=1024)
+        safe_meta: dict[str, Any] = (
+            sanitize_log_value(raw_metadata, max_string_len=512)
+            if isinstance(raw_metadata, Mapping) and raw_metadata
+            else {}
+        )
+
+        headline, detail = _format_pretty_event_summary(
+            str(orbi_event) if orbi_event else None,
+            safe_msg,
+            safe_meta,
+        )
+
+        if record.levelno >= logging.ERROR:
+            lvl_color = self._RED
+            lvl_tag = f" {self._c(record.levelname, self._BOLD, self._RED)}"
+        elif record.levelno >= logging.WARNING:
+            lvl_color = self._YELLOW
+            lvl_tag = f" {self._c('WARN', self._BOLD, self._YELLOW)}"
+        else:
+            lvl_color = (
+                self._GREEN
+                if orbi_event in ("gateway.tool.executed", "gateway.verification_probe.executed", "delivery.sent", "agent.turn.completed", "app.started")
+                else self._MAGENTA
+                if orbi_event in ("model.request.completed", "agent.turn.suspended")
+                else self._CYAN
+                if orbi_module in ("MOD-01", "MOD-18")
+                else self._BLUE
+            )
+            lvl_tag = ""
+
+        mod_tag = self._c(f"[{orbi_module:<6}]", lvl_color)
+        task_tag = (
+            " " + self._c(f"[{str(raw_task_id)[:8]}]", self._DIM)
+            if raw_task_id is not None
+            else ""
+        )
+        dur_str = _format_duration(raw_duration)
+        dur_tag = (" " + self._c(dur_str, self._DIM)) if dur_str else ""
+
+        line = f"{self._c(ts, self._DIM)} {mod_tag}{lvl_tag}{task_tag} {self._c(headline, self._BOLD)}"
+        if detail:
+            line += f" | {detail}"
+        line += dur_tag
+
+        if record.exc_info and record.exc_info[0] is not None:
+            exc_type, exc_val, _ = record.exc_info
+            tb_text = sanitize_log_text(
+                "".join(traceback.format_exception(*record.exc_info)),
+                max_string_len=4096,
+            )
+            line += f"\n  {self._c(exc_type.__name__, self._RED)}: {sanitize_log_text(str(exc_val or ''), max_string_len=512)}\n{tb_text.rstrip()}"
+
+        return line
+
+
 class _FailSafeFileHandlerMixin:
     """Ensures file-write or rotation failures never block or crash agent execution."""
 
@@ -392,13 +653,19 @@ def configure_logging(
     if logger_name:
         target.propagate = False
 
-    formatter = StructuredJsonFormatter()
+    json_formatter = StructuredJsonFormatter()
 
     console_handler: logging.Handler | None = None
     if resolved_settings.log_to_console:
         console_handler = logging.StreamHandler(sys.stderr)
         console_handler.setLevel(numeric_level)
-        console_handler.setFormatter(formatter)
+        if resolved_settings.log_console_format == "json":
+            console_handler.setFormatter(json_formatter)
+        else:
+            console_handler.setFormatter(HumanReadableConsoleFormatter())
+            console_handler.addFilter(
+                _PrettyConsoleNoiseFilter(allow_verbose=(numeric_level <= logging.DEBUG))
+            )
         console_handler._orbi_managed = True  # type: ignore[attr-defined]
         target.addHandler(console_handler)
 
@@ -428,7 +695,7 @@ def configure_logging(
                     encoding="utf-8",
                 )
             file_handler.setLevel(numeric_level)
-            file_handler.setFormatter(formatter)
+            file_handler.setFormatter(json_formatter)
             file_handler._orbi_managed = True  # type: ignore[attr-defined]
             target.addHandler(file_handler)
             log_file_path = candidate_file

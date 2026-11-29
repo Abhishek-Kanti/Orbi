@@ -1062,6 +1062,15 @@ class MemoryExtractionWorker:
         if not sensitivity.allow_auto_persist:
             return "skipped_sensitive"
 
+        # M7 Stage 2A anti-resurrection: suppress automatic USER_INFERRED re-extraction of tombstoned facts.
+        tombstoned_id = self._resolution_engine.check_tombstoned_suppression(
+            auth_ctx=auth_ctx,
+            content=draft.content,
+            source_task_id=job.task_id,
+        )
+        if tombstoned_id is not None:
+            return "suppressed_tombstoned"
+
         provenance = f"post_turn_extraction:task:{job.task_id}:exec:{job.execution_id}"
         idem_key = f"extract:{job.tenant_id}:{job.task_id}:{job.execution_id}:cand:{candidate_index}"
 
@@ -1161,6 +1170,8 @@ class MemoryExtractionWorker:
             candidate=candidate,
             idempotency_key=idem_key,
         )
+        if res.outcome == ResolutionOutcome.SUPPRESSED_TOMBSTONED:
+            return "suppressed_tombstoned"
         if res.outcome in (ResolutionOutcome.CREATE, ResolutionOutcome.REINFORCE):
             return "committed"
         return "clarification"

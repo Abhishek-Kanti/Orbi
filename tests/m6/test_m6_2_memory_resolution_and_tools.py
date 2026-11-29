@@ -678,6 +678,7 @@ def test_m6_2_memory_tools_through_mod07_mod08_and_v01_sensitive_gate_preserved(
                 worker_id=claimed_a.worker_id,
                 claim_epoch=claimed_a.claim_epoch,
                 tool_id=MEMORY_REMEMBER_ID,
+                tool_version="1.0.0",
                 target_resource=res_a,
                 arguments={
                     "content": "Alice's private passport locker code is 4829",
@@ -703,6 +704,7 @@ def test_m6_2_memory_tools_through_mod07_mod08_and_v01_sensitive_gate_preserved(
                 worker_id=claimed_a.worker_id,
                 claim_epoch=claimed_a.claim_epoch,
                 tool_id=MEMORY_REMEMBER_ID,
+                tool_version="1.0.0",
                 target_resource=res_a,
                 arguments={
                     "content": "Alice's private passport locker code is 4829",
@@ -875,6 +877,7 @@ def test_m6_2_clarification_delivery_crash_recovery_binding_and_expiry(
                 worker_id=claimed.worker_id,
                 claim_epoch=claimed.claim_epoch,
                 tool_id=MEMORY_REMEMBER_ID,
+                tool_version="1.0.0",
                 target_resource=res_a,
                 arguments={
                     "content": f"Alice switched to almond milk (note {secret_token})",

@@ -44,6 +44,7 @@ from orbi.modules.mod04_runtime.models import (
 from orbi.modules.mod04_runtime.prompts import (
     PromptLoader,
     PromptSection,
+    build_conversation_context_guidance_section,
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
 )
@@ -83,8 +84,10 @@ from orbi.modules.mod15_audit import AuditOutcome, AuditService, VerificationAud
 
 _LOGGER = logging.getLogger("orbi.mod04_runtime")
 _MEMORY_SEARCH_TOOL_ID = "memory.search"
+_MEMORY_REMEMBER_TOOL_ID = "memory.remember"
+_MEMORY_FORGET_TOOL_ID = "memory.forget"
 _DEFERRED_RUNTIME_MEMORY_WRITE_TOOLS: frozenset[str] = frozenset(
-    {"memory.remember", "memory.forget"}
+    {_MEMORY_REMEMBER_TOOL_ID, _MEMORY_FORGET_TOOL_ID}
 )
 INTERACTION_REQUEST_CHOICE_ACTION = "interaction.request_choice"
 _RESERVED_CONTROL_ACTION_PREFIX = "interaction."
@@ -315,6 +318,9 @@ class AgentRuntimeState(TypedDict, total=False):
     owner_user_id: str
     agent_id: str
     instance_id: str
+    conversation_id: str | None
+    turn_history_start_index: int
+    has_conversation_summary: bool
     goal: str
     supports_interactive_choices: bool
     interactions_used: int
@@ -368,6 +374,7 @@ def build_agent_state_graph(
     clock: Callable[[], float] | None = None,
     default_clarification_ttl_seconds: int = 900,
     max_user_interactions_per_task: int = 3,
+    allow_memory_curation_tools: bool = False,
     allow_approval_interrupts: bool = False,
     _v02_approval_execution_unlock_token: str | None = None,
 ) -> Any:
@@ -592,13 +599,16 @@ def build_agent_state_graph(
 
         default_target = state.get("default_target_resource", "default")
         tool_targets = dict(state.get("tool_target_resources") or {})
-        # M6.4 Stage 2 lifecycle guard: defer memory.remember / memory.forget from active
-        # LangGraph discovery until MOD-03 clarification/confirmation integrates with interrupt().
+        # M6.4 / M7 Stage 2B lifecycle guard: defer memory.remember / memory.forget from active
+        # LangGraph discovery unless ORBI_MEMORY_CURATION_ENABLED is explicitly enabled.
         # Also reserve the `interaction.*` namespace so registry tools can never shadow control actions.
         runtime_authorized_tools = tuple(
             tool
             for tool in discovery.authorized_tools
-            if tool.tool_id not in _DEFERRED_RUNTIME_MEMORY_WRITE_TOOLS
+            if (
+                allow_memory_curation_tools
+                or tool.tool_id not in _DEFERRED_RUNTIME_MEMORY_WRITE_TOOLS
+            )
             and not tool.tool_id.startswith(_RESERVED_CONTROL_ACTION_PREFIX)
         )
         interactions_used = int(state.get("interactions_used") or 0)
@@ -643,11 +653,27 @@ def build_agent_state_graph(
 
         raw_model_messages = [ModelMessage.from_dict(m) for m in (state.get("messages") or [])]
         dynamic_sections: list[PromptSection] = []
+        has_notes_tools = any(tid.startswith("notes.") for tid in authorized_by_id)
+        has_memory_search = _MEMORY_SEARCH_TOOL_ID in authorized_by_id
+        has_memory_remember = _MEMORY_REMEMBER_TOOL_ID in authorized_by_id
+        has_memory_forget = _MEMORY_FORGET_TOOL_ID in authorized_by_id
+        has_memory_tools = has_memory_search or has_memory_remember or has_memory_forget
         mem_section = build_memory_guidance_section(
-            has_memory_search=_MEMORY_SEARCH_TOOL_ID in authorized_by_id,
+            has_memory_search=has_memory_search,
+            has_memory_remember=has_memory_remember,
+            has_memory_forget=has_memory_forget,
+            has_notes_tools=has_notes_tools,
         )
         if mem_section is not None:
             dynamic_sections.append(mem_section)
+        conv_section = build_conversation_context_guidance_section(
+            has_conversation_context=bool(state.get("conversation_id")),
+            has_notes_tools=has_notes_tools,
+            has_memory_tools=has_memory_tools,
+            has_conversation_summary=bool(state.get("has_conversation_summary")),
+        )
+        if conv_section is not None:
+            dynamic_sections.append(conv_section)
         choice_section = build_interactive_choice_guidance_section(
             supports_interactive_choices=can_request_choice,
         )
@@ -1273,10 +1299,9 @@ def build_agent_state_graph(
                 steps_executed=steps_executed,
             )
 
-        # M6.4 Stage 2 lifecycle guard: never dispatch deferred memory write/forget tools
-        # through the active LangGraph loop so MOD-03 task state cannot be mutated outside
-        # LangGraph interrupt() and M6.2 clarification/confirmation invariants remain intact.
-        if tool_id in _DEFERRED_RUNTIME_MEMORY_WRITE_TOOLS:
+        # M6.4 / M7 Stage 2B lifecycle guard: block memory write/forget tools unless explicitly
+        # enabled via ORBI_MEMORY_CURATION_ENABLED (requiring hardened standalone interactions).
+        if (not allow_memory_curation_tools) and tool_id in _DEFERRED_RUNTIME_MEMORY_WRITE_TOOLS:
             log_event(
                 _LOGGER,
                 logging.WARNING,

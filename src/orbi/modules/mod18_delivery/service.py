@@ -22,6 +22,9 @@ from orbi.modules.mod03_tasks import (
     PresentationKind,
     TaskManager,
     TaskRecord,
+    VerificationScope,
+    VerificationStatus,
+    VerificationSummary,
 )
 from orbi.modules.mod15_audit import (
     AuditOutcome,
@@ -360,6 +363,170 @@ class DeliveryService:
             max_length=3800,
         )
 
+    def _resolve_task_verification(
+        self,
+        task: TaskRecord,
+    ) -> tuple[VerificationSummary, tuple[str, ...], str | None]:
+        """Resolve authoritative verification summary, attempted tools, and failure reason.
+
+        MOD-03 persisted ``verification_records`` are always authoritative when present.
+        When no MOD-03 records exist, falls back to structured ``task.result_payload["verification"]``
+        (defaulting to ``NOT_REQUIRED`` when absent, or failing safe to ``UNVERIFIED`` when malformed).
+        """
+        mod03_summary = self._task_manager.summarize_task_verification(
+            task.task_id,
+            tenant_id=task.tenant_id,
+        )
+        fallback_tools: list[str] = []
+        if isinstance(task.result_payload, Mapping):
+            last_tool = task.result_payload.get("last_tool_result")
+            if isinstance(last_tool, Mapping):
+                tid = str(last_tool.get("tool_id") or "").strip()
+                if tid:
+                    fallback_tools.append(tid)
+
+        if mod03_summary.evidence_ids:
+            records = self._task_manager.list_verification_records_for_task(
+                task.task_id,
+                tenant_id=task.tenant_id,
+            )
+            unmet_tools: list[str] = []
+            all_step_tools: list[str] = []
+            latest_reason: str | None = mod03_summary.disclosure_note
+            for rec in records:
+                if rec.scope == VerificationScope.STEP and rec.tool_id:
+                    if rec.tool_id not in all_step_tools:
+                        all_step_tools.append(rec.tool_id)
+                    if rec.status in (VerificationStatus.FAILED, VerificationStatus.UNVERIFIED):
+                        if rec.tool_id not in unmet_tools:
+                            unmet_tools.append(rec.tool_id)
+                if (
+                    rec.status in (VerificationStatus.FAILED, VerificationStatus.UNVERIFIED)
+                    and rec.mismatch_reason
+                ):
+                    latest_reason = rec.mismatch_reason
+            attempted = tuple(unmet_tools or all_step_tools or fallback_tools)
+            return mod03_summary, attempted, latest_reason
+
+        if not isinstance(task.result_payload, Mapping) or "verification" not in task.result_payload:
+            return mod03_summary, tuple(fallback_tools), None
+
+        raw_verif = task.result_payload.get("verification")
+        if raw_verif is None:
+            return mod03_summary, tuple(fallback_tools), None
+
+        if isinstance(raw_verif, Mapping):
+            raw_status = raw_verif.get("status")
+            if isinstance(raw_status, str) and raw_status.strip():
+                try:
+                    parsed_status = VerificationStatus(raw_status.strip())
+                except ValueError:
+                    parsed_status = None
+            else:
+                parsed_status = None
+
+            if parsed_status is not None:
+                raw_note = raw_verif.get("disclosure_note")
+                disclosure_note = (
+                    raw_note.strip()
+                    if isinstance(raw_note, str) and raw_note.strip()
+                    else None
+                )
+
+                def _safe_nonneg_int(val: Any) -> int:
+                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                        return val
+                    return 0
+
+                parsed_summary = VerificationSummary(
+                    status=parsed_status,
+                    checked_steps=_safe_nonneg_int(raw_verif.get("checked_steps")),
+                    verified_steps=_safe_nonneg_int(raw_verif.get("verified_steps")),
+                    unverified_steps=_safe_nonneg_int(raw_verif.get("unverified_steps")),
+                    failed_steps=_safe_nonneg_int(raw_verif.get("failed_steps")),
+                    evidence_ids=(),
+                    disclosure_note=disclosure_note,
+                )
+                return parsed_summary, tuple(fallback_tools), disclosure_note
+
+        # Malformed structured verification metadata: fail safe to UNVERIFIED rather than
+        # presenting an unconfirmable outcome as definitively successful.
+        malformed_note = (
+            "Verification metadata was missing or malformed, so the outcome could not be confirmed."
+        )
+        return (
+            VerificationSummary(
+                status=VerificationStatus.UNVERIFIED,
+                checked_steps=0,
+                verified_steps=0,
+                unverified_steps=0,
+                failed_steps=0,
+                evidence_ids=(),
+                disclosure_note=malformed_note,
+            ),
+            tuple(fallback_tools),
+            malformed_note,
+        )
+
+    def _render_unverified_completion(
+        self,
+        *,
+        raw_answer: str,
+        attempted_tools: tuple[str, ...],
+        disclosure_note: str | None,
+    ) -> str:
+        reason = sanitize_user_error_message(
+            disclosure_note or "The final outcome could not be independently verified.",
+            extra_secrets=self._extra_secrets,
+            max_length=320,
+        )
+        lines: list[str] = [
+            "**Completed — Outcome Unverified**",
+            "",
+            "This request finished, but the final outcome could not be independently verified.",
+        ]
+        if attempted_tools:
+            formatted_tools = ", ".join(f"`{t}`" for t in attempted_tools)
+            lines.append(f"- **Attempted**: {formatted_tools}")
+        lines.append(f"- **Could not confirm**: {reason}")
+        if raw_answer:
+            lines.extend(["", "**Response (unverified):**", raw_answer])
+        return sanitize_user_message(
+            "\n".join(lines).strip(),
+            extra_secrets=self._extra_secrets,
+            max_length=24000,
+        )
+
+    def _render_verification_failure(
+        self,
+        *,
+        attempted_tools: tuple[str, ...],
+        reason_text: str | None,
+    ) -> str:
+        reason = sanitize_user_error_message(
+            reason_text
+            or "Post-action verification did not confirm that the intended outcome succeeded.",
+            extra_secrets=self._extra_secrets,
+            max_length=320,
+        )
+        lines: list[str] = [
+            "**Verification Failed**",
+            "",
+            (
+                "The action ran, but Orbi could not verify that the intended outcome succeeded, "
+                "so this task was not marked complete."
+            ),
+        ]
+        if attempted_tools:
+            formatted_tools = ", ".join(f"`{t}`" for t in attempted_tools)
+            lines.append(f"- **Attempted**: {formatted_tools}")
+        lines.append(f"- **Reason**: {reason}")
+        return sanitize_user_message(
+            "\n".join(lines).strip(),
+            extra_secrets=self._extra_secrets,
+            max_length=24000,
+        )
+
     def render_task_outcome_text(
         self,
         task: TaskRecord,
@@ -367,6 +534,18 @@ class DeliveryService:
     ) -> str:
         """Format a sanitized, user-safe text summary for task outcomes and user clarifications."""
         if event.event_type in _INTERACTION_DELIVERY_EVENTS:
+            if (
+                event.event_type == OutboxEventType.DELIVER_INTERACTION_PROMPT
+                and event.interaction_id is None
+                and isinstance(event.payload, Mapping)
+                and event.payload.get("delivery_kind") == "ASYNC_NOTICE"
+            ):
+                raw_notice = str(event.payload.get("notice_text") or "").strip()
+                return sanitize_user_message(
+                    raw_notice or "An asynchronous update could not be completed.",
+                    extra_secrets=self._extra_secrets,
+                    max_length=3800,
+                )
             interaction = (
                 self._task_manager.get_interaction(event.interaction_id)
                 if event.interaction_id is not None
@@ -380,6 +559,20 @@ class DeliveryService:
             raw_answer = ""
             if isinstance(task.result_payload, Mapping):
                 raw_answer = str(task.result_payload.get("final_answer") or "").strip()
+
+            verif_summary, attempted_tools, verif_reason = self._resolve_task_verification(task)
+            if verif_summary.status == VerificationStatus.UNVERIFIED:
+                return self._render_unverified_completion(
+                    raw_answer=raw_answer,
+                    attempted_tools=attempted_tools,
+                    disclosure_note=verif_summary.disclosure_note or verif_reason,
+                )
+            if verif_summary.status == VerificationStatus.FAILED:
+                return self._render_verification_failure(
+                    attempted_tools=attempted_tools,
+                    reason_text=verif_reason or verif_summary.disclosure_note,
+                )
+
             if not raw_answer:
                 return "Done."
             return sanitize_user_message(
@@ -390,6 +583,16 @@ class DeliveryService:
 
         if event.event_type == OutboxEventType.TASK_FAILED:
             code = (task.error_code or "TASK_FAILED").strip()
+            verif_summary, attempted_tools, verif_reason = self._resolve_task_verification(task)
+            is_verification_failure = code == "VERIFICATION_FAILED" or (
+                code == "TASK_FAILED" and verif_summary.status == VerificationStatus.FAILED
+            )
+            if is_verification_failure:
+                return self._render_verification_failure(
+                    attempted_tools=attempted_tools,
+                    reason_text=task.error_message or verif_reason or verif_summary.disclosure_note,
+                )
+
             detail = sanitize_user_error_message(
                 task.error_message or "Execution did not complete.",
                 extra_secrets=self._extra_secrets,
@@ -397,7 +600,7 @@ class DeliveryService:
             )
             if code.startswith("BUDGET_EXCEEDED_"):
                 return f"Stopped due to task budget limit ({code}): {detail}"
-            return f"Unable to complete your request ({code}): {detail}"
+            return f"Execution failed — unable to complete your request ({code}): {detail}"
 
         if event.event_type == OutboxEventType.TASK_CANCELLED:
             return "Task was cancelled."
@@ -468,7 +671,14 @@ class DeliveryService:
             return None
 
         presentation: InteractionPresentation | None = None
-        if event.event_type in _INTERACTION_DELIVERY_EVENTS and event.interaction_id is not None:
+        if (
+            event.event_type == OutboxEventType.DELIVER_INTERACTION_PROMPT
+            and event.interaction_id is None
+            and isinstance(event.payload, Mapping)
+            and event.payload.get("delivery_kind") == "ASYNC_NOTICE"
+        ):
+            rendered_text = self.render_task_outcome_text(task, event)
+        elif event.event_type in _INTERACTION_DELIVERY_EVENTS and event.interaction_id is not None:
             interaction = self._task_manager.get_interaction(event.interaction_id)
             if interaction is None or interaction.status != InteractionStatus.PENDING:
                 # Stale/already-resolved/expired/cancelled interaction: ack cleanly without sending.

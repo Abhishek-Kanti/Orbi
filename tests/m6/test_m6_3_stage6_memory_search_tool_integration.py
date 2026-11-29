@@ -334,6 +334,7 @@ def test_m6_3_stage6_mod07_contract_compat_and_live_agent_isolation(
                 worker_id=claimed.worker_id,
                 claim_epoch=claimed.claim_epoch,
                 tool_id=MEMORY_REMEMBER_ID,
+                tool_version="1.0.0",
                 target_resource=res_a,
                 arguments={
                     "summary": "Passport renewal note",
@@ -424,6 +425,7 @@ def test_m6_3_stage6_four_branch_hybrid_search_via_mod08_and_audit(
                 worker_id=claimed.worker_id,
                 claim_epoch=claimed.claim_epoch,
                 tool_id=MEMORY_REMEMBER_ID,
+                tool_version="1.0.0",
                 target_resource=res_a,
                 arguments={
                     "summary": "Priya contractor recommendation",
@@ -452,6 +454,7 @@ def test_m6_3_stage6_four_branch_hybrid_search_via_mod08_and_audit(
                 worker_id=claimed.worker_id,
                 claim_epoch=claimed.claim_epoch,
                 tool_id=MEMORY_REMEMBER_ID,
+                tool_version="1.0.0",
                 target_resource=res_a,
                 arguments={
                     "summary": "Kitchen sink repair",
@@ -480,6 +483,7 @@ def test_m6_3_stage6_four_branch_hybrid_search_via_mod08_and_audit(
                 worker_id=claimed.worker_id,
                 claim_epoch=claimed.claim_epoch,
                 tool_id=MEMORY_REMEMBER_ID,
+                tool_version="1.0.0",
                 target_resource=res_a,
                 arguments={
                     "summary": "Primary OCI VM",

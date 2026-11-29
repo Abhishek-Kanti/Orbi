@@ -1,11 +1,13 @@
 # M7 — Interactive Telegram HITL, Memory Curation & Action-Bound Approvals (`v0.2` Option A)
 
 - **Milestone**: `M7` (`v0.2` Option A)
-- **Overall Status**: `In Progress — Stage 1 & MOD-04 Conversational Choice Integration Closed (Stages 2–4 Pending)`
+- **Overall Status**: `In Progress — Stage 1, MOD-04 Conversational Choice & Stage 2A Closed; Stage 2B Automated Verified (Pending Review) (Stages 3–4 Pending)`
 - **Stage 1 Status**: `Closed` *(Approved after automated + live manual Telegram verification)*
 - **MOD-04 Structured Conversational Choice Integration Status**: `Closed` *(Approved after automated + live manual Telegram verification on `2026-11-27`)*
-- **Last Updated**: `2026-11-27`
-- **Migration Head**: `0011_interactive_hitl` ([0011_interactive_hitl_foundation.py](file:///f:/Projects/Orbi/alembic/versions/0011_interactive_hitl_foundation.py))
+- **Stage 2A Status**: `Closed` *(Approved — clarification reconciliation, standalone async delivery, payload fixes, expiry, anti-resurrection & honest failure notices)*
+- **Stage 2B Status**: `Implemented — Automated Verified (Pending Review)` *(Hardened `memory.remember@1.1.0` & `memory.forget@1.0.0` behind `ORBI_MEMORY_CURATION_ENABLED=false` — automated E2E + full regression verified `2026-11-29`; live opt-in Telegram validation pending approval)*
+- **Last Updated**: `2026-11-29`
+- **Migration Head**: `0012_verification_foundation` *(No new database migration required for Stage 2A or Stage 2B)*
 - **Depends On**: `M0`–`M5` (`v0.1` Core Spine), `M6.1`–`M6.5` (`MOD-10` Memory Foundation, Resolution, Hybrid Retrieval, Runtime & Post-Turn Extraction)
 
 ---
@@ -16,7 +18,8 @@
 | :--- | :--- | :---: |
 | **Stage 1** | Reusable Interactive Telegram UI Foundation (`MOD-03`, `MOD-18`, `MOD-01`) + Markdown-to-Telegram-HTML Formatting & Safe Chunking | **`Closed`** |
 | **Pre-Stage 2 Integration** | `MOD-04` Agent Runtime Integration for Conversationally Initiated Structured Interactions | **`Closed`** |
-| **Stage 2** | Async Memory Curation, Entity Disambiguation, `MEMORY_CLARIFICATION_DECIDED` Reconciliation & Controlled Activation of `memory.remember` / `memory.forget` | **`Planned (Not Started)`** |
+| **Stage 2A** | Clarification Reconciliation, Standalone Async Delivery, All-5 Payload Contracts, Rate Limiting, Crash Recovery, Anti-Resurrection & Honest Failure Notices | **`Closed`** |
+| **Stage 2B** | Hardened Controlled Activation of `memory.remember@1.1.0` / `memory.forget@1.0.0` behind `ORBI_MEMORY_CURATION_ENABLED` & User-Facing Memory Inspection/Correction/Forget UX | **`Automated Verified (Pending Review)`** |
 | **Stage 3** | Lock `OQ-08` Approval TTL Policy, Interactive Approve/Reject over `ADR-004` / `MOD-03` / `MOD-08` & Opt-In `v0.2` Sensitive-Write Unlock | **`Planned (Not Started)`** |
 | **Stage 4** | Full E2E Security, Crash Recovery & Regression Verification | **`Planned (Not Started)`** |
 
@@ -241,8 +244,66 @@ When an active in-turn (non-standalone) interaction reaches `expires_at <= now()
 
 ---
 
-## 5. Planned Decisions Locked for Upcoming Stages (Not Yet Implemented)
+## 5. Stage 2A — Memory Clarification Reconciliation, Async Delivery & Anti-Resurrection (`Closed`)
 
-- **`OQ-08` Approval & Interaction TTL Defaults (Stage 3)**: `SENSITIVE_WRITE = 15m`, `IRREVERSIBLE = 5m`, in-turn clarification `= 15m` *(implemented in §4)*, async memory clarification `= 24h` (configurable within bounds).
-- **Async Memory Clarification Delivery (Stage 2)**: Proactive Telegram delivery, initially max 1 open clarification prompt per user, rate-limited, idempotent, with pagination.
-- **Immediate Next Step**: Next milestone to be decided separately. M7 Stage 2 Memory Curation has not been started.
+> **Status**: **`Closed`** (`2026-11-29`). Verified via focused Stage 2A integration tests (`6 passed, 0 failed`) and full `M0`–`M7` + verification regression (`201 passed, 4 skipped, 0 failed`). **Zero database migrations added.** Memory write tools (`memory.remember`, `memory.forget`) and sensitive/irreversible tool approvals remain locked.
+
+### 5.1 Delivered Capabilities & Guardrails
+1. **Configuration & Feature Flag Discipline** ([config.py](file:///f:/Projects/Orbi/src/orbi/config.py)):
+   - Added dedicated `ORBI_MEMORY_CURATION_ENABLED=false` (requires `ORBI_MEMORY_TOOLS_ENABLED=true`; read-only `memory.search` remains independently configurable; write tools remain disabled throughout Stage 2A).
+   - Added bounded async clarification controls: `ORBI_MEMORY_CLARIFICATION_TTL_SECONDS=86400` (`60..604800`) and `ORBI_MEMORY_CLARIFICATION_MAX_OPEN_PER_USER=1` (`1..5`).
+2. **All Five Clarification Payload Contracts & Presentation Metadata** ([resolution.py](file:///f:/Projects/Orbi/src/orbi/modules/mod10_memory/resolution.py)):
+   - Normalized `_build_clarification_prompt_payload()` across `MEMORY_RESOLUTION`, `CONFIRM_SHARE`, `CONFIRM_DELETION`, `DISAMBIGUATE_DELETION`, and `DISAMBIGUATE_ENTITY` with valid `<=16`-char `option_id`s (`callbacks.py` 64-byte UTF-8 compliant), explicit `presentation_kind` (`CONFIRMATION`/`CHOICE`/`CLARIFICATION`), `title`, `style`, and `<=64`-char clamped button labels.
+   - Fixed `DISAMBIGUATE_DELETION` (`target_memory_unit_ids` + legacy singular `memory_unit_id`) and `DISAMBIGUATE_ENTITY` (`entity_bindings` + legacy `mention_ref`/`entity_id`) reconciliation parsing.
+3. **Standalone Interactions, Crash Recovery & Bounded Async Dispatch** ([manager.py](file:///f:/Projects/Orbi/src/orbi/modules/mod03_tasks/manager.py), [resolution.py](file:///f:/Projects/Orbi/src/orbi/modules/mod10_memory/resolution.py), [container.py](file:///f:/Projects/Orbi/src/orbi/app/container.py)):
+   - Added `open_standalone_clarification_interaction()` using `TaskManager.create_standalone_interaction()` (never suspends tasks) with non-clobbering `link_candidate_interaction()` and deterministic `memory-clarification:<candidate_id>` keys.
+   - Added `dispatch_pending_clarification_prompts()` enforcing `max_open_per_user` (FIFO per user), recovering crash-unlinked interactions via `get_interaction_by_logical_key()` without duplicate prompts, and backfilling `interaction_id` on crash-window button taps.
+   - Wired `reconcile_pending_clarification_decisions()` and `dispatch_pending_clarification_prompts()` as independent failure boundaries inside `OrbiRuntimeContainer.reconcile_memory_once()`.
+4. **Tombstone Anti-Resurrection & Stale Candidate Cleanup** ([models.py](file:///f:/Projects/Orbi/src/orbi/modules/mod10_memory/models.py), [store.py](file:///f:/Projects/Orbi/src/orbi/modules/mod10_memory/store.py), [resolution.py](file:///f:/Projects/Orbi/src/orbi/modules/mod10_memory/resolution.py), [extraction_worker.py](file:///f:/Projects/Orbi/src/orbi/modules/mod10_memory/extraction_worker.py)):
+   - Added non-plaintext case/punctuation-insensitive `canonical_content_hashes` in `deletion_dependency_manifest` alongside preserved tombstone `content_hash` on `orbi_memory.memory_units`.
+   - Automatic `USER_INFERRED` extraction (both in `MemoryExtractionWorker` and `MemoryResolutionEngine.resolve_candidate`) deterministically returns `ResolutionOutcome.SUPPRESSED_TOMBSTONED` with redacted audit `memory.extraction.suppressed_tombstoned` (zero plaintext).
+   - Completing deletion atomically discards stale `PENDING_CLARIFICATION` candidates referencing deleted `memory_unit_id`s or matching deleted hashes (`TARGET_MEMORY_DELETED`) and cancels linked still-`PENDING` standalone `MOD-03` interactions.
+   - Explicit `USER_EXPLICIT` re-remember creates a fresh `MemoryUnit` with new provenance without reactivating or mutating the tombstone.
+5. **Durable Deletion Truth Guardrail & Honest Async Failure Feedback** ([manager.py](file:///f:/Projects/Orbi/src/orbi/modules/mod03_tasks/manager.py), [service.py](file:///f:/Projects/Orbi/src/orbi/modules/mod18_delivery/service.py), [resolution.py](file:///f:/Projects/Orbi/src/orbi/modules/mod10_memory/resolution.py)):
+   - Deletion candidates are marked `USER_CONFIRMED_DELETION` only after `MOD-10` confirms `DeletionState.COMPLETED` and `_verify_zero_retrievability()`.
+   - When an accepted button tap fails reconciliation (OpenFGA denial/revocation, stale/invalid candidate, deletion verification failure, or exhausted retries), `MOD-10` enqueues an idempotent `ASYNC_NOTICE` via `TaskManager.enqueue_async_user_notice()` delivered reliably through `MOD-18` `DeliveryService`.
+
+### 5.2 Stage 2A Verification Results & Known Limitations
+- **Focused Stage 2A suite** ([test_m7_stage2a_memory_clarification_and_reconciliation.py](file:///f:/Projects/Orbi/tests/m7/test_m7_stage2a_memory_clarification_and_reconciliation.py)): **`6 passed, 0 failed`** (`25.75s`).
+- **Full `M0`–`M7` + verification regression**: **`201 passed, 4 skipped, 0 failed`** (`310.75s`; the 4 skips are pre-existing opt-in live external API credential smoke tests).
+- **Remaining limitations / deferred to Stage 2B**:
+  - Automatic anti-resurrection uses deterministic exact and canonical token-normalized SHA-256 hashes (no plaintext stored); semantically paraphrased automatic re-extraction with substantially different wording is not suppressed by hash matching alone.
+  - Explicit user memory curation tools (`memory.remember`, `memory.forget`) and live Telegram manual validation of curation UX are intentionally deferred to **Stage 2B**.
+
+---
+
+## 6. Stage 2B — Memory Curation & Explicit User Memory Controls (`Automated Verified — Pending Review`)
+
+> **Status**: **`Implemented — Automated Verified (Pending Review)`** (`2026-11-29`). Verified via focused Stage 2B E2E tests (`4 passed, 0 failed`), M6.2/M6.3 compatibility verification (`14 passed`), and full `M0`–`M7` + verification regression (`205 passed, 4 skipped, 0 failed`). **Zero database migrations added.** `ORBI_MEMORY_CURATION_ENABLED=false` by default (not enabled in live `.env`); sensitive/irreversible tool approvals remain hard-locked (`ORBI_ALLOW_SENSITIVE_TOOL_APPROVALS=false`); DAG planning remains unimplemented and deferred.
+
+### 6.1 Delivered Capabilities & Hardening
+1. **Immutable Hardened `memory.remember@1.1.0` & Curation Registration** ([memory.py](file:///f:/Projects/Orbi/src/orbi/tools/memory.py), [__init__.py](file:///f:/Projects/Orbi/src/orbi/tools/__init__.py)):
+   - Published immutable `memory.remember@1.1.0` (`LOW_RISK_WRITE`) removing all LLM-controllable privilege fields (`trust_tier`, `explicit_user_confirmation`, `source_provenance`, `custom_reader_user_ids`, `confidence`) while preserving legacy `1.0.0` (`register_memory_tools`) intact for M6.2/M6.3 compatibility.
+   - Enforced **Option 2B-1** in `register_memory_curation_tools()`: novel, non-conflicting, ordinary private facts commit immediately as `TrustTier.USER_INFERRED` + `VisibilityScope.PRIVATE_USER` + `allow_auto_supersede=False` + task-derived provenance (`tool:memory.remember:task:<task_id>`). Conflicts, corrections, refinements, supersessions, sharing (`CONFIRM_SHARE`), deletions, Tier-B sensitive personal info, and tombstoned re-remembering all route to Stage 2A non-suspending standalone confirmation interactions (`open_standalone_clarification_interaction`); only `MOD-10` elevates to `TrustTier.USER_EXPLICIT` upon verified button confirmation.
+   - **Sensitivity enforcement**: Tier-A secrets are hard-rejected synchronously (`MEMORY_SECRET_BLOCKED`, redacted `memory.remember.tier_a_secret_blocked` audit with zero plaintext, zero DB/quarantine write); Tier-B sensitive personal data requires standalone confirmation (`TIER_B_SENSITIVE_CONFIRMATION_REQUIRED`) and persists strictly as `is_sensitive=True` + `PRIVATE_USER` (never auto-shared).
+   - **Hybrid retrieval forget fallback**: `memory.forget@1.0.0` curation adapter passes `HybridMemoryRetriever` into `initiate_forget_confirmation()` and opens non-suspending Stage 2A standalone confirmation/disambiguation interactions (tasks complete cleanly as `TaskStatus.COMPLETED`, never stuck in `SUSPENDING_FOR_USER`).
+2. **MOD-10 Confirmation Payloads & M6.5 Meta-Turn Filtering** ([resolution.py](file:///f:/Projects/Orbi/src/orbi/modules/mod10_memory/resolution.py), [extraction.py](file:///f:/Projects/Orbi/src/orbi/modules/mod10_memory/extraction.py)):
+   - Added `quarantine_confirmation_candidate()` and conflict-free `COMMIT_CREATE` (`confirm_save` / `cancel`) standalone confirmation prompts for Tier-B sensitive saves and tombstoned memory re-remembering (`Confirm Saving Sensitive Memory` / `Confirm Re-Saving Deleted Memory`).
+   - Added optional `HybridMemoryRetriever` fallback in `initiate_forget_confirmation()`.
+   - Expanded M6.5 Tier-1 deterministic skip filter (`evaluate_tier1_skip_filter`) to skip explicit forget phrasings (`EXPLICIT_FORGET_INTENT`) and memory-inspection meta-turns (`MEMORY_INSPECTION_META_TURN`) so deletion/inspection conversations never trigger automatic re-extraction.
+3. **Feature-Gated Runtime, Prompts, Bootstrap, Ingress & Container Wiring** ([prompts.py](file:///f:/Projects/Orbi/src/orbi/modules/mod04_runtime/prompts.py), [graph.py](file:///f:/Projects/Orbi/src/orbi/modules/mod04_runtime/graph.py), [runtime.py](file:///f:/Projects/Orbi/src/orbi/modules/mod04_runtime/runtime.py), [bindings.py](file:///f:/Projects/Orbi/src/orbi/modules/mod01_telegram/bindings.py), [ingress.py](file:///f:/Projects/Orbi/src/orbi/modules/mod01_telegram/ingress.py), [container.py](file:///f:/Projects/Orbi/src/orbi/app/container.py)):
+   - Gated `memory.remember` / `memory.forget` registration, `configured_tool_ids`, OpenFGA provisioning (`provision_user_memory_curation_access`), ingress per-user `tool_target_resources` binding, `MOD-04` `_DEFERRED_RUNTIME_MEMORY_WRITE_TOOLS` bypass, and curation prompt guidance strictly behind `ORBI_MEMORY_TOOLS_ENABLED=true` AND `ORBI_MEMORY_CURATION_ENABLED=true`.
+   - Preserved byte-for-byte M6.4 prompt invariance when `ORBI_MEMORY_CURATION_ENABLED=false`.
+
+### 6.2 Stage 2B Verification Results
+- **Focused Stage 2B E2E suite** ([test_m7_stage2b_memory_curation_e2e.py](file:///f:/Projects/Orbi/tests/m7/test_m7_stage2b_memory_curation_e2e.py)): **`4 passed, 0 failed`** (`35.99s`) — covering flag off/on + M6.4 prompt invariance, novel explicit remember, LLM forgery rejection, sharing confirmation, Tier-A rejection, Tier-B standalone confirmation + private persistence, conflict/correction with bitemporal history, single/multi forget confirmation + deletion verification, tombstoned re-remember preserving tombstones, cross-user isolation, and M6.5 meta-turn skip filtering.
+- **Stage 2B + M6.2/M6.3 compatibility verification**: **`14 passed, 0 failed`** (`57.16s`).
+- **Full `M0`–`M7` + verification regression**: **`205 passed, 4 skipped, 0 failed`** (`369.38s`; the 4 skips are pre-existing opt-in live external credential smoke tests).
+- **Pending**: User review & optional opt-in live Telegram manual validation (flag intentionally left `False` in `.env`).
+
+---
+
+## 7. Planned Decisions Locked for Upcoming Stages (Not Yet Implemented)
+
+- **`OQ-08` Approval & Interaction TTL Defaults (Stage 3)**: `SENSITIVE_WRITE = 15m`, `IRREVERSIBLE = 5m`, in-turn clarification `= 15m` *(implemented in §4)*, async memory clarification `= 24h` *(implemented in §5)*.
+- **Planning Architecture Status**: `MOD-04` remains a linear, single-turn reactive LangGraph state machine with bounded local V1.2 verification recovery. Persistent DAG planning, dynamic DAG revisions, dependency tracking, selective invalidation, and DAG-based parallel execution are **not implemented** and remain deferred beyond M7 Stage 2.

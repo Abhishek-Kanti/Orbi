@@ -25,6 +25,11 @@ from orbi.modules.mod03_tasks import (
     VerificationStatus,
 )
 from orbi.modules.mod04_runtime.checkpointer import OrbiPostgresCheckpointer
+from orbi.modules.mod04_runtime.conversation_context import (
+    ConversationContextAssembler,
+    ConversationContextBudget,
+    compact_completed_turn_messages,
+)
 from orbi.modules.mod04_runtime.graph import AgentRuntimeState, build_agent_state_graph
 from orbi.modules.mod04_runtime.memory_context import (
     MemoryContextAssembler,
@@ -78,6 +83,7 @@ class AgentRuntime:
         model_selector: ModelSelector | None = None,
         prompt_loader: PromptLoader | None = None,
         memory_context_assembler: MemoryContextAssembler | None = None,
+        conversation_context_assembler: ConversationContextAssembler | None = None,
         audit_service: AuditService,
         instance_id: str,
         checkpointer: OrbiPostgresCheckpointer | None = None,
@@ -107,6 +113,10 @@ class AgentRuntime:
         self._memory_context_assembler = memory_context_assembler or MemoryContextAssembler(
             MemoryContextBudget.from_settings(settings)
         )
+        self._conversation_context_assembler = (
+            conversation_context_assembler
+            or ConversationContextAssembler(ConversationContextBudget.from_settings(settings))
+        )
         self._audit_service = audit_service
         self._instance_id = instance_id
         self._checkpointer = checkpointer or OrbiPostgresCheckpointer(pools)
@@ -125,6 +135,9 @@ class AgentRuntime:
             clock=self._clock,
             default_clarification_ttl_seconds=settings.default_clarification_ttl_seconds,
             max_user_interactions_per_task=settings.max_user_interactions_per_task,
+            allow_memory_curation_tools=bool(
+                settings.memory_tools_enabled and settings.memory_curation_enabled
+            ),
             allow_approval_interrupts=allow_approval_interrupts,
             _v02_approval_execution_unlock_token=_v02_approval_execution_unlock_token,
         )
@@ -613,6 +626,27 @@ class AgentRuntime:
         verif_status = VerificationStatus(
             str(verif_dict.get("status") or VerificationStatus.NOT_REQUIRED.value)
         )
+        completed_turn_messages = None
+        if self._settings.conversation_memory_enabled and task.conversation_id is not None:
+            raw_msgs = output.get("messages") or []
+            start_idx = int(output.get("turn_history_start_index") or 1)
+            slice_raw = raw_msgs[start_idx:] if start_idx < len(raw_msgs) else []
+            turn_model_msgs = [ModelMessage.from_dict(m) for m in slice_raw if isinstance(m, Mapping)]
+            if not turn_model_msgs:
+                fallback_goal = str(
+                    task.input_payload.get("goal")
+                    or task.input_payload.get("prompt")
+                    or task.title
+                    or ""
+                )
+                turn_model_msgs = [
+                    ModelMessage(role=ModelRole.USER, content=fallback_goal),
+                    ModelMessage(role=ModelRole.ASSISTANT, content=final_answer),
+                ]
+            completed_turn_messages = compact_completed_turn_messages(
+                turn_model_msgs,
+                budget=self._conversation_context_assembler.budget,
+            )
         completed = self._task_manager.complete_task_turn(
             task_id=task.task_id,
             worker_id=claimed.worker_id,
@@ -624,6 +658,7 @@ class AgentRuntime:
                 "usage": usage.to_dict(),
                 "steps_executed": output.get("steps_executed", []),
             },
+            completed_turn_messages=completed_turn_messages,
             correlation_id=correlation_id,
         )
         self._audit_service.record_event(
@@ -715,10 +750,50 @@ class AgentRuntime:
         system_prompt_text, loaded_prompt = self._prompt_loader.compose_system_prompt(
             agent=agent,
         )
+        history_messages: list[dict[str, Any]] = []
+        active_conversation_id: str | None = None
+        has_conversation_summary = False
+        if self._settings.conversation_memory_enabled and task.conversation_id is not None:
+            snapshot = self._task_manager.conversations.load_recent_context(
+                conversation_id=task.conversation_id,
+                tenant_id=task.tenant_id,
+                owner_user_id=task.owner_user_id,
+                agent_id=agent.agent_id,
+                token_budget_hint=self._conversation_context_assembler.budget.recent_budget_tokens,
+            )
+            assembled_ctx = self._conversation_context_assembler.assemble(snapshot)
+            if assembled_ctx.summary_section is not None:
+                system_prompt_text = PromptLoader.append_sections(
+                    system_prompt_text,
+                    (assembled_ctx.summary_section,),
+                )
+                has_conversation_summary = True
+            history_messages = [m.to_dict() for m in assembled_ctx.messages]
+            active_conversation_id = str(task.conversation_id)
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "conversation.context.assembled",
+                f"Assembled recent conversation context ({assembled_ctx.included_turns} turns)",
+                module="MOD-04",
+                task_id=task.task_id,
+                trace_id=task.trace_id,
+                metadata={
+                    "conversation_id": active_conversation_id,
+                    "included_turns": assembled_ctx.included_turns,
+                    "omitted_turns": assembled_ctx.omitted_turns,
+                    "included_messages": assembled_ctx.included_messages,
+                    "total_tokens": assembled_ctx.total_tokens,
+                    "budget_tokens": assembled_ctx.budget_tokens,
+                    "truncated_oversized": assembled_ctx.truncated_oversized,
+                },
+            )
         initial_messages = [
             ModelMessage(role=ModelRole.SYSTEM, content=system_prompt_text).to_dict(),
+            *history_messages,
             ModelMessage(role=ModelRole.USER, content=goal).to_dict(),
         ]
+        turn_history_start_index = 1 + len(history_messages)
         return {
             "task_id": str(task.task_id),
             "execution_id": str(task.execution_id),
@@ -726,6 +801,9 @@ class AgentRuntime:
             "owner_user_id": str(task.owner_user_id),
             "agent_id": agent.agent_id,
             "instance_id": self._instance_id,
+            "conversation_id": active_conversation_id,
+            "turn_history_start_index": turn_history_start_index,
+            "has_conversation_summary": has_conversation_summary,
             "goal": goal,
             "supports_interactive_choices": supports_interactive_choices,
             "interactions_used": 0,

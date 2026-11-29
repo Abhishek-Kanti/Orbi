@@ -33,3 +33,11 @@ class StaleWorkerClaimError(TaskManagerError):
 
 class InteractionAuthorizationError(TaskManagerError):
     """Raised fail-closed when an actor is unauthorized to respond or approve."""
+
+
+class ConversationNotFoundError(TaskManagerError):
+    """Raised when a target ``conversation_id`` does not exist."""
+
+
+class ConversationAccessError(TaskManagerError):
+    """Raised fail-closed when a caller cannot access or attach to a conversation."""

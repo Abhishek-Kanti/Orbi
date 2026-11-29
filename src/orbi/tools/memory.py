@@ -36,6 +36,7 @@ from orbi.modules.mod10_memory.errors import (
     MemoryTenantMismatchError,
 )
 from orbi.modules.mod10_memory.models import (
+    ClarificationOperation,
     GraphEdgeInput,
     GraphEntityAssertionInput,
     MemoryAuthContext,
@@ -48,10 +49,23 @@ from orbi.modules.mod10_memory.models import (
 )
 from orbi.modules.mod10_memory.resolution import MemoryResolutionEngine
 from orbi.modules.mod10_memory.retriever import HybridMemoryRetriever
+from orbi.modules.mod10_memory.sensitivity import assess_memory_sensitivity
+from orbi.modules.mod15_audit import AuditOutcome, AuditService
 
 MEMORY_REMEMBER_ID = "memory.remember"
+MEMORY_REMEMBER_V11_VERSION = "1.1.0"
 MEMORY_SEARCH_ID = "memory.search"
 MEMORY_FORGET_ID = "memory.forget"
+
+_FORBIDDEN_REMEMBER_V11_KEYS: frozenset[str] = frozenset(
+    {
+        "trust_tier",
+        "explicit_user_confirmation",
+        "source_provenance",
+        "custom_reader_user_ids",
+        "confidence",
+    }
+)
 
 
 def default_memory_resource_for_user(user_id: UUID) -> str:
@@ -183,6 +197,131 @@ def build_memory_remember_definition() -> ToolDefinition:
             "source_provenance",
             "trust_tier",
             "confidence",
+            "valid_from",
+            "valid_to",
+            "proposed_outcome",
+            "target_memory_unit_id",
+            "graph_entities",
+            "graph_edges",
+        ),
+    )
+
+
+def build_memory_remember_v11_definition() -> ToolDefinition:
+    """Build hardened immutable MOD-07 ``ToolDefinition`` for ``memory.remember@1.1.0`` (Stage 2B).
+
+    Removes LLM-controllable privilege fields (``trust_tier``, ``explicit_user_confirmation``,
+    ``source_provenance``, ``custom_reader_user_ids``, ``confidence``). MOD-10 exclusively owns
+    trust elevation, sharing confirmation, sensitivity enforcement, and bitemporal resolution.
+    """
+    return ToolDefinition(
+        tool_id=MEMORY_REMEMBER_ID,
+        tool_version=MEMORY_REMEMBER_V11_VERSION,
+        display_name="Remember Memory",
+        description=(
+            "Save or propose an explicitly requested user memory fact via MOD-10. "
+            "Novel non-sensitive private facts save immediately; conflicts, corrections, "
+            "refinements, sensitive personal info, sharing, and previously deleted facts "
+            "require standalone user button confirmation before persisting."
+        ),
+        adapter_type=AdapterType.NATIVE_PYTHON,
+        isolation_zone=IsolationZone.ZONE_1_API,
+        sensitivity_tier=SensitivityTier.LOW_RISK_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        idempotency_window_seconds=3600,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "minLength": 1, "maxLength": 4000},
+                "summary": {"type": "string", "maxLength": 400},
+                "subject_entity_ids": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "maxItems": 20,
+                },
+                "proposed_visibility": {
+                    "type": "string",
+                    "enum": ["private_user", "shared_tenant"],
+                },
+                "category": {"type": "string", "maxLength": 100},
+                "is_sensitive": {"type": "boolean"},
+                "valid_from": {"type": "string"},
+                "valid_to": {"type": "string"},
+                "proposed_outcome": {
+                    "type": "string",
+                    "enum": [
+                        "CREATE",
+                        "REINFORCE",
+                        "REFINE",
+                        "SUPERSEDE_SUCCESSION",
+                        "SUPERSEDE_CORRECTION",
+                        "NEEDS_CLARIFICATION",
+                    ],
+                },
+                "target_memory_unit_id": {"type": "string"},
+                "graph_entities": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "entity_id": {"type": "string", "minLength": 1},
+                            "entity_type": {"type": "string", "minLength": 1},
+                            "canonical_key": {"type": "string", "minLength": 1},
+                            "label": {"type": "string"},
+                            "attributes": {"type": "object"},
+                        },
+                        "required": ["entity_id", "entity_type", "canonical_key"],
+                        "additionalProperties": False,
+                    },
+                },
+                "graph_edges": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "from_entity_id": {"type": "string", "minLength": 1},
+                            "predicate": {"type": "string", "minLength": 1},
+                            "to_entity_id": {"type": "string", "minLength": 1},
+                            "attributes": {"type": "object"},
+                            "valid_from": {"type": "string"},
+                            "valid_to": {"type": "string"},
+                        },
+                        "required": ["from_entity_id", "predicate", "to_entity_id"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["content"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "outcome": {"type": "string"},
+                "saved": {"type": "boolean"},
+                "confirmation_required": {"type": "boolean"},
+                "memory_unit_id": {"type": ["string", "null"]},
+                "superseded_memory_unit_id": {"type": ["string", "null"]},
+                "candidate_id": {"type": ["string", "null"]},
+                "interaction_id": {"type": ["string", "null"]},
+                "visibility_scope": {"type": ["string", "null"]},
+                "sync_state": {"type": ["string", "null"]},
+                "confirmation_count": {"type": ["integer", "null"]},
+                "reason": {"type": "string"},
+                "idempotent_replay": {"type": "boolean"},
+            },
+            "required": ["outcome", "saved", "confirmation_required", "reason", "idempotent_replay"],
+            "additionalProperties": False,
+        },
+        semantic_argument_fields=(
+            "content",
+            "summary",
+            "subject_entity_ids",
+            "proposed_visibility",
+            "category",
+            "is_sensitive",
             "valid_from",
             "valid_to",
             "proposed_outcome",
@@ -902,3 +1041,317 @@ def register_memory_tools(
     gateway.register_adapter(MEMORY_REMEMBER_ID, _memory_remember_adapter)
     gateway.register_adapter(MEMORY_SEARCH_ID, _memory_search_adapter)
     gateway.register_adapter(MEMORY_FORGET_ID, _memory_forget_adapter)
+
+
+def register_memory_curation_tools(
+    tool_registry: ToolRegistry,
+    gateway: ToolExecutionGateway,
+    resolution_engine: MemoryResolutionEngine,
+    *,
+    retriever: HybridMemoryRetriever | None = None,
+    task_manager: TaskManager | None = None,
+    audit_service: AuditService | None = None,
+    clarification_ttl_seconds: int = 86400,
+    actor: str = "system:memory_curation",
+) -> None:
+    """Register hardened Stage 2B memory curation tools (``memory.search@1.1.0``, ``memory.remember@1.1.0``, ``memory.forget@1.0.0``).
+
+    Enforces Option 2B-1 trust/provenance hardening, Tier-A rejection, Tier-B standalone confirmation,
+    tombstone re-remember standalone confirmation, hybrid retrieval forget fallback, and non-suspending
+    Stage 2A standalone clarification interactions.
+    """
+    tool_registry.register_tool(build_memory_search_definition(), actor=actor)
+    tool_registry.register_tool(build_memory_remember_v11_definition(), actor=actor)
+    tool_registry.register_tool(build_memory_forget_definition(), actor=actor)
+
+    effective_retriever = (
+        retriever
+        if retriever is not None
+        else HybridMemoryRetriever.from_store(
+            resolution_engine.store.pools,
+            store=resolution_engine.store,
+            embedding_adapter=resolution_engine.store.embedding_adapter,
+        )
+    )
+    effective_audit = audit_service or getattr(resolution_engine, "_audit_service", None)
+
+    def _auth_ctx_from_tool_ctx(ctx: ToolExecutionContext) -> MemoryAuthContext:
+        return MemoryAuthContext(
+            tenant_id=ctx.tenant_id,
+            actor_user_id=ctx.actor_user_id,
+            actor_principal=format_ref("user", ctx.actor_user_id),
+            correlation_id=ctx.correlation_id,
+        )
+
+    def _open_standalone_interaction(
+        *,
+        ctx: ToolExecutionContext,
+        candidate_id: UUID,
+    ) -> UUID | None:
+        if task_manager is None:
+            return None
+        _, interaction_id = resolution_engine.open_standalone_clarification_interaction(
+            task_manager=task_manager,
+            tenant_id=ctx.tenant_id,
+            candidate_id=candidate_id,
+            task_id=ctx.task_id,
+            logical_interaction_key=f"memory-clarification:{candidate_id}",
+            ttl_seconds=clarification_ttl_seconds,
+            correlation_id=ctx.correlation_id,
+        )
+        return interaction_id
+
+    def _memory_remember_v11_adapter(
+        ctx: ToolExecutionContext,
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        forbidden_present = sorted(_FORBIDDEN_REMEMBER_V11_KEYS.intersection(arguments.keys()))
+        if forbidden_present:
+            raise TerminalToolError(
+                f"Forbidden privileged memory argument(s): {', '.join(forbidden_present)}",
+                error_code="FORBIDDEN_MEMORY_PRIVILEGE_ARGUMENT",
+            )
+
+        auth_ctx = _auth_ctx_from_tool_ctx(ctx)
+        content = str(arguments["content"]).strip()
+        summary = str(arguments.get("summary") or "").strip()
+        if not content:
+            raise TerminalToolError(
+                "Memory content must not be empty",
+                error_code="INVALID_MEMORY_CONTENT",
+            )
+
+        # Deterministic MOD-10 sensitivity classification (Tier-A hard reject; Tier-B one-way latch).
+        sensitivity = assess_memory_sensitivity(
+            f"{content}\n{summary}" if summary else content,
+            llm_flagged_sensitive=bool(arguments.get("is_sensitive", False)),
+            sensitive_policy="skip",
+        )
+        if sensitivity.has_tier_a_secret:
+            if effective_audit is not None:
+                effective_audit.record_event(
+                    correlation_id=ctx.correlation_id,
+                    tenant_id=ctx.tenant_id,
+                    task_id=ctx.task_id,
+                    event_type="memory.remember.tier_a_secret_blocked",
+                    actor=auth_ctx.actor_principal,
+                    outcome=AuditOutcome.DENIED,
+                    details={
+                        "tool_id": MEMORY_REMEMBER_ID,
+                        "tool_version": MEMORY_REMEMBER_V11_VERSION,
+                        "reasons": list(sensitivity.reasons),
+                    },
+                )
+            raise TerminalToolError(
+                "Memory content contains a secret, password, or credential and cannot be stored.",
+                error_code="MEMORY_SECRET_BLOCKED",
+            )
+
+        raw_entities = arguments.get("graph_entities") or ()
+        raw_edges = arguments.get("graph_edges") or ()
+        graph_entities = tuple(
+            GraphEntityAssertionInput(
+                entity_id=str(e["entity_id"]),
+                entity_type=str(e["entity_type"]),
+                canonical_key=str(e["canonical_key"]),
+                label=str(e.get("label") or ""),
+                attributes=dict(e.get("attributes") or {}),
+            )
+            for e in raw_entities
+        )
+        graph_edges = tuple(
+            GraphEdgeInput(
+                from_entity_id=str(e["from_entity_id"]),
+                predicate=str(e["predicate"]),
+                to_entity_id=str(e["to_entity_id"]),
+                attributes=dict(e.get("attributes") or {}),
+                valid_from=_parse_optional_dt(e.get("valid_from"), "graph_edges.valid_from"),
+                valid_to=_parse_optional_dt(e.get("valid_to"), "graph_edges.valid_to"),
+            )
+            for e in raw_edges
+        )
+
+        # Option 2B-1: adapter ALWAYS stamps USER_INFERRED, explicit_user_confirmation=False,
+        # allow_auto_supersede=False, and task-derived provenance. Only MOD-10 elevates to USER_EXPLICIT
+        # after an authenticated user confirmation button tap.
+        requested_visibility = (
+            VisibilityScope(str(arguments["proposed_visibility"]))
+            if arguments.get("proposed_visibility") is not None
+            else VisibilityScope.PRIVATE_USER
+        )
+        if sensitivity.is_tier_b_sensitive:
+            effective_visibility = VisibilityScope.PRIVATE_USER
+        else:
+            effective_visibility = requested_visibility
+
+        candidate = MemoryCandidateInput(
+            content=content,
+            summary=summary or content[:200],
+            subject_entity_ids=tuple(str(s) for s in (arguments.get("subject_entity_ids") or ())),
+            proposed_visibility=effective_visibility,
+            explicit_user_confirmation=False,
+            category=(str(arguments["category"]) if arguments.get("category") is not None else None),
+            is_sensitive=bool(sensitivity.is_tier_b_sensitive),
+            custom_reader_user_ids=(),
+            source_provenance=f"tool:memory.remember:task:{ctx.task_id}",
+            trust_tier=TrustTier.USER_INFERRED,
+            confidence=0.9,
+            source_task_id=ctx.task_id,
+            valid_from=_parse_optional_dt(arguments.get("valid_from"), "valid_from"),
+            valid_to=_parse_optional_dt(arguments.get("valid_to"), "valid_to"),
+            proposed_outcome=(
+                ResolutionOutcome(str(arguments["proposed_outcome"]))
+                if arguments.get("proposed_outcome") is not None
+                else None
+            ),
+            target_memory_unit_id=_parse_optional_uuid(
+                arguments.get("target_memory_unit_id"),
+                "target_memory_unit_id",
+            ),
+            graph_entities=graph_entities,
+            graph_edges=graph_edges,
+            allow_auto_supersede=False,
+        )
+
+        try:
+            # Decision 2: Tier-B sensitive personal info ALWAYS requires explicit standalone confirmation
+            # before persistence, and commits strictly as sensitive + PRIVATE_USER (never auto-shared).
+            if sensitivity.is_tier_b_sensitive:
+                res = resolution_engine.quarantine_confirmation_candidate(
+                    auth_ctx=auth_ctx,
+                    candidate=candidate,
+                    visibility_scope=VisibilityScope.PRIVATE_USER,
+                    operation=ClarificationOperation.MEMORY_RESOLUTION,
+                    reason="TIER_B_SENSITIVE_CONFIRMATION_REQUIRED",
+                    idempotency_key=ctx.action_idempotency_key,
+                )
+            else:
+                res = resolution_engine.resolve_candidate(
+                    auth_ctx=auth_ctx,
+                    candidate=candidate,
+                    idempotency_key=ctx.action_idempotency_key,
+                )
+                # Explicit user request to re-remember a tombstoned fact routes to standalone confirmation
+                # (never mutates/reactivates the tombstone; confirmation creates a fresh USER_EXPLICIT unit).
+                if res.outcome == ResolutionOutcome.SUPPRESSED_TOMBSTONED:
+                    res = resolution_engine.quarantine_confirmation_candidate(
+                        auth_ctx=auth_ctx,
+                        candidate=candidate,
+                        visibility_scope=VisibilityScope.PRIVATE_USER,
+                        operation=ClarificationOperation.MEMORY_RESOLUTION,
+                        reason="TOMBSTONED_MEMORY_REREMEMBER_CONFIRMATION_REQUIRED",
+                        idempotency_key=f"reremember:{ctx.action_idempotency_key}",
+                    )
+        except MemoryAuthorizationUnavailableError as exc:
+            raise SafeRetryableToolError(
+                str(exc), error_code="MEMORY_AUTHZ_UNAVAILABLE"
+            ) from exc
+        except (MemoryAuthorizationError, MemoryTenantMismatchError) as exc:
+            raise TerminalToolError(str(exc), error_code="MEMORY_AUTHZ_DENIED") from exc
+        except (MemoryResolutionError, ValueError) as exc:
+            raise TerminalToolError(str(exc), error_code="MEMORY_RESOLUTION_ERROR") from exc
+
+        interaction_id = res.interaction_id
+        if (
+            res.outcome == ResolutionOutcome.NEEDS_CLARIFICATION
+            and res.candidate is not None
+            and interaction_id is None
+        ):
+            interaction_id = _open_standalone_interaction(
+                ctx=ctx,
+                candidate_id=res.candidate.candidate_id,
+            )
+
+        saved = res.outcome in (ResolutionOutcome.CREATE, ResolutionOutcome.REINFORCE) and res.memory_unit is not None
+        confirmation_required = res.outcome == ResolutionOutcome.NEEDS_CLARIFICATION
+        return {
+            "outcome": res.outcome.value,
+            "saved": saved,
+            "confirmation_required": confirmation_required,
+            "memory_unit_id": (
+                str(res.memory_unit.memory_unit_id) if res.memory_unit is not None else None
+            ),
+            "superseded_memory_unit_id": (
+                str(res.superseded_memory_unit_id)
+                if res.superseded_memory_unit_id is not None
+                else None
+            ),
+            "candidate_id": (
+                str(res.candidate.candidate_id) if res.candidate is not None else None
+            ),
+            "interaction_id": str(interaction_id) if interaction_id is not None else None,
+            "visibility_scope": (
+                res.memory_unit.visibility_scope.value
+                if res.memory_unit is not None
+                else (res.candidate.visibility_scope.value if res.candidate is not None else None)
+            ),
+            "sync_state": (
+                res.memory_unit.sync_state.value if res.memory_unit is not None else None
+            ),
+            "confirmation_count": (
+                res.memory_unit.confirmation_count if res.memory_unit is not None else None
+            ),
+            "reason": res.reason,
+            "idempotent_replay": res.idempotent_replay,
+        }
+
+    _memory_search_adapter = _build_memory_search_adapter(effective_retriever)
+
+    def _memory_forget_curation_adapter(
+        ctx: ToolExecutionContext,
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        auth_ctx = _auth_ctx_from_tool_ctx(ctx)
+        target_id = _parse_optional_uuid(arguments.get("memory_unit_id"), "memory_unit_id")
+        query = str(arguments["query"]) if arguments.get("query") is not None else None
+        subjects = tuple(str(s) for s in (arguments.get("subject_entity_ids") or ()))
+        reason = str(arguments.get("reason") or "")
+
+        if target_id is None and not (query and query.strip()) and not subjects:
+            raise TerminalToolError(
+                "memory.forget requires memory_unit_id, query, or subject_entity_ids",
+                error_code="INVALID_FORGET_ARGUMENTS",
+            )
+
+        try:
+            init_res = resolution_engine.initiate_forget_confirmation(
+                auth_ctx=auth_ctx,
+                memory_unit_id=target_id,
+                query=query,
+                subject_entity_ids=subjects,
+                reason=reason,
+                source_task_id=ctx.task_id,
+                idempotency_key=ctx.action_idempotency_key,
+                retriever=effective_retriever,
+            )
+        except MemoryAuthorizationUnavailableError as exc:
+            raise SafeRetryableToolError(
+                str(exc), error_code="MEMORY_AUTHZ_UNAVAILABLE"
+            ) from exc
+        except (MemoryAuthorizationError, MemoryTenantMismatchError) as exc:
+            raise TerminalToolError(str(exc), error_code="MEMORY_DELETER_DENIED") from exc
+        except ValueError as exc:
+            raise TerminalToolError(str(exc), error_code="INVALID_FORGET_ARGUMENTS") from exc
+
+        interaction_id = init_res.interaction_id
+        if init_res.candidate is not None and interaction_id is None:
+            interaction_id = _open_standalone_interaction(
+                ctx=ctx,
+                candidate_id=init_res.candidate.candidate_id,
+            )
+
+        return {
+            "status": init_res.status,
+            "candidate_id": (
+                str(init_res.candidate.candidate_id) if init_res.candidate is not None else None
+            ),
+            "interaction_id": str(interaction_id) if interaction_id is not None else None,
+            "target_memory_unit_ids": [str(m) for m in init_res.target_memory_unit_ids],
+            "candidates": list(init_res.candidate_summaries),
+            "reason": init_res.reason,
+            "idempotent_replay": init_res.idempotent_replay,
+        }
+
+    gateway.register_adapter(MEMORY_SEARCH_ID, _memory_search_adapter)
+    gateway.register_adapter(MEMORY_REMEMBER_ID, _memory_remember_v11_adapter)
+    gateway.register_adapter(MEMORY_FORGET_ID, _memory_forget_curation_adapter)

@@ -44,6 +44,10 @@ from orbi.modules.mod03_tasks.contracts import (
     VerificationSummary,
     WaitingReason,
 )
+from orbi.modules.mod03_tasks.conversations import (
+    ConversationMessageInput,
+    ConversationStore,
+)
 from orbi.modules.mod03_tasks.errors import (
     InvalidTaskStateTransitionError,
     InteractionAuthorizationError,
@@ -77,6 +81,7 @@ _TASK_COLUMNS = """
     execution_id,
     trace_id,
     parent_trace_id,
+    conversation_id,
     thread_id,
     agent_id,
     title,
@@ -216,6 +221,7 @@ def _row_to_task(row: Mapping[str, Any]) -> TaskRecord:
         updated_at=row["updated_at"],
         trace_id=row["trace_id"],
         parent_trace_id=row["parent_trace_id"],
+        conversation_id=row["conversation_id"],
     )
 
 
@@ -414,6 +420,12 @@ class TaskManager:
         self._lease_ttl_seconds = float(lease_ttl_seconds)
         self._default_approval_ttl_seconds = int(default_approval_ttl_seconds)
         self._emit_memory_extraction_events = bool(emit_memory_extraction_events)
+        self._conversation_store = ConversationStore(pools)
+
+    @property
+    def conversations(self) -> ConversationStore:
+        """Expose MOD-03's authoritative channel-independent ``ConversationStore``."""
+        return self._conversation_store
 
     def create_task(
         self,
@@ -427,6 +439,7 @@ class TaskManager:
         execution_id: UUID | None = None,
         trace_id: UUID | None = None,
         parent_trace_id: UUID | None = None,
+        conversation_id: UUID | None = None,
         thread_id: str | None = None,
         automation_generation: int | None = None,
         expires_at: datetime | None = None,
@@ -452,6 +465,16 @@ class TaskManager:
 
         conn_cm = nullcontext(conn) if conn is not None else self._pools.app_connection()
         with conn_cm as active_conn:
+            if conversation_id is not None:
+                # Fail-closed validation: task can only bind to an ACTIVE conversation owned by the caller.
+                self._conversation_store.get_conversation(
+                    conversation_id=conversation_id,
+                    tenant_id=tenant_id,
+                    owner_user_id=owner_user_id,
+                    agent_id=agent_id,
+                    require_active=True,
+                    conn=active_conn,
+                )
             row = active_conn.execute(
                 f"""
                 INSERT INTO orbi_app.tasks (
@@ -462,6 +485,7 @@ class TaskManager:
                     execution_id,
                     trace_id,
                     parent_trace_id,
+                    conversation_id,
                     thread_id,
                     agent_id,
                     title,
@@ -470,7 +494,7 @@ class TaskManager:
                     status,
                     expires_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING {_TASK_COLUMNS}
                 """,
                 (
@@ -481,6 +505,7 @@ class TaskManager:
                     ex_id,
                     resolved_trace_id,
                     parent_trace_id,
+                    conversation_id,
                     resolved_thread,
                     agent_id,
                     title,
@@ -1641,6 +1666,186 @@ class TaskManager:
                 deduplicated=False,
             )
 
+    def get_interaction_by_logical_key(
+        self,
+        *,
+        task_id: UUID,
+        logical_interaction_key: str,
+    ) -> InteractionRecord | None:
+        """Fetch the latest interaction for ``(task_id, logical_interaction_key)``."""
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                f"""
+                SELECT {_INTERACTION_COLUMNS}
+                FROM orbi_app.interaction_requests
+                WHERE task_id = %s
+                  AND logical_interaction_key = %s
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (task_id, logical_interaction_key),
+            ).fetchone()
+            return _row_to_interaction(row) if row is not None else None
+
+    def count_open_standalone_memory_interactions(
+        self,
+        *,
+        tenant_id: UUID,
+        owner_user_id: UUID,
+    ) -> int:
+        """Count currently open (unexpired PENDING) standalone memory clarification prompts for a user."""
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT count(*) AS cnt
+                FROM orbi_app.interaction_requests i
+                JOIN orbi_app.tasks t ON t.task_id = i.task_id
+                WHERE i.tenant_id = %s
+                  AND t.owner_user_id = %s
+                  AND i.status = 'PENDING'
+                  AND (i.expires_at IS NULL OR i.expires_at > now())
+                  AND i.prompt_payload ->> 'clarification_kind' = 'MEMORY_CLARIFICATION'
+                  AND COALESCE((i.prompt_payload ->> 'standalone')::boolean, false) = true
+                """,
+                (tenant_id, owner_user_id),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def cancel_standalone_interaction(
+        self,
+        *,
+        interaction_id: UUID,
+        reason: str,
+        actor: str = "system:memory_reconciler",
+        correlation_id: UUID | None = None,
+    ) -> bool:
+        """Idempotently cancel an open standalone interaction and supersede pending prompt delivery."""
+        corr_id = correlation_id or uuid4()
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                f"""
+                UPDATE orbi_app.interaction_requests
+                SET status = 'CANCELLED',
+                    interaction_version = interaction_version + 1,
+                    updated_at = now()
+                WHERE interaction_id = %s
+                  AND status = 'PENDING'
+                  AND COALESCE((prompt_payload ->> 'standalone')::boolean, false) = true
+                RETURNING {_INTERACTION_COLUMNS}
+                """,
+                (interaction_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            inter = _row_to_interaction(row)
+            conn.execute(
+                """
+                UPDATE orbi_app.task_lifecycle_outbox
+                SET status = 'SUPERSEDED',
+                    claimed_by_worker_id = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = now()
+                WHERE interaction_id = %s
+                  AND event_type = 'DELIVER_INTERACTION_PROMPT'
+                  AND status IN ('PENDING', 'PROCESSING')
+                """,
+                (interaction_id,),
+            )
+            self._audit_service.record_event(
+                correlation_id=corr_id,
+                tenant_id=inter.tenant_id,
+                task_id=inter.task_id,
+                interaction_id=interaction_id,
+                event_type="interaction.standalone_cancelled",
+                actor=actor,
+                outcome=AuditOutcome.INFO,
+                details={"reason": reason},
+                conn=conn,
+            )
+            return True
+
+    def enqueue_async_user_notice(
+        self,
+        *,
+        task_id: UUID,
+        notice_text: str,
+        dedupe_key: str,
+        notice_kind: str = "MEMORY_RECONCILIATION_NOTICE",
+        source_interaction_id: UUID | None = None,
+        actor: str = "system:memory_reconciler",
+        correlation_id: UUID | None = None,
+    ) -> OutboxEventRecord:
+        """Idempotently enqueue a concise plain-text async notice for MOD-18 delivery."""
+        cleaned_text = notice_text.strip()
+        cleaned_key = dedupe_key.strip()
+        if not cleaned_text:
+            raise ValueError("notice_text must not be empty")
+        if not cleaned_key:
+            raise ValueError("dedupe_key must not be empty")
+        corr_id = correlation_id or uuid4()
+
+        with self._pools.app_connection() as conn:
+            task_row = conn.execute(
+                f"SELECT {_TASK_COLUMNS} FROM orbi_app.tasks WHERE task_id = %s FOR UPDATE",
+                (task_id,),
+            ).fetchone()
+            if task_row is None:
+                raise TaskNotFoundError(f"Task {task_id} not found")
+            task = _row_to_task(task_row)
+
+            existing = conn.execute(
+                f"""
+                SELECT {_OUTBOX_COLUMNS}
+                FROM orbi_app.task_lifecycle_outbox
+                WHERE task_id = %s
+                  AND event_type = 'DELIVER_INTERACTION_PROMPT'
+                  AND interaction_id IS NULL
+                  AND payload ->> 'delivery_kind' = 'ASYNC_NOTICE'
+                  AND payload ->> 'dedupe_key' = %s
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                (task_id, cleaned_key),
+            ).fetchone()
+            if existing is not None:
+                return _row_to_outbox(existing)
+
+            payload: dict[str, Any] = {
+                "delivery_kind": "ASYNC_NOTICE",
+                "notice_kind": notice_kind.strip() or "ASYNC_NOTICE",
+                "dedupe_key": cleaned_key,
+                "notice_text": cleaned_text,
+            }
+            if source_interaction_id is not None:
+                payload["source_interaction_id"] = str(source_interaction_id)
+            validate_json_value(payload, allow_floats=True)
+
+            outbox = self._insert_outbox_event(
+                conn,
+                tenant_id=task.tenant_id,
+                task_id=task.task_id,
+                execution_id=task.execution_id,
+                interaction_id=None,
+                event_type=OutboxEventType.DELIVER_INTERACTION_PROMPT,
+                payload=payload,
+            )
+            self._audit_service.record_event(
+                correlation_id=corr_id,
+                tenant_id=task.tenant_id,
+                task_id=task.task_id,
+                interaction_id=source_interaction_id,
+                event_type="task.async_notice_enqueued",
+                actor=actor,
+                outcome=AuditOutcome.INFO,
+                details={
+                    "outbox_event_id": str(outbox.event_id),
+                    "notice_kind": payload["notice_kind"],
+                    "dedupe_key": cleaned_key,
+                },
+                conn=conn,
+            )
+            return outbox
+
     def get_interaction_page(
         self,
         *,
@@ -2356,6 +2561,7 @@ class TaskManager:
         worker_id: str,
         claim_epoch: int,
         result_payload: Mapping[str, Any] | None = None,
+        completed_turn_messages: Sequence[ConversationMessageInput] | None = None,
         correlation_id: UUID | None = None,
     ) -> TaskRecord:
         """Finalize an active claimed task as ``COMPLETED`` (or ``CANCELLED`` if requested)."""
@@ -2474,6 +2680,23 @@ class TaskManager:
             ).fetchone()
             assert updated_row is not None
             updated = _row_to_task(updated_row)
+            if updated.conversation_id is not None and completed_turn_messages:
+                raw_source_channel = (
+                    updated.input_payload.get("source_channel")
+                    or updated.input_payload.get("reply_channel")
+                    or updated.input_payload.get("channel")
+                )
+                self._conversation_store.append_completed_turn(
+                    conversation_id=updated.conversation_id,
+                    tenant_id=updated.tenant_id,
+                    owner_user_id=updated.owner_user_id,
+                    task_id=task_id,
+                    messages=completed_turn_messages,
+                    source_channel=(
+                        str(raw_source_channel) if raw_source_channel is not None else None
+                    ),
+                    conn=conn,
+                )
             self._insert_outbox_event(
                 conn,
                 tenant_id=updated.tenant_id,

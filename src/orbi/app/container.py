@@ -243,6 +243,8 @@ class OrbiRuntimeContainer:
                 binding_repo=self.binding_repo,
                 audit_service=self.audit_service,
                 memory_retriever=self.memory_retriever,
+                memory_resolution_engine=self.memory_resolution_engine,
+                task_manager=self.task_manager,
             )
 
             self.model_selector = ModelSelector(self.settings)
@@ -368,6 +370,10 @@ class OrbiRuntimeContainer:
                 default_agent_id=self.settings.default_agent_id,
                 instance_id=self.settings.instance_id,
                 memory_tools_enabled=self.settings.memory_tools_enabled,
+                memory_curation_enabled=bool(
+                    self.settings.memory_tools_enabled and self.settings.memory_curation_enabled
+                ),
+                conversation_memory_enabled=self.settings.conversation_memory_enabled,
                 delivery_service=self.delivery_service,
                 channel_sender=active_channel_sender,
             )
@@ -422,7 +428,11 @@ class OrbiRuntimeContainer:
                     "telegram_mode": self.settings.telegram_mode,
                     "model_provider": self.settings.model_provider,
                     "memory_tools_enabled": self.settings.memory_tools_enabled,
+                    "memory_curation_enabled": bool(
+                        self.settings.memory_tools_enabled and self.settings.memory_curation_enabled
+                    ),
                     "memory_extraction_enabled": extraction_enabled,
+                    "conversation_memory_enabled": self.settings.conversation_memory_enabled,
                 },
             )
             log_event(
@@ -439,7 +449,11 @@ class OrbiRuntimeContainer:
                     "model_provider": self.settings.model_provider,
                     "model_name": self.settings.model_name,
                     "memory_tools_enabled": self.settings.memory_tools_enabled,
+                    "memory_curation_enabled": bool(
+                        self.settings.memory_tools_enabled and self.settings.memory_curation_enabled
+                    ),
                     "memory_extraction_enabled": extraction_enabled,
+                    "conversation_memory_enabled": self.settings.conversation_memory_enabled,
                     "memory_extraction_mode": (
                         self.settings.memory_extraction_mode if extraction_enabled else None
                     ),
@@ -551,6 +565,8 @@ class OrbiRuntimeContainer:
                 "acl": None,
                 "embeddings": None,
                 "deletions": None,
+                "clarifications": None,
+                "clarification_dispatch": None,
                 "errors": [],
             }
             # 1. ACL outbox reconciliation (independent failure boundary).
@@ -632,6 +648,54 @@ class OrbiRuntimeContainer:
                         "error_type": type(exc).__name__,
                     },
                 )
+
+            # 4. Memory clarification decision reconciliation (independent failure boundary).
+            if self.memory_resolution_engine is not None and self.task_manager is not None:
+                try:
+                    summary["clarifications"] = (
+                        self.memory_resolution_engine.reconcile_pending_clarification_decisions(
+                            task_manager=self.task_manager,
+                            worker_id=f"{self._worker_id}-clar",
+                            batch_size=batch_size,
+                        )
+                    )
+                except Exception as exc:
+                    summary["errors"].append(f"clarifications:{type(exc).__name__}")
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "memory.reconcile.clarifications_failed",
+                        f"Memory clarification reconciliation failed ({type(exc).__name__}); will retry",
+                        module="APP",
+                        metadata={
+                            "worker_id": self._worker_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+
+                # 5. Bounded async standalone clarification prompt dispatch (independent failure boundary).
+                try:
+                    summary["clarification_dispatch"] = (
+                        self.memory_resolution_engine.dispatch_pending_clarification_prompts(
+                            task_manager=self.task_manager,
+                            ttl_seconds=self.settings.memory_clarification_ttl_seconds,
+                            max_open_per_user=self.settings.memory_clarification_max_open_per_user,
+                            batch_size=batch_size,
+                        )
+                    )
+                except Exception as exc:
+                    summary["errors"].append(f"clarification_dispatch:{type(exc).__name__}")
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "memory.reconcile.clarification_dispatch_failed",
+                        f"Memory clarification prompt dispatch failed ({type(exc).__name__}); will retry",
+                        module="APP",
+                        metadata={
+                            "worker_id": self._worker_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
 
             return summary
         finally:
@@ -778,6 +842,7 @@ class OrbiRuntimeContainer:
                 "telegram_enabled": self.settings.telegram_enabled,
                 "telegram_polling": polling_ok,
                 "memory_tools_enabled": self.settings.memory_tools_enabled,
+                "memory_curation_enabled": self.settings.memory_curation_enabled,
                 "memory_retriever_ready": self.memory_retriever is not None,
                 "memory_extraction_enabled": bool(
                     self.settings.memory_tools_enabled and self.settings.memory_extraction_enabled

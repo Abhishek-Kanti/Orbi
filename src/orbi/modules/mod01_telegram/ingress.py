@@ -30,7 +30,12 @@ from orbi.modules.mod03_tasks import (
 from orbi.modules.mod09_authz import AuthorizationService
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.modules.mod18_delivery import ContentFormat, DeliveryService
-from orbi.tools import MEMORY_SEARCH_ID, default_memory_resource_for_user
+from orbi.tools import (
+    MEMORY_FORGET_ID,
+    MEMORY_REMEMBER_ID,
+    MEMORY_SEARCH_ID,
+    default_memory_resource_for_user,
+)
 
 _LOGGER = logging.getLogger("orbi.mod01_telegram")
 
@@ -49,6 +54,8 @@ class TelegramIngressService:
         default_agent_id: str,
         instance_id: str,
         memory_tools_enabled: bool = False,
+        memory_curation_enabled: bool = False,
+        conversation_memory_enabled: bool = False,
         delivery_service: DeliveryService | None = None,
         channel_sender: Any | None = None,
         supports_interactive_choices: bool | None = None,
@@ -61,6 +68,8 @@ class TelegramIngressService:
         self._default_agent_id = default_agent_id
         self._instance_id = instance_id
         self._memory_tools_enabled = bool(memory_tools_enabled)
+        self._memory_curation_enabled = bool(memory_tools_enabled and memory_curation_enabled)
+        self._conversation_memory_enabled = bool(conversation_memory_enabled)
         self._delivery_service = delivery_service
         self._channel_sender = channel_sender
         self._supports_interactive_choices_override = (
@@ -418,9 +427,23 @@ class TelegramIngressService:
             }
             if self._memory_tools_enabled:
                 # Derive memory resource strictly from authenticated binding.user_id (never untrusted input).
-                tool_target_resources[MEMORY_SEARCH_ID] = default_memory_resource_for_user(
-                    binding.user_id
+                mem_res = default_memory_resource_for_user(binding.user_id)
+                tool_target_resources[MEMORY_SEARCH_ID] = mem_res
+                if self._memory_curation_enabled:
+                    tool_target_resources[MEMORY_REMEMBER_ID] = mem_res
+                    tool_target_resources[MEMORY_FORGET_ID] = mem_res
+
+            resolved_conversation_id: UUID | None = None
+            if self._conversation_memory_enabled:
+                conv = self._task_manager.conversations.resolve_conversation_for_channel(
+                    tenant_id=binding.tenant_id,
+                    owner_user_id=binding.user_id,
+                    agent_id=self._default_agent_id,
+                    channel="telegram",
+                    external_session_id=ext_chat_id,
+                    conn=conn,
                 )
+                resolved_conversation_id = conv.conversation_id
 
             task = self._task_manager.create_task(
                 tenant_id=binding.tenant_id,
@@ -429,6 +452,7 @@ class TelegramIngressService:
                 title=f"Telegram request ({ext_chat_id})",
                 input_payload={
                     "goal": text,
+                    "source_channel": "telegram",
                     "reply_channel": "telegram",
                     "reply_chat_id": ext_chat_id,
                     "reply_to_message_id": int(msg.message_id),
@@ -440,6 +464,7 @@ class TelegramIngressService:
                     "tool_target_resources": tool_target_resources,
                 },
                 trace_id=trace_id,
+                conversation_id=resolved_conversation_id,
                 correlation_id=corr_id,
                 conn=conn,
             )
