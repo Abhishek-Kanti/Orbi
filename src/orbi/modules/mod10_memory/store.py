@@ -791,7 +791,9 @@ class MemoryFoundationStore:
                         UPDATE orbi_memory.memory_units
                         SET sync_state = 'FAILED_DLQ',
                             updated_at = now()
-                        WHERE tenant_id = %s AND memory_unit_id = %s
+                        WHERE tenant_id = %s
+                          AND memory_unit_id = %s
+                          AND deletion_state = 'ACTIVE'
                         """,
                         (tenant_id, memory_unit_id),
                     )
@@ -867,7 +869,9 @@ class MemoryFoundationStore:
                     UPDATE orbi_memory.memory_units
                     SET sync_state = 'SYNCED',
                         updated_at = now()
-                    WHERE tenant_id = %s AND memory_unit_id = %s
+                    WHERE tenant_id = %s
+                      AND memory_unit_id = %s
+                      AND deletion_state = 'ACTIVE'
                     """,
                     (tenant_id, memory_unit_id),
                 )
@@ -1604,6 +1608,110 @@ class MemoryFoundationStore:
             ).fetchone()
             return _row_to_deletion_request(row) if row is not None else None
 
+    def _resolve_verified_deletion_lineage(
+        self,
+        conn: Any,
+        *,
+        tenant_id: UUID,
+        requested_target_ids: Sequence[UUID],
+        lock_rows: bool = False,
+        max_hops: int = 64,
+    ) -> tuple[tuple[UUID, ...], tuple[UUID, ...], dict[UUID, Mapping[str, Any]]]:
+        """Walk verified backward ``superseded_by`` predecessors within strict tenant/owner bounds.
+
+        Returns ``(all_target_ids, predecessor_ids, rows_by_id)`` where:
+        - ``all_target_ids`` begins with ``requested_target_ids`` followed by every verified
+          same-tenant, same-owner, same-creator backward predecessor whose ``deletion_state``
+          is not already ``COMPLETED``.
+        - Already-``COMPLETED`` same-owner predecessors are still traversed through (in case an
+          older ancestor was never scrubbed) without re-targeting or mutating the completed row.
+        - Never crosses tenant, ``owner_principal``, or ``created_by_user_id`` boundaries and
+          never follows unrelated memories.
+        """
+        requested = tuple(dict.fromkeys(requested_target_ids))
+        lock_sql = "FOR UPDATE" if lock_rows else ""
+        seed_rows = conn.execute(
+            f"""
+            SELECT memory_unit_id,
+                   tenant_id,
+                   owner_principal,
+                   created_by_user_id,
+                   content,
+                   content_hash,
+                   superseded_by,
+                   deletion_state,
+                   deletion_request_id
+            FROM orbi_memory.memory_units
+            WHERE memory_unit_id = ANY(%s)
+            ORDER BY memory_unit_id ASC
+            {lock_sql}
+            """,
+            (list(requested),),
+        ).fetchall()
+        if len(seed_rows) != len(requested):
+            found = {r["memory_unit_id"] for r in seed_rows}
+            missing = [str(m) for m in requested if m not in found]
+            raise MemoryNotFoundError(f"Unknown memory_unit_id(s): {', '.join(missing)}")
+
+        rows_by_id: dict[UUID, Mapping[str, Any]] = {}
+        for row in seed_rows:
+            if row["tenant_id"] != tenant_id:
+                raise MemoryTenantMismatchError("Cannot delete a MemoryUnit from another tenant")
+            rows_by_id[row["memory_unit_id"]] = row
+
+        visited: set[UUID] = set(requested)
+        frontier: list[UUID] = list(requested)
+        discovered_predecessors: list[UUID] = []
+
+        hops = 0
+        while frontier and hops < max_hops:
+            hops += 1
+            pred_rows = conn.execute(
+                f"""
+                SELECT memory_unit_id,
+                       tenant_id,
+                       owner_principal,
+                       created_by_user_id,
+                       content,
+                       content_hash,
+                       superseded_by,
+                       deletion_state,
+                       deletion_request_id
+                FROM orbi_memory.memory_units
+                WHERE tenant_id = %s
+                  AND superseded_by = ANY(%s)
+                ORDER BY memory_unit_id ASC
+                {lock_sql}
+                """,
+                (tenant_id, frontier),
+            ).fetchall()
+            next_frontier: list[UUID] = []
+            for pred in pred_rows:
+                pred_id: UUID = pred["memory_unit_id"]
+                child_id: UUID | None = pred["superseded_by"]
+                if pred_id in visited or child_id is None:
+                    continue
+                child = rows_by_id.get(child_id)
+                if child is None:
+                    continue
+                # Strict verified lineage ownership & tenant boundary check.
+                if (
+                    pred["tenant_id"] != tenant_id
+                    or pred["tenant_id"] != child["tenant_id"]
+                    or pred["owner_principal"] != child["owner_principal"]
+                    or pred["created_by_user_id"] != child["created_by_user_id"]
+                ):
+                    continue
+                visited.add(pred_id)
+                rows_by_id[pred_id] = pred
+                next_frontier.append(pred_id)
+                if pred["deletion_state"] != DeletionState.COMPLETED.value:
+                    discovered_predecessors.append(pred_id)
+            frontier = next_frontier
+
+        all_target_ids = (*requested, *discovered_predecessors)
+        return all_target_ids, tuple(discovered_predecessors), rows_by_id
+
     def create_deletion_request(
         self,
         *,
@@ -1611,10 +1719,10 @@ class MemoryFoundationStore:
         target_memory_unit_ids: Sequence[UUID],
         idempotency_key: str | None = None,
     ) -> DeletionRequestRecord:
-        """Phase 1 of durable deletion: authorize all targets and persist ``REQUESTED`` + manifest."""
+        """Phase 1 of durable deletion: authorize full verified lineage and persist ``REQUESTED`` + manifest."""
         corr_id = auth_ctx.correlation_id or uuid4()
-        targets = tuple(dict.fromkeys(target_memory_unit_ids))
-        if not targets:
+        requested_targets = tuple(dict.fromkeys(target_memory_unit_ids))
+        if not requested_targets:
             raise ValueError("target_memory_unit_ids must not be empty")
 
         if idempotency_key:
@@ -1639,10 +1747,11 @@ class MemoryFoundationStore:
                         if existing is not None:
                             return existing
 
-        # 1. Fail-closed MOD-09 deleter authorization check on EVERY target BEFORE any DB write.
+        # 1. Fail-closed MOD-09 deleter authorization check on EVERY requested target BEFORE any DB read/write.
         openfga_tuples_by_unit: dict[str, list[dict[str, str]]] = {}
         all_openfga_tuples: list[dict[str, str]] = []
-        for mid in targets:
+        authorized_ids: set[UUID] = set()
+        for mid in requested_targets:
             authz = self._authz_service.authorize_memory_mutation(
                 tenant_id=auth_ctx.tenant_id,
                 user_id=auth_ctx.actor_user_id,
@@ -1658,9 +1767,49 @@ class MemoryFoundationStore:
                 raise MemoryAuthorizationError(
                     f"Actor {auth_ctx.actor_principal} lacks deleter permission on memory_unit:{mid}"
                 )
+            authorized_ids.add(mid)
             tuples = self._authz_service.read_object_tuples(obj=format_ref("memory_unit", mid))
             serialized = [t.to_api_dict() for t in tuples]
             openfga_tuples_by_unit[str(mid)] = serialized
+            all_openfga_tuples.extend(serialized)
+
+        # 2. Discover verified same-owner/same-tenant backward supersession predecessors (read-only).
+        with self._pools.memory_connection() as conn:
+            self._require_tenant_member(
+                conn,
+                tenant_id=auth_ctx.tenant_id,
+                user_id=auth_ctx.actor_user_id,
+            )
+            _, discovered_predecessors, _ = self._resolve_verified_deletion_lineage(
+                conn,
+                tenant_id=auth_ctx.tenant_id,
+                requested_target_ids=requested_targets,
+                lock_rows=False,
+            )
+
+        # 3. Fail-closed MOD-09 deleter authorization check on EVERY discovered predecessor BEFORE any DB write.
+        for pred_id in discovered_predecessors:
+            if pred_id in authorized_ids:
+                continue
+            authz = self._authz_service.authorize_memory_mutation(
+                tenant_id=auth_ctx.tenant_id,
+                user_id=auth_ctx.actor_user_id,
+                memory_unit_id=pred_id,
+                relation="deleter",
+                correlation_id=corr_id,
+            )
+            if authz.failed_closed:
+                raise MemoryAuthorizationUnavailableError(
+                    f"Cannot verify deletion authorization fail-closed on predecessor memory_unit:{pred_id}: {authz.reason}"
+                )
+            if not authz.allowed:
+                raise MemoryAuthorizationError(
+                    f"Actor {auth_ctx.actor_principal} lacks deleter permission on superseded predecessor memory_unit:{pred_id}"
+                )
+            authorized_ids.add(pred_id)
+            tuples = self._authz_service.read_object_tuples(obj=format_ref("memory_unit", pred_id))
+            serialized = [t.to_api_dict() for t in tuples]
+            openfga_tuples_by_unit[str(pred_id)] = serialized
             all_openfga_tuples.extend(serialized)
 
         with self._pools.memory_connection() as conn:
@@ -1669,26 +1818,20 @@ class MemoryFoundationStore:
                 tenant_id=auth_ctx.tenant_id,
                 user_id=auth_ctx.actor_user_id,
             )
-            unit_rows = conn.execute(
-                """
-                SELECT memory_unit_id, tenant_id, content, content_hash, deletion_state, deletion_request_id
-                FROM orbi_memory.memory_units
-                WHERE memory_unit_id = ANY(%s)
-                ORDER BY memory_unit_id ASC
-                FOR UPDATE
-                """,
-                (list(targets),),
-            ).fetchall()
-            if len(unit_rows) != len(targets):
-                found = {r["memory_unit_id"] for r in unit_rows}
-                missing = [str(m) for m in targets if m not in found]
-                raise MemoryNotFoundError(f"Unknown memory_unit_id(s): {', '.join(missing)}")
+            targets, locked_predecessors, rows_by_id = self._resolve_verified_deletion_lineage(
+                conn,
+                tenant_id=auth_ctx.tenant_id,
+                requested_target_ids=requested_targets,
+                lock_rows=True,
+            )
+            unauthorized_concurrent = [mid for mid in targets if mid not in authorized_ids]
+            if unauthorized_concurrent:
+                raise MemoryDeletionError(
+                    "Concurrent supersession lineage changed during deletion authorization; retry required"
+                )
+            unit_rows = [rows_by_id[mid] for mid in targets]
 
-            for urow in unit_rows:
-                if urow["tenant_id"] != auth_ctx.tenant_id:
-                    raise MemoryTenantMismatchError("Cannot delete a MemoryUnit from another tenant")
-
-            # Idempotent replay if all target units already belong to one existing deletion request.
+            # Idempotent replay if all lineage units already belong to one existing deletion request.
             existing_req_ids = {
                 urow["deletion_request_id"]
                 for urow in unit_rows
@@ -1738,6 +1881,8 @@ class MemoryFoundationStore:
             # Strictly non-plaintext manifest (hashes & identifiers only; zero content/summary).
             manifest = {
                 "target_memory_unit_ids": [str(m) for m in targets],
+                "requested_target_memory_unit_ids": [str(m) for m in requested_targets],
+                "lineage_predecessor_memory_unit_ids": [str(m) for m in locked_predecessors],
                 "content_hashes": {
                     str(r["memory_unit_id"]): str(r["content_hash"]) for r in unit_rows
                 },
@@ -1780,14 +1925,16 @@ class MemoryFoundationStore:
             ).fetchone()
             assert req_row is not None
 
-            # Immediately transition units out of ACTIVE -> REQUESTED (blocked by Gate A!).
+            # Immediately transition all lineage units out of ACTIVE -> REQUESTED (blocked by Gate A!).
             conn.execute(
                 """
                 UPDATE orbi_memory.memory_units
                 SET deletion_state = 'REQUESTED',
                     deletion_request_id = %s,
                     updated_at = now()
-                WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+                WHERE tenant_id = %s
+                  AND memory_unit_id = ANY(%s)
+                  AND deletion_state != 'COMPLETED'
                 """,
                 (deletion_request_id, auth_ctx.tenant_id, list(targets)),
             )
@@ -1816,6 +1963,8 @@ class MemoryFoundationStore:
                 outcome=AuditOutcome.INFO,
                 details={
                     "deletion_request_id": str(deletion_request_id),
+                    "requested_target_memory_unit_ids": [str(m) for m in requested_targets],
+                    "lineage_predecessor_memory_unit_ids": [str(m) for m in locked_predecessors],
                     "target_memory_unit_ids": [str(m) for m in targets],
                     "content_hashes": manifest["content_hashes"],
                     "graph_assertion_count": len(manifest["graph_assertion_ids"]),
@@ -1868,9 +2017,29 @@ class MemoryFoundationStore:
                         subject_entity_ids = '{}'::text[],
                         sync_state = 'PENDING_OUTBOX',
                         updated_at = now()
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+                    WHERE tenant_id = %s
+                      AND memory_unit_id = ANY(%s)
+                      AND deletion_state != 'COMPLETED'
                     """,
                     (deletion_request_id, tenant_id, target_ids),
+                )
+                # Cancel any pending/processing non-DELETE outbox events (UPSERT, ACL_UPDATE, RETIRE_BELIEF)
+                # across the entire lineage so stale events cannot restore deleted data or tuples.
+                conn.execute(
+                    """
+                    UPDATE orbi_memory.memory_sync_outbox
+                    SET status = 'PROCESSED',
+                        claimed_by_worker_id = NULL,
+                        locked_until = NULL,
+                        last_error = NULL,
+                        processed_at = now(),
+                        updated_at = now()
+                    WHERE tenant_id = %s
+                      AND memory_unit_id = ANY(%s)
+                      AND op_type <> 'DELETE'
+                      AND status IN ('PENDING', 'PROCESSING')
+                    """,
+                    (tenant_id, target_ids),
                 )
 
             existing_outbox = conn.execute(
@@ -2179,28 +2348,53 @@ class MemoryFoundationStore:
         requested_by_principal: str,
         correlation_id: UUID,
     ) -> None:
-        """DOC-HLD-001 §6 Step 7: assert tombstoned units have zero surviving plaintext, graph links, or ACLs."""
+        """DOC-HLD-001 §6 Step 7: assert full lineage has zero surviving plaintext, indices, outbox ops, or retrievability."""
         if not target_ids:
             return
+        unique_targets = list(dict.fromkeys(target_ids))
         with self._pools.memory_connection() as conn:
-            bad_units = conn.execute(
+            unit_rows = conn.execute(
                 """
-                SELECT memory_unit_id
+                SELECT memory_unit_id,
+                       deletion_state,
+                       content,
+                       summary,
+                       source_provenance,
+                       cardinality(subject_entity_ids) AS subject_count,
+                       search_tsv::text AS search_tsv_text,
+                       recorded_from
                 FROM orbi_memory.memory_units
                 WHERE tenant_id = %s
                   AND memory_unit_id = ANY(%s)
-                  AND (
-                      deletion_state = 'ACTIVE'
-                      OR content IS NOT NULL
-                      OR summary IS NOT NULL
-                      OR cardinality(subject_entity_ids) > 0
-                  )
                 """,
-                (tenant_id, list(target_ids)),
+                (tenant_id, unique_targets),
             ).fetchall()
+            if len(unit_rows) != len(unique_targets):
+                found = {r["memory_unit_id"] for r in unit_rows}
+                missing = [str(m) for m in unique_targets if m not in found]
+                raise MemoryDeletionError(
+                    f"Zero-retrievability verification failed: missing tombstone rows {missing}"
+                )
+
+            bad_units: list[str] = []
+            recorded_timestamps: list[datetime] = []
+            for row in unit_rows:
+                tsv_text = str(row["search_tsv_text"] or "").strip()
+                if (
+                    row["deletion_state"] == DeletionState.ACTIVE.value
+                    or row["content"] is not None
+                    or row["summary"] is not None
+                    or row["source_provenance"] is not None
+                    or int(row["subject_count"] or 0) > 0
+                    or bool(tsv_text)
+                ):
+                    bad_units.append(str(row["memory_unit_id"]))
+                rec_ts = row.get("recorded_from")
+                if isinstance(rec_ts, datetime) and rec_ts not in recorded_timestamps:
+                    recorded_timestamps.append(rec_ts)
             if bad_units:
                 raise MemoryDeletionError(
-                    f"Zero-retrievability verification failed: unscrubbed units {[str(r['memory_unit_id']) for r in bad_units]}"
+                    f"Zero-retrievability verification failed: unscrubbed units {bad_units}"
                 )
 
             rem_assertions = conn.execute(
@@ -2209,7 +2403,7 @@ class MemoryFoundationStore:
                 FROM orbi_memory.memory_entity_assertions
                 WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
                 """,
-                (tenant_id, list(target_ids)),
+                (tenant_id, unique_targets),
             ).fetchone()
             rem_edge_sources = conn.execute(
                 """
@@ -2217,7 +2411,7 @@ class MemoryFoundationStore:
                 FROM orbi_memory.memory_edge_sources
                 WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
                 """,
-                (tenant_id, list(target_ids)),
+                (tenant_id, unique_targets),
             ).fetchone()
             rem_embeddings = conn.execute(
                 """
@@ -2225,7 +2419,18 @@ class MemoryFoundationStore:
                 FROM orbi_memory.memory_embeddings
                 WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
                 """,
-                (tenant_id, list(target_ids)),
+                (tenant_id, unique_targets),
+            ).fetchone()
+            rem_non_delete_outbox = conn.execute(
+                """
+                SELECT count(*) AS cnt
+                FROM orbi_memory.memory_sync_outbox
+                WHERE tenant_id = %s
+                  AND memory_unit_id = ANY(%s)
+                  AND op_type <> 'DELETE'
+                  AND status IN ('PENDING', 'PROCESSING')
+                """,
+                (tenant_id, unique_targets),
             ).fetchone()
             if (rem_assertions and int(rem_assertions["cnt"]) > 0) or (
                 rem_edge_sources and int(rem_edge_sources["cnt"]) > 0
@@ -2237,8 +2442,51 @@ class MemoryFoundationStore:
                 raise MemoryDeletionError(
                     "Zero-retrievability verification failed: residual memory_embeddings rows remain"
                 )
+            if rem_non_delete_outbox and int(rem_non_delete_outbox["cnt"]) > 0:
+                raise MemoryDeletionError(
+                    "Zero-retrievability verification failed: pending non-DELETE outbox events remain"
+                )
 
-        for mid in target_ids:
+            # Verify zero retrievability across CURRENT, HISTORICAL, RANGE, and system-time as_of_recorded_ts.
+            now_utc = datetime.now(timezone.utc)
+            temporal_checks: list[tuple[str, TemporalConstraint]] = [
+                ("CURRENT", TemporalConstraint(mode=TemporalQueryMode.CURRENT)),
+                ("HISTORICAL", TemporalConstraint(mode=TemporalQueryMode.HISTORICAL)),
+                ("RANGE", TemporalConstraint(mode=TemporalQueryMode.RANGE)),
+            ]
+            for rec_ts in recorded_timestamps:
+                temporal_checks.append(
+                    (
+                        f"HISTORICAL(as_of_recorded_ts={rec_ts.isoformat()})",
+                        TemporalConstraint(
+                            mode=TemporalQueryMode.HISTORICAL,
+                            as_of_recorded_ts=rec_ts,
+                        ),
+                    )
+                )
+            for label, constraint in temporal_checks:
+                bt_clauses, bt_params, _ = build_bitemporal_sql_predicate(
+                    constraint,
+                    now_utc=now_utc,
+                    table_alias="u",
+                )
+                surviving = conn.execute(
+                    f"""
+                    SELECT u.memory_unit_id
+                    FROM orbi_memory.memory_units u
+                    WHERE u.tenant_id = %s
+                      AND u.memory_unit_id = ANY(%s)
+                      AND {" AND ".join(bt_clauses)}
+                    """,
+                    (tenant_id, unique_targets, *bt_params),
+                ).fetchall()
+                if surviving:
+                    raise MemoryDeletionError(
+                        f"Zero-retrievability verification failed under {label}: "
+                        f"{[str(r['memory_unit_id']) for r in surviving]}"
+                    )
+
+        for mid in unique_targets:
             surviving_tuples = self._authz_service.read_object_tuples(
                 obj=format_ref("memory_unit", mid)
             )
@@ -2254,9 +2502,13 @@ class MemoryFoundationStore:
                 actor_principal=requested_by_principal,
                 correlation_id=correlation_id,
             ),
-            candidate_ids=target_ids,
+            candidate_ids=unique_targets,
             active_belief_only=False,
         )
+        if gate.failed_closed:
+            raise MemoryDeletionError(
+                f"Zero-retrievability verification failed closed: {gate.reason}"
+            )
         if gate.authorized_ids:
             raise MemoryDeletionError(
                 f"Zero-retrievability verification failed: BranchAuthzFilter still authorized {gate.authorized_ids}"
@@ -2500,18 +2752,20 @@ class MemoryFoundationStore:
                     (tenant_id, target_ids),
                 ).rowcount
 
-                # Cancel any pending embedding UPSERT outbox events for tombstoned targets.
+                # Cancel any pending/processing non-DELETE outbox events (UPSERT, ACL_UPDATE, RETIRE_BELIEF)
+                # for tombstoned targets so stale events cannot restore deleted data or OpenFGA tuples.
                 conn.execute(
                     """
                     UPDATE orbi_memory.memory_sync_outbox
                     SET status = 'PROCESSED',
                         claimed_by_worker_id = NULL,
                         locked_until = NULL,
+                        last_error = NULL,
                         processed_at = now(),
                         updated_at = now()
                     WHERE tenant_id = %s
                       AND memory_unit_id = ANY(%s)
-                      AND op_type = 'UPSERT'
+                      AND op_type <> 'DELETE'
                       AND status IN ('PENDING', 'PROCESSING')
                     """,
                     (tenant_id, target_ids),
@@ -2825,7 +3079,24 @@ class MemoryFoundationStore:
                 },
                 conn=conn,
             )
-            return completed_req
+
+        predecessor_ids = req.deletion_dependency_manifest.get("lineage_predecessor_memory_unit_ids") or ()
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "memory.deletion.completed",
+            f"Completed verified memory deletion ({len(target_ids)} unit(s))",
+            module="MOD-10",
+            correlation_id=correlation_id,
+            metadata={
+                "deletion_request_id": str(deletion_request_id),
+                "outcome": DeletionState.COMPLETED.value,
+                "target_count": len(target_ids),
+                "lineage_predecessor_count": len(predecessor_ids),
+                "target_memory_unit_ids": [str(m) for m in target_ids],
+            },
+        )
+        return completed_req
 
     def attach_graph_facts(
         self,
@@ -3380,18 +3651,20 @@ class MemoryFoundationStore:
                     (tenant_id, target_ids),
                 ).rowcount
 
-                # Cancel any pending embedding UPSERT outbox events for tombstoned targets.
+                # Cancel any pending/processing non-DELETE outbox events (UPSERT, ACL_UPDATE, RETIRE_BELIEF)
+                # for tombstoned targets so stale events cannot restore deleted data or OpenFGA tuples.
                 conn.execute(
                     """
                     UPDATE orbi_memory.memory_sync_outbox
                     SET status = 'PROCESSED',
                         claimed_by_worker_id = NULL,
                         locked_until = NULL,
+                        last_error = NULL,
                         processed_at = now(),
                         updated_at = now()
                     WHERE tenant_id = %s
                       AND memory_unit_id = ANY(%s)
-                      AND op_type = 'UPSERT'
+                      AND op_type <> 'DELETE'
                       AND status IN ('PENDING', 'PROCESSING')
                     """,
                     (tenant_id, target_ids),

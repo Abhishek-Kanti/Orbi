@@ -12,8 +12,15 @@ from orbi.db.pool import DatabasePools
 
 @pytest.fixture(scope="session")
 def m0_settings() -> OrbiSettings:
-    """Return test settings defaulting to local compose PG/OpenFGA and stub model."""
-    return OrbiSettings(model_provider="stub", model_name="stub-deterministic-v1")
+    """Return test settings defaulting to local compose PG/OpenFGA, stub model, and default feature flags."""
+    return OrbiSettings(
+        model_provider="stub",
+        model_name="stub-deterministic-v1",
+        memory_tools_enabled=False,
+        memory_curation_enabled=False,
+        memory_extraction_enabled=False,
+        conversation_memory_enabled=False,
+    )
 
 
 @pytest.fixture(scope="session")

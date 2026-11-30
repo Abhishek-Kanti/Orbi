@@ -272,6 +272,24 @@ class PostgresFtsBranch:
         )
 
 
+# Empirically calibrated default cosine-similarity relevance floors for PgVectorBranch.
+# - Cohere embed-english-v3.0 empirical matrix: true semantic/paraphrase matches scored 0.3707-0.5574,
+#   while unrelated/cross-topic memories scored 0.0136-0.2520 (coffee vs asthma inhaler = 0.1800).
+#   0.32 sits squarely in [0.252, 0.371] with >0.05 margin on both sides.
+# - StubEmbeddingAdapter (offline signed token hashing): relevant lexical overlap >= 0.15,
+#   unrelated pairs <= 0.10; 0.12 cleanly separates signal from noise in offline tests.
+DEFAULT_NEURAL_VECTOR_MIN_COSINE_SIMILARITY: float = 0.32
+DEFAULT_STUB_VECTOR_MIN_COSINE_SIMILARITY: float = 0.12
+
+
+def default_min_cosine_similarity_for_provider(provider: str) -> float:
+    """Return the calibrated default minimum cosine similarity for ``provider``."""
+    normalized = (provider or "").strip().lower()
+    if normalized == "stub":
+        return DEFAULT_STUB_VECTOR_MIN_COSINE_SIMILARITY
+    return DEFAULT_NEURAL_VECTOR_MIN_COSINE_SIMILARITY
+
+
 class PgVectorBranch:
     """PostgreSQL ``pgvector`` cosine similarity retrieval branch with strict space isolation.
 
@@ -279,6 +297,8 @@ class PgVectorBranch:
     - Exact ``(embedding_provider, embedding_model, embedding_config_hash, embedding_dim=1024)``
       filtering (never compares vectors across different embedding spaces).
     - ``e.content_hash = u.content_hash`` (never scores stale embeddings against mutated content).
+    - Empirically calibrated cosine-similarity relevance floor so weak/unrelated vectors never
+      leak private memories into otherwise empty queries.
     - Shared bitemporal SQL predicate parity with FTS and Temporal branches.
     - Mandatory Stage-3 pre-fusion ``BranchAuthzFilter`` tombstone + fail-closed OpenFGA gate.
     """
@@ -291,10 +311,23 @@ class PgVectorBranch:
         *,
         authz_gate: BranchAuthzFilter,
         embedding_adapter: EmbeddingPort,
+        min_cosine_similarity: float | None = None,
     ) -> None:
         self._pools = pools
         self._authz_gate = authz_gate
         self._embedding_adapter = embedding_adapter
+        resolved_min = (
+            default_min_cosine_similarity_for_provider(embedding_adapter.identity.provider)
+            if min_cosine_similarity is None
+            else float(min_cosine_similarity)
+        )
+        if resolved_min < -1.0 or resolved_min > 1.0:
+            raise ValueError("min_cosine_similarity must be between -1.0 and 1.0")
+        self._default_min_cosine_similarity = resolved_min
+
+    @property
+    def default_min_cosine_similarity(self) -> float:
+        return self._default_min_cosine_similarity
 
     def retrieve_authorized(
         self,
@@ -311,6 +344,13 @@ class PgVectorBranch:
         """Embed ``query`` outside PostgreSQL, score cosine similarity in exact space, and authorize pre-fusion."""
         if top_k < 1 or top_k > 100:
             raise ValueError("top_k must be between 1 and 100")
+        effective_min_similarity = (
+            self._default_min_cosine_similarity
+            if min_cosine_similarity is None
+            else float(min_cosine_similarity)
+        )
+        if effective_min_similarity < -1.0 or effective_min_similarity > 1.0:
+            raise ValueError("min_cosine_similarity must be between -1.0 and 1.0")
         cleaned_query = query.strip()
         if not cleaned_query:
             return BranchResult(branch_name=self.branch_name, candidates=(), reason="EMPTY_QUERY")
@@ -406,7 +446,7 @@ class PgVectorBranch:
             rows = conn.execute(sql, tuple(params)).fetchall()
             for r in rows:
                 sim = float(r["cosine_similarity"])
-                if min_cosine_similarity is not None and sim < min_cosine_similarity:
+                if sim < effective_min_similarity:
                     continue
                 mid: UUID = r["memory_unit_id"]
                 scored[mid] = sim
@@ -455,6 +495,7 @@ class PgVectorBranch:
                         "embedding_provider": identity.provider,
                         "embedding_model": identity.model,
                         "embedding_config_hash": identity.config_hash,
+                        "min_cosine_similarity": effective_min_similarity,
                     },
                 )
             )

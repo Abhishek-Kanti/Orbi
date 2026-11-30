@@ -188,7 +188,7 @@ def test_m6_3_stage3_fts_lexical_ranking_exact_identifier_and_vector_cosine(
         assert fts_coffee.candidates[0].raw_score > 0.0
         assert fts_coffee.candidates[0].metadata["backend"] == "postgres_fts"
 
-        # 3. pgvector semantic cosine similarity ranking
+        # 3. pgvector semantic cosine similarity ranking (calibrated threshold excludes unrelated OCI docs)
         vec_coffee = vec_branch.retrieve_authorized(
             query="dark roast espresso morning machine",
             auth_ctx=ctx_a,
@@ -196,11 +196,20 @@ def test_m6_3_stage3_fts_lexical_ranking_exact_identifier_and_vector_cosine(
         )
         assert not vec_coffee.failed_closed
         assert not vec_coffee.degraded
-        assert len(vec_coffee.candidates) == 3
-        assert vec_coffee.candidates[0].memory_unit_id == u_coffee.memory_unit_id
+        assert [c.memory_unit_id for c in vec_coffee.candidates] == [u_coffee.memory_unit_id]
         assert vec_coffee.candidates[0].rank == 1
-        assert vec_coffee.candidates[0].raw_score > vec_coffee.candidates[1].raw_score
         assert vec_coffee.candidates[0].metadata["embedding_config_hash"] == stub.identity.config_hash
+
+        # Explicit unfiltered floor (-1.0) still ranks all 3 indexed units in descending cosine order
+        vec_coffee_all = vec_branch.retrieve_authorized(
+            query="dark roast espresso morning machine",
+            auth_ctx=ctx_a,
+            top_k=3,
+            min_cosine_similarity=-1.0,
+        )
+        assert len(vec_coffee_all.candidates) == 3
+        assert vec_coffee_all.candidates[0].memory_unit_id == u_coffee.memory_unit_id
+        assert vec_coffee_all.candidates[0].raw_score > vec_coffee_all.candidates[1].raw_score
 
         # 4. Graceful degradation when query embedding fails (degraded=True, failed_closed=False)
         degraded_vec = PgVectorBranch(

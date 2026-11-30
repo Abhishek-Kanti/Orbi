@@ -139,6 +139,8 @@ class TokenUsage:
     completion_tokens: int = 0
     total_tokens: int = 0
     estimated_cost_usd: float = 0.0
+    cached_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -194,7 +196,8 @@ class TaskBudget:
     """Hard per-task execution guardrails enforced across LangGraph turns."""
 
     max_steps: int = 8
-    max_tokens: int = 16000
+    max_tokens: int = 28000
+    max_tokens_per_call: int | None = None
     max_execution_seconds: float = 120.0
     max_spend_usd: float = 0.0
     max_safe_tool_retries: int = 2
@@ -205,6 +208,8 @@ class TaskBudget:
             raise ValueError("max_steps must be >= 1")
         if self.max_tokens < 1:
             raise ValueError("max_tokens must be >= 1")
+        if self.max_tokens_per_call is not None and self.max_tokens_per_call < 1:
+            raise ValueError("max_tokens_per_call must be >= 1 when set")
         if self.max_execution_seconds <= 0:
             raise ValueError("max_execution_seconds must be > 0")
         if self.max_spend_usd < 0:
@@ -225,6 +230,9 @@ class TaskBudget:
         return {
             "max_steps": int(self.max_steps),
             "max_tokens": int(self.max_tokens),
+            "max_tokens_per_call": (
+                int(self.max_tokens_per_call) if self.max_tokens_per_call is not None else None
+            ),
             "max_execution_seconds": float(self.max_execution_seconds),
             "max_spend_usd": float(self.max_spend_usd),
             "max_safe_tool_retries": int(self.max_safe_tool_retries),
@@ -234,9 +242,11 @@ class TaskBudget:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TaskBudget:
         """Deserialize budget constraints from checkpoint state."""
+        raw_per_call = data.get("max_tokens_per_call")
         return cls(
             max_steps=int(data["max_steps"]),
             max_tokens=int(data["max_tokens"]),
+            max_tokens_per_call=int(raw_per_call) if raw_per_call is not None else None,
             max_execution_seconds=float(data["max_execution_seconds"]),
             max_spend_usd=float(data["max_spend_usd"]),
             max_safe_tool_retries=int(data.get("max_safe_tool_retries", 2)),
@@ -259,17 +269,25 @@ class BudgetUsage:
     total_tokens: int = 0
     estimated_spend_usd: float = 0.0
     elapsed_seconds: float = 0.0
+    cached_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize usage counters into JSON-safe dictionary."""
-        return {
+        out: dict[str, Any] = {
             "steps_used": int(self.steps_used),
+            "llm_calls": int(self.steps_used),
             "prompt_tokens": int(self.prompt_tokens),
             "completion_tokens": int(self.completion_tokens),
             "total_tokens": int(self.total_tokens),
             "estimated_spend_usd": float(self.estimated_spend_usd),
             "elapsed_seconds": float(self.elapsed_seconds),
         }
+        if self.cached_input_tokens is not None:
+            out["cached_input_tokens"] = int(self.cached_input_tokens)
+        if self.reasoning_tokens is not None:
+            out["reasoning_tokens"] = int(self.reasoning_tokens)
+        return out
 
 
 @dataclass(frozen=True)

@@ -54,7 +54,7 @@ class AgentDefinition(BaseModel):
     status: AgentStatus = AgentStatus.ACTIVE
     model_profile: str = "default"
     max_steps_per_turn: int = Field(default=8, ge=1)
-    max_tokens_per_turn: int = Field(default=16000, ge=1)
+    max_tokens_per_turn: int = Field(default=28000, ge=1)
     configured_tool_ids: tuple[str, ...] = ()
     configured_skill_ids: tuple[str, ...] = ()
     capabilities: tuple[str, ...] = ()

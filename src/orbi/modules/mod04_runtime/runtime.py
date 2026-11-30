@@ -55,6 +55,8 @@ _LOGGER = logging.getLogger("orbi.mod04_runtime")
 
 
 def _extract_usage(state: Mapping[str, Any], elapsed_seconds: float) -> BudgetUsage:
+    raw_cached = state.get("cached_input_tokens_used")
+    raw_reasoning = state.get("reasoning_tokens_used")
     return BudgetUsage(
         steps_used=int(state.get("steps_used") or 0),
         prompt_tokens=int(state.get("prompt_tokens_used") or 0),
@@ -62,6 +64,8 @@ def _extract_usage(state: Mapping[str, Any], elapsed_seconds: float) -> BudgetUs
         total_tokens=int(state.get("total_tokens_used") or 0),
         estimated_spend_usd=float(state.get("estimated_spend_usd") or 0.0),
         elapsed_seconds=float(state.get("elapsed_execution_seconds") or elapsed_seconds),
+        cached_input_tokens=int(raw_cached) if raw_cached is not None else None,
+        reasoning_tokens=int(raw_reasoning) if raw_reasoning is not None else None,
     )
 
 
@@ -261,6 +265,24 @@ class AgentRuntime:
             else:
                 event_name = "agent.turn.failed"
                 lvl = logging.ERROR
+            turn_log_meta: dict[str, Any] = {
+                "agent_id": task.agent_id,
+                "worker_id": claimed.worker_id,
+                "claim_epoch": claimed.claim_epoch,
+                "status": outcome.status.value,
+                "steps_used": outcome.usage.steps_used,
+                "llm_calls": outcome.usage.steps_used,
+                "prompt_tokens": outcome.usage.prompt_tokens,
+                "completion_tokens": outcome.usage.completion_tokens,
+                "total_tokens": outcome.usage.total_tokens,
+                "cumulative_task_tokens": outcome.usage.total_tokens,
+                "error_code": outcome.error_code,
+                "resumed_from_checkpoint": outcome.resumed_from_checkpoint,
+            }
+            if outcome.usage.cached_input_tokens is not None:
+                turn_log_meta["cached_input_tokens"] = outcome.usage.cached_input_tokens
+            if outcome.usage.reasoning_tokens is not None:
+                turn_log_meta["reasoning_tokens"] = outcome.usage.reasoning_tokens
             log_event(
                 _LOGGER,
                 lvl,
@@ -271,16 +293,7 @@ class AgentRuntime:
                 trace_id=task.trace_id,
                 correlation_id=corr_id,
                 duration_ms=duration_ms,
-                metadata={
-                    "agent_id": task.agent_id,
-                    "worker_id": claimed.worker_id,
-                    "claim_epoch": claimed.claim_epoch,
-                    "status": outcome.status.value,
-                    "steps_used": outcome.usage.steps_used,
-                    "total_tokens": outcome.usage.total_tokens,
-                    "error_code": outcome.error_code,
-                    "resumed_from_checkpoint": outcome.resumed_from_checkpoint,
-                },
+                metadata=turn_log_meta,
             )
             return outcome
 
@@ -702,9 +715,16 @@ class AgentRuntime:
         raw = dict(task.input_payload.get("budget") or {})
         default_steps = min(agent.max_steps_per_turn, self._settings.default_max_steps_per_task)
         default_tokens = min(agent.max_tokens_per_turn, self._settings.default_max_tokens_per_task)
+        resolved_max_tokens = int(raw.get("max_tokens", default_tokens))
+        if "max_tokens_per_call" in raw:
+            raw_per_call = raw.get("max_tokens_per_call")
+            resolved_max_tokens_per_call = int(raw_per_call) if raw_per_call is not None else None
+        else:
+            resolved_max_tokens_per_call = self._settings.default_max_tokens_per_call
         return TaskBudget(
             max_steps=int(raw.get("max_steps", default_steps)),
-            max_tokens=int(raw.get("max_tokens", default_tokens)),
+            max_tokens=resolved_max_tokens,
+            max_tokens_per_call=resolved_max_tokens_per_call,
             max_execution_seconds=float(
                 raw.get("max_execution_seconds", self._settings.default_max_execution_seconds)
             ),
@@ -828,6 +848,8 @@ class AgentRuntime:
             "prompt_tokens_used": 0,
             "completion_tokens_used": 0,
             "total_tokens_used": 0,
+            "cached_input_tokens_used": None,
+            "reasoning_tokens_used": None,
             "estimated_spend_usd": 0.0,
             "prior_elapsed_seconds": 0.0,
             "elapsed_execution_seconds": 0.0,

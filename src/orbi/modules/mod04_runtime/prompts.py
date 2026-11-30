@@ -230,6 +230,9 @@ def build_memory_guidance_section(
                 "memories were found; DEGRADED means partial retrieval due to a degraded branch; "
                 "AUTHZ_UNAVAILABLE or AUTHZ_DENIED means authorization failed closed—never claim "
                 "that no memories exist when authorization failed.",
+                "- Avoid redundant repeated memory.search calls for the same topic: once a "
+                "search returns EMPTY or a filter-only listing already shows active memories, "
+                "answer directly instead of issuing follow-up searches.",
             ]
         )
     if has_memory_remember:

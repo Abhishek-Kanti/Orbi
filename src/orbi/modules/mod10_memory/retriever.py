@@ -118,12 +118,18 @@ class HybridMemoryRetriever:
         branch_top_k: int = 20,
         final_limit: int = 8,
         reranker_timeout_seconds: float | None = 2.0,
+        vector_min_cosine_similarity: float | None = None,
     ) -> HybridMemoryRetriever:
         """Build a standard 4-branch PostgreSQL + pgvector + Graph + Temporal hybrid retriever."""
         gate = store.authz_gate
         fts = PostgresFtsBranch(pools, authz_gate=gate)
         vec = (
-            PgVectorBranch(pools, authz_gate=gate, embedding_adapter=embedding_adapter)
+            PgVectorBranch(
+                pools,
+                authz_gate=gate,
+                embedding_adapter=embedding_adapter,
+                min_cosine_similarity=vector_min_cosine_similarity,
+            )
             if embedding_adapter is not None
             else None
         )

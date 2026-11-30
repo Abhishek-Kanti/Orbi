@@ -605,6 +605,172 @@ def _extract_token_usage(
     return p_tok, c_tok, (p_tok + c_tok)
 
 
+def _extract_token_usage_details(
+    ai_message: AIMessage,
+    resp_meta: Mapping[str, Any],
+) -> tuple[int | None, int | None]:
+    """Extract optional provider-reported ``(cached_input_tokens, reasoning_tokens)``."""
+    cached_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+    usage_meta = getattr(ai_message, "usage_metadata", None)
+    if isinstance(usage_meta, Mapping):
+        in_details = usage_meta.get("input_token_details")
+        if isinstance(in_details, Mapping):
+            for key in ("cache_read", "cached_tokens"):
+                if in_details.get(key) is not None:
+                    cached_tokens = int(in_details[key])
+                    break
+        if cached_tokens is None and usage_meta.get("cached_tokens") is not None:
+            cached_tokens = int(usage_meta["cached_tokens"])
+
+        out_details = usage_meta.get("output_token_details")
+        if isinstance(out_details, Mapping):
+            for key in ("reasoning", "reasoning_tokens"):
+                if out_details.get(key) is not None:
+                    reasoning_tokens = int(out_details[key])
+                    break
+        if reasoning_tokens is None and usage_meta.get("reasoning_tokens") is not None:
+            reasoning_tokens = int(usage_meta["reasoning_tokens"])
+
+    for container in (
+        resp_meta.get("token_count"),
+        resp_meta.get("usage_metadata"),
+        (
+            resp_meta.get("meta").get("tokens")
+            if isinstance(resp_meta.get("meta"), Mapping)
+            else None
+        ),
+    ):
+        if not isinstance(container, Mapping):
+            continue
+        if cached_tokens is None:
+            for key in ("cached_tokens", "cached_content_token_count", "cache_read_input_tokens"):
+                if container.get(key) is not None:
+                    cached_tokens = int(container[key])
+                    break
+        if reasoning_tokens is None:
+            for key in ("reasoning_tokens", "thoughts_token_count"):
+                if container.get(key) is not None:
+                    reasoning_tokens = int(container[key])
+                    break
+
+    return cached_tokens, reasoning_tokens
+
+
+def _estimate_message_tokens(msg: ModelMessage) -> int:
+    total = _estimate_fallback_tokens(msg.content)
+    if msg.tool_calls:
+        try:
+            tc_json = json.dumps(
+                [tc.to_dict() for tc in msg.tool_calls],
+                separators=(",", ":"),
+                sort_keys=True,
+                default=str,
+            )
+            total += _estimate_fallback_tokens(tc_json)
+        except Exception:
+            pass
+    return total
+
+
+def _estimate_request_token_breakdown(
+    request: ModelGenerateRequest,
+    tool_decls: Sequence[Mapping[str, Any]],
+) -> dict[str, int]:
+    """Compute lightweight, strictly redacted integer token estimates per prompt component.
+
+    Never records or returns prompt text, memory text, tool arguments, or secrets.
+    """
+    system_tokens = sum(
+        _estimate_fallback_tokens(m.content)
+        for m in request.messages
+        if m.role == ModelRole.SYSTEM
+    )
+    tool_schema_tokens = 0
+    if tool_decls:
+        try:
+            schema_json = json.dumps(
+                list(tool_decls),
+                separators=(",", ":"),
+                sort_keys=True,
+                default=str,
+            )
+            tool_schema_tokens = _estimate_fallback_tokens(schema_json)
+        except Exception:
+            tool_schema_tokens = 0
+
+    raw_start_idx = request.metadata.get("turn_history_start_index")
+    if isinstance(raw_start_idx, int) and raw_start_idx >= 1:
+        history_end = min(raw_start_idx, len(request.messages))
+    else:
+        history_end = 1
+
+    conv_context_tokens = sum(
+        _estimate_message_tokens(m)
+        for m in request.messages[1:history_end]
+        if m.role != ModelRole.SYSTEM
+    )
+    tool_result_tokens = sum(
+        _estimate_fallback_tokens(m.content)
+        for m in request.messages[history_end:]
+        if m.role == ModelRole.TOOL
+    )
+    return {
+        "estimated_system_prompt_tokens": int(system_tokens),
+        "estimated_tool_schema_tokens": int(tool_schema_tokens),
+        "estimated_conversation_context_tokens": int(conv_context_tokens),
+        "estimated_tool_result_tokens": int(tool_result_tokens),
+    }
+
+
+def _build_completed_request_metadata(
+    *,
+    provider: str,
+    model_name: str,
+    usage: TokenUsage,
+    tool_call_count: int,
+    finish_reason: str,
+    retry_count: int,
+    timeout_seconds: float | None,
+    request: ModelGenerateRequest,
+    tool_decls: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Assemble strictly redacted ``model.request.completed`` operational log metadata."""
+    breakdown = _estimate_request_token_breakdown(request, tool_decls)
+    raw_prior = request.metadata.get("prior_cumulative_task_tokens")
+    cumulative_task_tokens = (
+        int(raw_prior) + int(usage.total_tokens)
+        if isinstance(raw_prior, int) and raw_prior >= 0
+        else int(usage.total_tokens)
+    )
+    meta: dict[str, Any] = {
+        "provider": provider,
+        "model_name": model_name,
+        "prompt_tokens": int(usage.prompt_tokens),
+        "completion_tokens": int(usage.completion_tokens),
+        "total_tokens": int(usage.total_tokens),
+        "cumulative_task_tokens": cumulative_task_tokens,
+        "tool_call_count": int(tool_call_count),
+        "finish_reason": finish_reason,
+        "retry_count": int(retry_count),
+        "timeout_seconds": timeout_seconds,
+        **breakdown,
+    }
+    if usage.cached_input_tokens is not None:
+        meta["cached_input_tokens"] = int(usage.cached_input_tokens)
+    if usage.reasoning_tokens is not None:
+        meta["reasoning_tokens"] = int(usage.reasoning_tokens)
+    raw_call_index = request.metadata.get("llm_call_index")
+    if isinstance(raw_call_index, int) and raw_call_index >= 1:
+        meta["llm_call_index"] = raw_call_index
+    if request.metadata.get("prompt_version") is not None:
+        meta["prompt_version"] = request.metadata.get("prompt_version")
+    if request.metadata.get("prompt_content_hash") is not None:
+        meta["prompt_content_hash"] = request.metadata.get("prompt_content_hash")
+    return meta
+
+
 StubResponseItem = (
     ModelGenerateResponse | Callable[[ModelGenerateRequest], ModelGenerateResponse]
 )
@@ -694,21 +860,18 @@ class StubModelAdapter:
                 finish_reason=resp.finish_reason,
                 clarification_request=resp.clarification_request,
             )
-        stub_meta: dict[str, Any] = {
-            "provider": self._provider_name,
-            "model_name": self._model_name,
-            "prompt_tokens": resp.usage.prompt_tokens,
-            "completion_tokens": resp.usage.completion_tokens,
-            "total_tokens": resp.usage.total_tokens,
-            "tool_call_count": len(resp.tool_calls),
-            "finish_reason": resp.finish_reason,
-            "retry_count": 0,
-            "timeout_seconds": None,
-        }
-        if request.metadata.get("prompt_version") is not None:
-            stub_meta["prompt_version"] = request.metadata.get("prompt_version")
-        if request.metadata.get("prompt_content_hash") is not None:
-            stub_meta["prompt_content_hash"] = request.metadata.get("prompt_content_hash")
+        tool_decls, _ = _build_provider_tool_definitions(request.authorized_tools)
+        stub_meta = _build_completed_request_metadata(
+            provider=self._provider_name,
+            model_name=self._model_name,
+            usage=resp.usage,
+            tool_call_count=len(resp.tool_calls),
+            finish_reason=resp.finish_reason,
+            retry_count=0,
+            timeout_seconds=None,
+            request=request,
+            tool_decls=tool_decls,
+        )
         log_event(
             _LOGGER,
             logging.INFO,
@@ -924,11 +1087,24 @@ class LangChainChatModelAdapter:
         }
 
         runnable: Any = self._chat_model
-        if tool_decls:
-            if self._provider_name == "cohere" and _is_cohere_chat_model(self._chat_model):
-                runnable = self._chat_model.bind(tools=_build_cohere_v2_tools(request.authorized_tools))
-            else:
-                runnable = self._chat_model.bind_tools(tool_decls)
+        if self._provider_name == "cohere" and _is_cohere_chat_model(self._chat_model):
+            cohere_bind_kwargs: dict[str, Any] = {}
+            if tool_decls:
+                cohere_bind_kwargs["tools"] = _build_cohere_v2_tools(request.authorized_tools)
+            if request.model_profile == "memory_extraction":
+                # Disable native reasoning tokens for deterministic JSON memory extraction
+                # and forward the configured output ceiling so Cohere models do not burn
+                # the extraction budget on hidden thinking blocks.
+                from cohere.types import Thinking
+
+                cohere_bind_kwargs["thinking"] = Thinking(type="disabled")
+                raw_max_out = request.metadata.get("max_output_tokens")
+                if isinstance(raw_max_out, int) and raw_max_out > 0:
+                    cohere_bind_kwargs["max_tokens"] = raw_max_out
+            if cohere_bind_kwargs:
+                runnable = self._chat_model.bind(**cohere_bind_kwargs)
+        elif tool_decls:
+            runnable = self._chat_model.bind_tools(tool_decls)
 
         ai_message, retries_used = self._invoke_with_retries(
             runnable=runnable,
@@ -943,17 +1119,16 @@ class LangChainChatModelAdapter:
             prompt_tokens = sum(_estimate_fallback_tokens(m.content) for m in request.messages)
             completion_tokens = _estimate_fallback_tokens(content_text)
             total_tokens = prompt_tokens + completion_tokens
+            fallback_usage = TokenUsage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                estimated_cost_usd=self._cost_model.estimate(prompt_tokens, completion_tokens),
+            )
             resp = ModelGenerateResponse(
                 content=content_text,
                 tool_calls=(),
-                usage=TokenUsage(
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=total_tokens,
-                    estimated_cost_usd=self._cost_model.estimate(
-                        prompt_tokens, completion_tokens
-                    ),
-                ),
+                usage=fallback_usage,
                 provider=self._provider_name,
                 model_name=self._model_name,
             )
@@ -966,17 +1141,17 @@ class LangChainChatModelAdapter:
                 task_id=task_id,
                 correlation_id=corr_id,
                 duration_ms=(time.monotonic() - started) * 1000.0,
-                metadata={
-                    "provider": self._provider_name,
-                    "model_name": self._model_name,
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": total_tokens,
-                    "tool_call_count": 0,
-                    "finish_reason": resp.finish_reason,
-                    "retry_count": retries_used,
-                    "timeout_seconds": self._timeout_seconds,
-                },
+                metadata=_build_completed_request_metadata(
+                    provider=self._provider_name,
+                    model_name=self._model_name,
+                    usage=fallback_usage,
+                    tool_call_count=0,
+                    finish_reason=resp.finish_reason,
+                    retry_count=retries_used,
+                    timeout_seconds=self._timeout_seconds,
+                    request=request,
+                    tool_decls=tool_decls,
+                ),
             )
             return resp
 
@@ -1067,7 +1242,18 @@ class LangChainChatModelAdapter:
             prompt_tokens, completion_tokens, total_tokens = _extract_token_usage(
                 ai_message, resp_meta, request.messages, content_text
             )
+            cached_input_tokens, reasoning_tokens = _extract_token_usage_details(
+                ai_message, resp_meta
+            )
             est_cost = self._cost_model.estimate(prompt_tokens, completion_tokens)
+            usage = TokenUsage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                estimated_cost_usd=est_cost,
+                cached_input_tokens=cached_input_tokens,
+                reasoning_tokens=reasoning_tokens,
+            )
         except ModelAdapterError as exc:
             log_event(
                 _LOGGER,
@@ -1090,21 +1276,17 @@ class LangChainChatModelAdapter:
             )
             raise
 
-        completed_meta: dict[str, Any] = {
-            "provider": self._provider_name,
-            "model_name": self._model_name,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-            "tool_call_count": len(normalized_calls),
-            "finish_reason": finish_reason,
-            "retry_count": retries_used,
-            "timeout_seconds": self._timeout_seconds,
-        }
-        if request.metadata.get("prompt_version") is not None:
-            completed_meta["prompt_version"] = request.metadata.get("prompt_version")
-        if request.metadata.get("prompt_content_hash") is not None:
-            completed_meta["prompt_content_hash"] = request.metadata.get("prompt_content_hash")
+        completed_meta = _build_completed_request_metadata(
+            provider=self._provider_name,
+            model_name=self._model_name,
+            usage=usage,
+            tool_call_count=len(normalized_calls),
+            finish_reason=finish_reason,
+            retry_count=retries_used,
+            timeout_seconds=self._timeout_seconds,
+            request=request,
+            tool_decls=tool_decls,
+        )
         log_event(
             _LOGGER,
             logging.INFO,
@@ -1119,12 +1301,7 @@ class LangChainChatModelAdapter:
         return ModelGenerateResponse(
             content=content_text,
             tool_calls=tuple(normalized_calls),
-            usage=TokenUsage(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
-                estimated_cost_usd=est_cost,
-            ),
+            usage=usage,
             provider=self._provider_name,
             model_name=self._model_name,
             finish_reason=finish_reason,

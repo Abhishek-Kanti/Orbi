@@ -229,6 +229,7 @@ class OrbiRuntimeContainer:
                     self.pools,
                     store=self.memory_store,
                     embedding_adapter=self.embedding_adapter,
+                    vector_min_cosine_similarity=self.settings.memory_vector_min_cosine_similarity,
                 )
 
             self.binding_repo = ChannelBindingRepository(self.pools)

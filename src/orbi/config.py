@@ -151,6 +151,15 @@ class OrbiSettings(BaseSettings):
         le=5,
         description="Bounded retries for transient embedding provider errors.",
     )
+    memory_vector_min_cosine_similarity: float | None = Field(
+        default=None,
+        ge=-1.0,
+        le=1.0,
+        description=(
+            "Optional override for PgVectorBranch minimum cosine similarity relevance floor. "
+            "When None, uses the provider-calibrated default (0.32 for neural embeddings, 0.12 for stub)."
+        ),
+    )
 
     # M6.4: Agent Runtime Memory Integration & Bounded Memory Context
     memory_tools_enabled: bool = Field(
@@ -280,9 +289,9 @@ class OrbiSettings(BaseSettings):
         description="Hard maximum character length of temporary pre-scrubbed extraction snapshots.",
     )
     memory_extraction_max_output_tokens: int = Field(
-        default=800,
+        default=1600,
         ge=128,
-        le=2048,
+        le=4096,
         description="Maximum output token budget for a single model extraction call.",
     )
     memory_extraction_timeout_seconds: float = Field(
@@ -364,9 +373,14 @@ class OrbiSettings(BaseSettings):
         description="Default maximum model reasoning steps per task when unset on agent/task.",
     )
     default_max_tokens_per_task: int = Field(
-        default=16000,
+        default=28000,
         ge=1,
         description="Default cumulative token limit per task when unset on agent/task.",
+    )
+    default_max_tokens_per_call: int = Field(
+        default=12000,
+        ge=256,
+        description="Default single-model-call token ceiling per task to bound oversized prompts/outputs.",
     )
     default_max_execution_seconds: float = Field(
         default=120.0,

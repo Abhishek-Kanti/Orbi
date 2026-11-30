@@ -414,6 +414,7 @@ def bootstrap_initial_owner(
                     pools,
                     store=mem_store,
                     embedding_adapter=emb_adapter,
+                    vector_min_cosine_similarity=settings.memory_vector_min_cosine_similarity,
                 )
             if curation_enabled and effective_resolution_engine is None:
                 effective_resolution_engine = MemoryResolutionEngine(

@@ -1781,12 +1781,12 @@ class MemoryResolutionEngine:
                     conn=conn,
                 )
 
-    def _enqueue_reconciliation_failure_notice(
+    def _enqueue_reconciliation_notice(
         self,
         *,
         task_manager: TaskManager,
         task_id: UUID,
-        event_id: UUID,
+        dedupe_key: str,
         source_interaction_id: UUID | None,
         notice_kind: str,
         notice_text: str,
@@ -1796,7 +1796,7 @@ class MemoryResolutionEngine:
             task_manager.enqueue_async_user_notice(
                 task_id=task_id,
                 notice_text=notice_text,
-                dedupe_key=f"memory-clarification-failed:{event_id}",
+                dedupe_key=dedupe_key,
                 notice_kind=notice_kind,
                 source_interaction_id=source_interaction_id,
                 actor="system:memory_clarification_reconciler",
@@ -1808,17 +1808,38 @@ class MemoryResolutionEngine:
                 _LOGGER,
                 logging.WARNING,
                 "memory.clarification.notice_enqueue_failed",
-                f"Failed to enqueue async failure notice ({type(exc).__name__})",
+                f"Failed to enqueue async notice ({type(exc).__name__})",
                 module="MOD-10",
                 task_id=task_id,
                 correlation_id=correlation_id,
                 metadata={
-                    "event_id": str(event_id),
+                    "dedupe_key": dedupe_key,
                     "notice_kind": notice_kind,
                     "error_type": type(exc).__name__,
                 },
             )
             return False
+
+    def _enqueue_reconciliation_failure_notice(
+        self,
+        *,
+        task_manager: TaskManager,
+        task_id: UUID,
+        event_id: UUID,
+        source_interaction_id: UUID | None,
+        notice_kind: str,
+        notice_text: str,
+        correlation_id: UUID,
+    ) -> bool:
+        return self._enqueue_reconciliation_notice(
+            task_manager=task_manager,
+            task_id=task_id,
+            dedupe_key=f"memory-clarification-failed:{event_id}",
+            source_interaction_id=source_interaction_id,
+            notice_kind=notice_kind,
+            notice_text=notice_text,
+            correlation_id=correlation_id,
+        )
 
     def reconcile_pending_clarification_decisions(
         self,
@@ -1932,6 +1953,30 @@ class MemoryResolutionEngine:
                     worker_id=worker_id,
                 )
                 applied += 1
+
+                # Verification-gated completion notice: strictly emit ONLY after zero-retrievability
+                # verification passes and DeletionRequestRecord reaches COMPLETED (never before).
+                if (
+                    action == ClarificationDecisionAction.CONFIRM_DELETION
+                    and not decision_result.idempotent_replay
+                    and decision_result.deletion_request is not None
+                    and decision_result.deletion_request.status == DeletionState.COMPLETED
+                ):
+                    if self._enqueue_reconciliation_notice(
+                        task_manager=task_manager,
+                        task_id=event.task_id,
+                        dedupe_key=(
+                            f"memory-deletion-completed:"
+                            f"{decision_result.deletion_request.deletion_request_id}"
+                        ),
+                        source_interaction_id=event.interaction_id,
+                        notice_kind="MEMORY_DELETION_COMPLETED",
+                        notice_text=(
+                            "Memory permanently deleted and verified removed from retrieval."
+                        ),
+                        correlation_id=corr_id,
+                    ):
+                        notices_sent += 1
 
                 # Honest failure notice if a late tap hit an already-expired or deletion-invalidated candidate.
                 if (

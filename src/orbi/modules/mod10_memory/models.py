@@ -705,7 +705,7 @@ class ExtractionLimits:
     """Strict hard limits enforced by Stage 2 extractors (input, output, timeout, candidates)."""
 
     max_input_chars: int = 4000
-    max_output_tokens: int = 800
+    max_output_tokens: int = 1600
     max_output_chars: int = 16000
     timeout_seconds: float = 15.0
     max_candidates_per_turn: int = 5
@@ -718,8 +718,8 @@ class ExtractionLimits:
     def __post_init__(self) -> None:
         if not (64 <= self.max_input_chars <= 4000):
             raise ValueError("max_input_chars must be between 64 and 4000")
-        if not (128 <= self.max_output_tokens <= 2048):
-            raise ValueError("max_output_tokens must be between 128 and 2048")
+        if not (128 <= self.max_output_tokens <= 4096):
+            raise ValueError("max_output_tokens must be between 128 and 4096")
         if not (512 <= self.max_output_chars <= 64000):
             raise ValueError("max_output_chars must be between 512 and 64000")
         if not (0.0 < self.timeout_seconds <= 60.0):

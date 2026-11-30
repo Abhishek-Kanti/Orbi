@@ -443,7 +443,7 @@ def test_m6_5_stage1_settings_defaults_and_invariants() -> None:
     assert settings.memory_extraction_auto_supersede is False
     assert settings.memory_extraction_max_input_chars == 4000
     assert settings.memory_extraction_max_snapshot_chars == 4000
-    assert settings.memory_extraction_max_output_tokens == 800
+    assert settings.memory_extraction_max_output_tokens == 1600
     assert settings.memory_extraction_timeout_seconds == 15.0
     assert settings.memory_extraction_max_candidates_per_turn == 5
     assert settings.memory_extraction_max_attempts == 3

@@ -345,6 +345,8 @@ class AgentRuntimeState(TypedDict, total=False):
     prompt_tokens_used: int
     completion_tokens_used: int
     total_tokens_used: int
+    cached_input_tokens_used: int | None
+    reasoning_tokens_used: int | None
     estimated_spend_usd: float
     prior_elapsed_seconds: float
     elapsed_execution_seconds: float
@@ -705,6 +707,9 @@ def build_agent_state_graph(
                 "agent_id": state["agent_id"],
                 "prompt_version": state.get("prompt_version"),
                 "prompt_content_hash": state.get("prompt_content_hash"),
+                "llm_call_index": steps_used + 1,
+                "prior_cumulative_task_tokens": total_used,
+                "turn_history_start_index": int(state.get("turn_history_start_index") or 1),
             },
         )
         try:
@@ -724,6 +729,20 @@ def build_agent_state_graph(
         new_prompt = prompt_used + response.usage.prompt_tokens
         new_completion = completion_used + response.usage.completion_tokens
         new_total = total_used + response.usage.total_tokens
+        prev_cached = state.get("cached_input_tokens_used")
+        if response.usage.cached_input_tokens is not None:
+            new_cached: int | None = int(prev_cached or 0) + int(
+                response.usage.cached_input_tokens
+            )
+        else:
+            new_cached = int(prev_cached) if prev_cached is not None else None
+        prev_reasoning = state.get("reasoning_tokens_used")
+        if response.usage.reasoning_tokens is not None:
+            new_reasoning: int | None = int(prev_reasoning or 0) + int(
+                response.usage.reasoning_tokens
+            )
+        else:
+            new_reasoning = int(prev_reasoning) if prev_reasoning is not None else None
         new_spend = round(spend_used + response.usage.estimated_cost_usd, 8)
         new_elapsed = _compute_elapsed(state, cfg)
 
@@ -732,6 +751,8 @@ def build_agent_state_graph(
             "prompt_tokens_used": new_prompt,
             "completion_tokens_used": new_completion,
             "total_tokens_used": new_total,
+            "cached_input_tokens_used": new_cached,
+            "reasoning_tokens_used": new_reasoning,
             "estimated_spend_usd": new_spend,
             "elapsed_execution_seconds": new_elapsed,
             "active_model_provider": response.provider or active_adapter.provider_name,
@@ -739,6 +760,19 @@ def build_agent_state_graph(
             "steps_executed": steps_executed,
         }
 
+        if (
+            budget.max_tokens_per_call is not None
+            and response.usage.total_tokens > budget.max_tokens_per_call
+        ):
+            return {
+                **base_updates,
+                "halt_reason": "BUDGET_EXCEEDED_CALL_TOKENS",
+                "halt_message": (
+                    f"Single model call exceeded per-call token budget "
+                    f"({response.usage.total_tokens}/{budget.max_tokens_per_call})"
+                ),
+                "next_route": "stop",
+            }
         if new_total > budget.max_tokens:
             return {
                 **base_updates,

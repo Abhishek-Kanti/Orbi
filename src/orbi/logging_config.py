@@ -387,13 +387,21 @@ def _format_pretty_event_summary(
     if event == "model.request.completed":
         parts = [
             f"{meta.get('provider')}/{meta.get('model_name')}",
-            f"finish={meta.get('finish_reason')}",
         ]
+        if meta.get("llm_call_index") is not None:
+            parts.append(f"call=#{meta.get('llm_call_index')}")
+        parts.append(f"finish={meta.get('finish_reason')}")
         if meta.get("tool_call_count"):
             parts.append(f"tool_calls={meta.get('tool_call_count')}")
         parts.append(
             f"tokens={meta.get('total_tokens')} ({meta.get('prompt_tokens')}in/{meta.get('completion_tokens')}out)"
         )
+        if meta.get("cached_input_tokens") is not None:
+            parts.append(f"cached={meta.get('cached_input_tokens')}")
+        if meta.get("reasoning_tokens") is not None:
+            parts.append(f"reasoning={meta.get('reasoning_tokens')}")
+        if meta.get("cumulative_task_tokens") is not None and meta.get("llm_call_index"):
+            parts.append(f"cum={meta.get('cumulative_task_tokens')}")
         return "LLM response", " ".join(parts)
 
     if event == "gateway.tool.executed":
@@ -427,6 +435,17 @@ def _format_pretty_event_summary(
             else "Turn finished"
         )
         return label, " ".join(p for p in parts if p)
+
+    if event == "memory.deletion.completed":
+        req_id = str(meta.get("deletion_request_id") or "")[:8]
+        parts = [
+            f"req={req_id}",
+            f"outcome={meta.get('outcome')}",
+            f"units={meta.get('target_count')}",
+        ]
+        if meta.get("lineage_predecessor_count"):
+            parts.append(f"predecessors={meta.get('lineage_predecessor_count')}")
+        return "Memory deleted & verified", " ".join(parts)
 
     if event == "delivery.sent":
         parts = [
@@ -508,7 +527,15 @@ class HumanReadableConsoleFormatter(logging.Formatter):
         else:
             lvl_color = (
                 self._GREEN
-                if orbi_event in ("gateway.tool.executed", "gateway.verification_probe.executed", "delivery.sent", "agent.turn.completed", "app.started")
+                if orbi_event
+                in (
+                    "gateway.tool.executed",
+                    "gateway.verification_probe.executed",
+                    "delivery.sent",
+                    "agent.turn.completed",
+                    "app.started",
+                    "memory.deletion.completed",
+                )
                 else self._MAGENTA
                 if orbi_event in ("model.request.completed", "agent.turn.suspended")
                 else self._CYAN
