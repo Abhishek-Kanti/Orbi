@@ -18,6 +18,18 @@ from orbi.logging_config import log_event
 from orbi.modules.mod09_authz import AuthorizationService, OpenFGAError, TupleKey, format_ref
 from orbi.modules.mod10_memory.authz_gate import BranchAuthzFilter
 from orbi.modules.mod10_memory.bitemporal import build_bitemporal_sql_predicate
+from orbi.modules.mod10_memory.graph_authz import authorize_and_reconstruct_graph
+from orbi.modules.mod10_memory.graph_pg import (
+    PostgresAuthoritativeGraphFactStore,
+    PostgresKnowledgeGraphQueryAdapter,
+)
+from orbi.modules.mod10_memory.ports import (
+    AuthoritativeGraphFactStore,
+    GraphTraversalQuery,
+    KnowledgeGraphQueryPort,
+    MAX_BOUNDED_GRAPH_HOPS,
+    MemoryRetrievalPort,
+)
 from orbi.modules.mod10_memory.embeddings import (
     EmbeddingPort,
     EmbeddingSpaceIdentity,
@@ -239,6 +251,8 @@ class MemoryFoundationStore:
         audit_service: AuditService,
         visibility_policy: MemoryVisibilityPolicy | None = None,
         embedding_adapter: EmbeddingPort | None = None,
+        graph_fact_store: AuthoritativeGraphFactStore | None = None,
+        graph_query_port: KnowledgeGraphQueryPort | None = None,
     ) -> None:
         self._pools = pools
         self._authz_service = authz_service
@@ -246,6 +260,12 @@ class MemoryFoundationStore:
         self._visibility_policy = visibility_policy or MemoryVisibilityPolicy()
         self._authz_gate = BranchAuthzFilter(pools, authz_service=authz_service)
         self._embedding_adapter = embedding_adapter
+        self._graph_fact_store: AuthoritativeGraphFactStore = (
+            graph_fact_store or PostgresAuthoritativeGraphFactStore(pools)
+        )
+        self._graph_query_port: KnowledgeGraphQueryPort = (
+            graph_query_port or PostgresKnowledgeGraphQueryAdapter(pools)
+        )
 
     @property
     def pools(self) -> DatabasePools:
@@ -266,6 +286,33 @@ class MemoryFoundationStore:
     def visibility_policy(self) -> MemoryVisibilityPolicy:
         """Expose the deterministic visibility policy."""
         return self._visibility_policy
+
+    @property
+    def graph_fact_store(self) -> AuthoritativeGraphFactStore:
+        """Expose the PostgreSQL-transactional authoritative graph-fact store."""
+        return self._graph_fact_store
+
+    @property
+    def graph_query_port(self) -> KnowledgeGraphQueryPort:
+        """Expose the query-only derived knowledge graph query port."""
+        return self._graph_query_port
+
+    def build_default_retriever(
+        self,
+        *,
+        embedding_adapter: EmbeddingPort | None = None,
+    ) -> MemoryRetrievalPort:
+        """Construct a default ``HybridMemoryRetriever`` wired to this store's ports."""
+        from orbi.modules.mod10_memory.retriever import HybridMemoryRetriever
+
+        return HybridMemoryRetriever.from_store(
+            self._pools,
+            store=self,
+            embedding_adapter=(
+                embedding_adapter if embedding_adapter is not None else self._embedding_adapter
+            ),
+            graph_query_port=self._graph_query_port,
+        )
 
     def create_memory_unit(
         self,
@@ -423,7 +470,7 @@ class MemoryFoundationStore:
             assert row is not None
             unit = _row_to_memory_unit(row)
 
-            self._write_graph_projections(
+            self._graph_fact_store.write_unit_facts(
                 conn,
                 tenant_id=tenant_id,
                 memory_unit_id=memory_unit_id,
@@ -1853,22 +1900,11 @@ class MemoryFoundationStore:
                 if req_row is not None:
                     return _row_to_deletion_request(req_row)
 
-            assertion_rows = conn.execute(
-                """
-                SELECT assertion_id, entity_id, memory_unit_id
-                FROM orbi_memory.memory_entity_assertions
-                WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                """,
-                (auth_ctx.tenant_id, list(targets)),
-            ).fetchall()
-            edge_source_rows = conn.execute(
-                """
-                SELECT edge_id, memory_unit_id
-                FROM orbi_memory.memory_edge_sources
-                WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                """,
-                (auth_ctx.tenant_id, list(targets)),
-            ).fetchall()
+            graph_deps = self._graph_fact_store.collect_deletion_dependencies(
+                conn,
+                tenant_id=auth_ctx.tenant_id,
+                memory_unit_ids=targets,
+            )
             embedding_rows = conn.execute(
                 """
                 SELECT embedding_id, memory_unit_id
@@ -1892,9 +1928,9 @@ class MemoryFoundationStore:
                     if isinstance(r.get("content"), str) and r["content"].strip()
                 },
                 "embedding_ids": sorted({str(r["embedding_id"]) for r in embedding_rows}),
-                "graph_assertion_ids": sorted({str(r["assertion_id"]) for r in assertion_rows}),
-                "graph_entity_ids": sorted({str(r["entity_id"]) for r in assertion_rows}),
-                "graph_edge_ids": sorted({str(r["edge_id"]) for r in edge_source_rows}),
+                "graph_assertion_ids": [str(aid) for aid in graph_deps.assertion_ids],
+                "graph_entity_ids": list(graph_deps.entity_ids),
+                "graph_edge_ids": [str(eid) for eid in graph_deps.edge_ids],
                 "openfga_tuple_keys": all_openfga_tuples,
                 "openfga_tuples_by_unit": openfga_tuples_by_unit,
             }
@@ -2397,22 +2433,13 @@ class MemoryFoundationStore:
                     f"Zero-retrievability verification failed: unscrubbed units {bad_units}"
                 )
 
-            rem_assertions = conn.execute(
-                """
-                SELECT count(*) AS cnt
-                FROM orbi_memory.memory_entity_assertions
-                WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                """,
-                (tenant_id, unique_targets),
-            ).fetchone()
-            rem_edge_sources = conn.execute(
-                """
-                SELECT count(*) AS cnt
-                FROM orbi_memory.memory_edge_sources
-                WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                """,
-                (tenant_id, unique_targets),
-            ).fetchone()
+            rem_assertions_cnt, rem_edge_sources_cnt = (
+                self._graph_fact_store.verify_unit_facts_absent(
+                    conn,
+                    tenant_id=tenant_id,
+                    memory_unit_ids=unique_targets,
+                )
+            )
             rem_embeddings = conn.execute(
                 """
                 SELECT count(*) AS cnt
@@ -2432,9 +2459,7 @@ class MemoryFoundationStore:
                 """,
                 (tenant_id, unique_targets),
             ).fetchone()
-            if (rem_assertions and int(rem_assertions["cnt"]) > 0) or (
-                rem_edge_sources and int(rem_edge_sources["cnt"]) > 0
-            ):
+            if rem_assertions_cnt > 0 or rem_edge_sources_cnt > 0:
                 raise MemoryDeletionError(
                     "Zero-retrievability verification failed: residual graph assertions or edge sources remain"
                 )
@@ -2684,65 +2709,28 @@ class MemoryFoundationStore:
             pruned_orphan_entities = 0
 
             if target_ids:
-                affected_edge_rows = conn.execute(
-                    """
-                    SELECT DISTINCT edge_id
-                    FROM orbi_memory.memory_edge_sources
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                    """,
-                    (tenant_id, target_ids),
-                ).fetchall()
-                affected_edge_ids = [r["edge_id"] for r in affected_edge_rows]
-
-                affected_entity_rows = conn.execute(
-                    """
-                    SELECT DISTINCT entity_id
-                    FROM orbi_memory.memory_entity_assertions
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                    """,
-                    (tenant_id, target_ids),
-                ).fetchall()
-                affected_entity_ids = {r["entity_id"] for r in affected_entity_rows}
-
-                # Also include manifest entity/edge IDs so re-runs after partial crashes clean orphans.
-                for raw_eid in req.deletion_dependency_manifest.get("graph_entity_ids") or ():
-                    affected_entity_ids.add(str(raw_eid))
+                manifest_entity_ids = [
+                    str(raw_eid)
+                    for raw_eid in (req.deletion_dependency_manifest.get("graph_entity_ids") or ())
+                ]
+                manifest_edge_ids: list[UUID] = []
                 for raw_edge in req.deletion_dependency_manifest.get("graph_edge_ids") or ():
                     try:
-                        uid_edge = UUID(str(raw_edge))
-                        if uid_edge not in affected_edge_ids:
-                            affected_edge_ids.append(uid_edge)
+                        manifest_edge_ids.append(UUID(str(raw_edge)))
                     except ValueError:
                         pass
 
-                if affected_edge_ids:
-                    endpoint_rows = conn.execute(
-                        """
-                        SELECT from_entity_id, to_entity_id
-                        FROM orbi_memory.memory_edges
-                        WHERE tenant_id = %s AND edge_id = ANY(%s)
-                        """,
-                        (tenant_id, affected_edge_ids),
-                    ).fetchall()
-                    for er in endpoint_rows:
-                        affected_entity_ids.add(er["from_entity_id"])
-                        affected_entity_ids.add(er["to_entity_id"])
-
-                pruned_edge_sources = conn.execute(
-                    """
-                    DELETE FROM orbi_memory.memory_edge_sources
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                    """,
-                    (tenant_id, target_ids),
-                ).rowcount
-
-                pruned_assertions = conn.execute(
-                    """
-                    DELETE FROM orbi_memory.memory_entity_assertions
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                    """,
-                    (tenant_id, target_ids),
-                ).rowcount
+                prune_res = self._graph_fact_store.prune_unit_facts(
+                    conn,
+                    tenant_id=tenant_id,
+                    memory_unit_ids=target_ids,
+                    manifest_entity_ids=manifest_entity_ids,
+                    manifest_edge_ids=manifest_edge_ids,
+                )
+                pruned_edge_sources = prune_res.deleted_edge_sources
+                pruned_assertions = prune_res.deleted_assertions
+                pruned_orphan_edges = prune_res.deleted_orphan_edges
+                pruned_orphan_entities = prune_res.deleted_orphan_entities
 
                 pruned_embeddings = conn.execute(
                     """
@@ -2770,42 +2758,6 @@ class MemoryFoundationStore:
                     """,
                     (tenant_id, target_ids),
                 )
-
-                if affected_edge_ids:
-                    pruned_orphan_edges = conn.execute(
-                        """
-                        DELETE FROM orbi_memory.memory_edges e
-                        WHERE e.tenant_id = %s
-                          AND e.edge_id = ANY(%s)
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM orbi_memory.memory_edge_sources s
-                              WHERE s.tenant_id = e.tenant_id AND s.edge_id = e.edge_id
-                          )
-                        """,
-                        (tenant_id, affected_edge_ids),
-                    ).rowcount
-
-                if affected_entity_ids:
-                    pruned_orphan_entities = conn.execute(
-                        """
-                        DELETE FROM orbi_memory.memory_entities ent
-                        WHERE ent.tenant_id = %s
-                          AND ent.entity_id = ANY(%s)
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM orbi_memory.memory_entity_assertions a
-                              WHERE a.tenant_id = ent.tenant_id AND a.entity_id = ent.entity_id
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM orbi_memory.memory_edges e
-                              WHERE e.tenant_id = ent.tenant_id
-                                AND (e.from_entity_id = ent.entity_id OR e.to_entity_id = ent.entity_id)
-                          )
-                        """,
-                        (tenant_id, list(affected_entity_ids)),
-                    ).rowcount
 
             conn.execute(
                 """
@@ -3142,7 +3094,7 @@ class MemoryFoundationStore:
                     f"Cannot attach graph facts to non-ACTIVE memory_unit ({existing['deletion_state']})"
                 )
 
-            self._write_graph_projections(
+            self._graph_fact_store.write_unit_facts(
                 conn,
                 tenant_id=auth_ctx.tenant_id,
                 memory_unit_id=memory_unit_id,
@@ -3157,238 +3109,34 @@ class MemoryFoundationStore:
         seed_entity_ids: Sequence[str],
         max_hops: int = 2,
         active_belief_only: bool = True,
+        max_degree_per_node: int = 64,
+        max_edges: int = 256,
+        max_paths: int = 64,
     ) -> GraphTraversalResult:
-        """Traverse 1..max_hops tenant graph edges enforcing pre-fusion source-level authz & tombstones."""
-        if max_hops < 1 or max_hops > 2:
-            raise ValueError("max_hops must be 1 or 2")
+        """Traverse bounded ``1..max_hops`` (``1..5``) graph edges enforcing Phase B source-level authz."""
+        if max_hops < 1 or max_hops > MAX_BOUNDED_GRAPH_HOPS:
+            raise ValueError(f"max_hops must be between 1 and {MAX_BOUNDED_GRAPH_HOPS}")
         seeds = tuple(dict.fromkeys(s.strip() for s in seed_entity_ids if s and s.strip()))
         if not seeds:
             return GraphTraversalResult(entities=(), edges=(), paths=(), reason="EMPTY_SEEDS")
 
-        with self._pools.memory_connection() as conn:
-            # 1. Expand candidate edges up to max_hops strictly within auth_ctx.tenant_id.
-            frontier: set[str] = set(seeds)
-            visited_entities: set[str] = set(seeds)
-            candidate_edge_rows: dict[UUID, Mapping[str, Any]] = {}
-
-            for _hop in range(max_hops):
-                if not frontier:
-                    break
-                rows = conn.execute(
-                    """
-                    SELECT edge_id, tenant_id, from_entity_id, predicate, to_entity_id
-                    FROM orbi_memory.memory_edges
-                    WHERE tenant_id = %s
-                      AND (from_entity_id = ANY(%s) OR to_entity_id = ANY(%s))
-                    """,
-                    (auth_ctx.tenant_id, list(frontier), list(frontier)),
-                ).fetchall()
-                next_frontier: set[str] = set()
-                for row in rows:
-                    candidate_edge_rows[row["edge_id"]] = row
-                    for endpoint in (row["from_entity_id"], row["to_entity_id"]):
-                        if endpoint not in visited_entities:
-                            visited_entities.add(endpoint)
-                            next_frontier.add(endpoint)
-                frontier = next_frontier
-
-            # 2. Fetch all candidate edge sources and entity assertions within auth_ctx.tenant_id.
-            edge_source_rows: list[Mapping[str, Any]] = []
-            if candidate_edge_rows:
-                edge_source_rows = conn.execute(
-                    """
-                    SELECT edge_id, memory_unit_id, attributes
-                    FROM orbi_memory.memory_edge_sources
-                    WHERE tenant_id = %s
-                      AND edge_id = ANY(%s)
-                    ORDER BY created_at ASC, memory_unit_id ASC
-                    """,
-                    (auth_ctx.tenant_id, list(candidate_edge_rows.keys())),
-                ).fetchall()
-
-            entity_rows = conn.execute(
-                """
-                SELECT tenant_id, entity_id, entity_type, canonical_key
-                FROM orbi_memory.memory_entities
-                WHERE tenant_id = %s
-                  AND entity_id = ANY(%s)
-                """,
-                (auth_ctx.tenant_id, list(visited_entities)),
-            ).fetchall()
-
-            assertion_rows = conn.execute(
-                """
-                SELECT entity_id, memory_unit_id, label, attributes
-                FROM orbi_memory.memory_entity_assertions
-                WHERE tenant_id = %s
-                  AND entity_id = ANY(%s)
-                ORDER BY created_at ASC, memory_unit_id ASC
-                """,
-                (auth_ctx.tenant_id, list(visited_entities)),
-            ).fetchall()
-
-        # 3. Collect every contributing source memory_unit_id and run mandatory Stage-3 gate.
-        all_source_ids: list[UUID] = []
-        for r in edge_source_rows:
-            if r["memory_unit_id"] is not None:
-                all_source_ids.append(r["memory_unit_id"])
-        for r in assertion_rows:
-            if r["memory_unit_id"] is not None:
-                all_source_ids.append(r["memory_unit_id"])
-
-        if not all_source_ids:
-            return GraphTraversalResult(
-                entities=(),
-                edges=(),
-                paths=(),
-                failed_closed=False,
-                reason="NO_PROVENANCE_SOURCES",
-            )
-
-        gate = self._authz_gate.filter_authorized_active_ids(
+        subgraph = self._graph_query_port.traverse_subgraph(
+            tenant_id=auth_ctx.tenant_id,
+            query=GraphTraversalQuery(
+                seed_entity_ids=seeds,
+                max_hops=max_hops,
+                max_degree_per_node=max_degree_per_node,
+                max_edges=max_edges,
+                max_paths=max_paths,
+            ),
+        )
+        return authorize_and_reconstruct_graph(
             auth_ctx=auth_ctx,
-            candidate_ids=all_source_ids,
+            subgraph=subgraph,
+            authz_gate=self._authz_gate,
+            max_hops=max_hops,
+            max_paths=max_paths,
             active_belief_only=active_belief_only,
-        )
-        if gate.failed_closed:
-            return GraphTraversalResult(
-                entities=(),
-                edges=(),
-                paths=(),
-                failed_closed=True,
-                reason=gate.reason,
-            )
-
-        authorized_set = set(gate.authorized_ids)
-        if not authorized_set:
-            return GraphTraversalResult(
-                entities=(),
-                edges=(),
-                paths=(),
-                failed_closed=False,
-                reason="AUTHZ_DENIED",
-            )
-
-        # 4. Project edges strictly from authorized active sources (drop edges with 0 sources).
-        sources_by_edge: dict[UUID, list[tuple[UUID, dict[str, Any]]]] = {}
-        for r in edge_source_rows:
-            mid = r["memory_unit_id"]
-            if mid in authorized_set:
-                sources_by_edge.setdefault(r["edge_id"], []).append(
-                    (mid, dict(r["attributes"] or {}))
-                )
-
-        authorized_edges: dict[UUID, MemoryEdgeProjection] = {}
-        for edge_id, edge_row in candidate_edge_rows.items():
-            surviving = sources_by_edge.get(edge_id)
-            if not surviving:
-                continue
-            authorized_edges[edge_id] = MemoryEdgeProjection(
-                edge_id=edge_id,
-                tenant_id=edge_row["tenant_id"],
-                from_entity_id=edge_row["from_entity_id"],
-                predicate=edge_row["predicate"],
-                to_entity_id=edge_row["to_entity_id"],
-                attributes_by_source=tuple(surviving),
-                source_memory_unit_ids=tuple(mid for mid, _ in surviving),
-            )
-
-        # 5. Compute reachable paths strictly over authorized edges (per-hop validation).
-        adj: dict[str, list[tuple[str, MemoryEdgeProjection]]] = {}
-        for proj in authorized_edges.values():
-            adj.setdefault(proj.from_entity_id, []).append((proj.to_entity_id, proj))
-            adj.setdefault(proj.to_entity_id, []).append((proj.from_entity_id, proj))
-
-        paths: list[GraphPathProjection] = []
-        reachable_entities: set[str] = set(seeds)
-        reachable_edge_ids: set[UUID] = set()
-        seen_path_keys: set[tuple[tuple[str, ...], tuple[UUID, ...]]] = set()
-
-        def _dfs(
-            curr: str,
-            entity_seq: tuple[str, ...],
-            edge_seq: tuple[MemoryEdgeProjection, ...],
-            depth: int,
-        ) -> None:
-            if depth >= max_hops:
-                return
-            for nxt, edge_proj in adj.get(curr, ()):
-                if nxt in entity_seq:
-                    continue
-                new_entities = (*entity_seq, nxt)
-                new_edges = (*edge_seq, edge_proj)
-                path_key = (new_entities, tuple(e.edge_id for e in new_edges))
-                if path_key not in seen_path_keys:
-                    seen_path_keys.add(path_key)
-                    path_sources = tuple(
-                        dict.fromkeys(
-                            mid for e in new_edges for mid in e.source_memory_unit_ids
-                        )
-                    )
-                    paths.append(
-                        GraphPathProjection(
-                            entity_ids=new_entities,
-                            edges=new_edges,
-                            source_memory_unit_ids=path_sources,
-                        )
-                    )
-                    reachable_entities.update(new_entities)
-                    reachable_edge_ids.update(e.edge_id for e in new_edges)
-                _dfs(nxt, new_entities, new_edges, depth + 1)
-
-        for seed in seeds:
-            _dfs(seed, (seed,), (), 0)
-
-        # 6. Project entities strictly from authorized active assertions (zero permission unioning).
-        assertions_by_entity: dict[str, list[tuple[UUID, str, dict[str, Any]]]] = {}
-        for r in assertion_rows:
-            mid = r["memory_unit_id"]
-            if mid in authorized_set:
-                assertions_by_entity.setdefault(r["entity_id"], []).append(
-                    (mid, str(r["label"] or ""), dict(r["attributes"] or {}))
-                )
-
-        authorized_entities: list[MemoryEntityProjection] = []
-        for erow in entity_rows:
-            eid = erow["entity_id"]
-            if eid not in reachable_entities:
-                continue
-            ent_assertions = assertions_by_entity.get(eid, [])
-            incident_sources = [
-                mid
-                for edge_id in reachable_edge_ids
-                if authorized_edges[edge_id].from_entity_id == eid
-                or authorized_edges[edge_id].to_entity_id == eid
-                for mid in authorized_edges[edge_id].source_memory_unit_ids
-            ]
-            combined_sources = tuple(
-                dict.fromkeys([*(mid for mid, _, _ in ent_assertions), *incident_sources])
-            )
-            if not combined_sources:
-                continue
-            labels = tuple(dict.fromkeys(lbl for _, lbl, _ in ent_assertions if lbl))
-            attrs = tuple((mid, attr) for mid, _, attr in ent_assertions if attr)
-            authorized_entities.append(
-                MemoryEntityProjection(
-                    tenant_id=erow["tenant_id"],
-                    entity_id=eid,
-                    entity_type=erow["entity_type"],
-                    canonical_key=erow["canonical_key"],
-                    labels=labels,
-                    attributes_by_source=attrs,
-                    source_memory_unit_ids=combined_sources,
-                )
-            )
-
-        surviving_edges = tuple(
-            authorized_edges[eid] for eid in authorized_edges if eid in reachable_edge_ids
-        )
-        return GraphTraversalResult(
-            entities=tuple(authorized_entities),
-            edges=surviving_edges,
-            paths=tuple(paths),
-            failed_closed=False,
-            reason="OK",
         )
 
     def mark_memory_pending_deletion(
@@ -3440,30 +3188,19 @@ class MemoryFoundationStore:
             if unit_row["tenant_id"] != auth_ctx.tenant_id:
                 raise MemoryTenantMismatchError("Cannot delete a MemoryUnit from another tenant")
 
-            assertion_rows = conn.execute(
-                """
-                SELECT assertion_id, entity_id
-                FROM orbi_memory.memory_entity_assertions
-                WHERE tenant_id = %s AND memory_unit_id = %s
-                """,
-                (auth_ctx.tenant_id, memory_unit_id),
-            ).fetchall()
-            edge_source_rows = conn.execute(
-                """
-                SELECT edge_id
-                FROM orbi_memory.memory_edge_sources
-                WHERE tenant_id = %s AND memory_unit_id = %s
-                """,
-                (auth_ctx.tenant_id, memory_unit_id),
-            ).fetchall()
+            graph_deps = self._graph_fact_store.collect_deletion_dependencies(
+                conn,
+                tenant_id=auth_ctx.tenant_id,
+                memory_unit_ids=[memory_unit_id],
+            )
 
             # Pre-scrub non-plaintext deletion_dependency_manifest (zero conversational plaintext).
             manifest = {
                 "target_memory_unit_ids": [str(memory_unit_id)],
                 "content_hash": unit_row["content_hash"],
-                "graph_assertion_ids": [str(r["assertion_id"]) for r in assertion_rows],
-                "graph_entity_ids": sorted({str(r["entity_id"]) for r in assertion_rows}),
-                "graph_edge_ids": sorted({str(r["edge_id"]) for r in edge_source_rows}),
+                "graph_assertion_ids": [str(aid) for aid in graph_deps.assertion_ids],
+                "graph_entity_ids": list(graph_deps.entity_ids),
+                "graph_edge_ids": [str(eid) for eid in graph_deps.edge_ids],
                 "openfga_tuple_keys": [t.to_api_dict() for t in openfga_tuples],
             }
 
@@ -3592,56 +3329,15 @@ class MemoryFoundationStore:
             pruned_orphan_entities = 0
 
             if target_ids:
-                # Explicitly capture affected edges & entities before removing source links.
-                affected_edge_rows = conn.execute(
-                    """
-                    SELECT DISTINCT edge_id
-                    FROM orbi_memory.memory_edge_sources
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                    """,
-                    (tenant_id, target_ids),
-                ).fetchall()
-                affected_edge_ids = [r["edge_id"] for r in affected_edge_rows]
-
-                affected_entity_rows = conn.execute(
-                    """
-                    SELECT DISTINCT entity_id
-                    FROM orbi_memory.memory_entity_assertions
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                    """,
-                    (tenant_id, target_ids),
-                ).fetchall()
-                affected_entity_ids = {r["entity_id"] for r in affected_entity_rows}
-
-                if affected_edge_ids:
-                    endpoint_rows = conn.execute(
-                        """
-                        SELECT from_entity_id, to_entity_id
-                        FROM orbi_memory.memory_edges
-                        WHERE tenant_id = %s AND edge_id = ANY(%s)
-                        """,
-                        (tenant_id, affected_edge_ids),
-                    ).fetchall()
-                    for er in endpoint_rows:
-                        affected_entity_ids.add(er["from_entity_id"])
-                        affected_entity_ids.add(er["to_entity_id"])
-
-                # 1. Explicitly prune memory_edge_sources and memory_entity_assertions.
-                pruned_edge_sources = conn.execute(
-                    """
-                    DELETE FROM orbi_memory.memory_edge_sources
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                    """,
-                    (tenant_id, target_ids),
-                ).rowcount
-
-                pruned_assertions = conn.execute(
-                    """
-                    DELETE FROM orbi_memory.memory_entity_assertions
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                    """,
-                    (tenant_id, target_ids),
-                ).rowcount
+                prune_res = self._graph_fact_store.prune_unit_facts(
+                    conn,
+                    tenant_id=tenant_id,
+                    memory_unit_ids=target_ids,
+                )
+                pruned_edge_sources = prune_res.deleted_edge_sources
+                pruned_assertions = prune_res.deleted_assertions
+                pruned_orphan_edges = prune_res.deleted_orphan_edges
+                pruned_orphan_entities = prune_res.deleted_orphan_entities
 
                 pruned_embeddings = conn.execute(
                     """
@@ -3669,44 +3365,6 @@ class MemoryFoundationStore:
                     """,
                     (tenant_id, target_ids),
                 )
-
-                # 2. Explicitly prune edges left with zero surviving sources (preserve shared edges).
-                if affected_edge_ids:
-                    pruned_orphan_edges = conn.execute(
-                        """
-                        DELETE FROM orbi_memory.memory_edges e
-                        WHERE e.tenant_id = %s
-                          AND e.edge_id = ANY(%s)
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM orbi_memory.memory_edge_sources s
-                              WHERE s.tenant_id = e.tenant_id AND s.edge_id = e.edge_id
-                          )
-                        """,
-                        (tenant_id, affected_edge_ids),
-                    ).rowcount
-
-                # 3. Explicitly prune entities left with zero assertions and zero incident edges.
-                if affected_entity_ids:
-                    pruned_orphan_entities = conn.execute(
-                        """
-                        DELETE FROM orbi_memory.memory_entities ent
-                        WHERE ent.tenant_id = %s
-                          AND ent.entity_id = ANY(%s)
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM orbi_memory.memory_entity_assertions a
-                              WHERE a.tenant_id = ent.tenant_id AND a.entity_id = ent.entity_id
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM orbi_memory.memory_edges e
-                              WHERE e.tenant_id = ent.tenant_id
-                                AND (e.from_entity_id = ent.entity_id OR e.to_entity_id = ent.entity_id)
-                          )
-                        """,
-                        (tenant_id, list(affected_entity_ids)),
-                    ).rowcount
 
             # Commit PG graph pruning before OpenFGA HTTP I/O (zero DB locks held over network).
             conn.execute(
@@ -3854,96 +3512,10 @@ class MemoryFoundationStore:
         graph_entities: Sequence[GraphEntityAssertionInput],
         graph_edges: Sequence[GraphEdgeInput],
     ) -> None:
-        for ent in graph_entities:
-            eid = ent.entity_id.strip()
-            etype = ent.entity_type.strip()
-            ckey = ent.canonical_key.strip()
-            if not eid or not etype or not ckey:
-                raise ValueError("Graph entity_id, entity_type, and canonical_key must be non-empty")
-            conn.execute(
-                """
-                INSERT INTO orbi_memory.memory_entities (
-                    tenant_id, entity_id, entity_type, canonical_key
-                )
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (tenant_id, entity_id) DO UPDATE
-                    SET updated_at = now()
-                """,
-                (tenant_id, eid, etype, ckey),
-            )
-            conn.execute(
-                """
-                INSERT INTO orbi_memory.memory_entity_assertions (
-                    assertion_id, tenant_id, entity_id, memory_unit_id, label, attributes
-                )
-                VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (tenant_id, entity_id, memory_unit_id) DO UPDATE
-                    SET label = EXCLUDED.label,
-                        attributes = EXCLUDED.attributes,
-                        updated_at = now()
-                """,
-                (
-                    uuid4(),
-                    tenant_id,
-                    eid,
-                    memory_unit_id,
-                    ent.label.strip(),
-                    Jsonb(dict(ent.attributes)),
-                ),
-            )
-
-        for edge in graph_edges:
-            from_id = edge.from_entity_id.strip()
-            pred = edge.predicate.strip()
-            to_id = edge.to_entity_id.strip()
-            if not from_id or not pred or not to_id:
-                raise ValueError("Graph edge endpoints and predicate must be non-empty")
-
-            # Verify both endpoints exist inside this exact tenant (in addition to composite FK).
-            found = conn.execute(
-                """
-                SELECT entity_id
-                FROM orbi_memory.memory_entities
-                WHERE tenant_id = %s AND entity_id = ANY(%s)
-                """,
-                (tenant_id, [from_id, to_id]),
-            ).fetchall()
-            found_ids = {r["entity_id"] for r in found}
-            if from_id not in found_ids or to_id not in found_ids:
-                raise MemoryTenantMismatchError(
-                    f"Graph edge endpoints ({from_id!r}, {to_id!r}) must exist in tenant {tenant_id}"
-                )
-
-            edge_row = conn.execute(
-                """
-                INSERT INTO orbi_memory.memory_edges (
-                    edge_id, tenant_id, from_entity_id, predicate, to_entity_id
-                )
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (tenant_id, from_entity_id, predicate, to_entity_id) DO UPDATE
-                    SET updated_at = now()
-                RETURNING edge_id
-                """,
-                (uuid4(), tenant_id, from_id, pred, to_id),
-            ).fetchone()
-            assert edge_row is not None
-            conn.execute(
-                """
-                INSERT INTO orbi_memory.memory_edge_sources (
-                    tenant_id, edge_id, memory_unit_id, attributes, valid_from, valid_to
-                )
-                VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (edge_id, memory_unit_id) DO UPDATE
-                    SET attributes = EXCLUDED.attributes,
-                        valid_from = EXCLUDED.valid_from,
-                        valid_to = EXCLUDED.valid_to
-                """,
-                (
-                    tenant_id,
-                    edge_row["edge_id"],
-                    memory_unit_id,
-                    Jsonb(dict(edge.attributes)),
-                    edge.valid_from,
-                    edge.valid_to,
-                ),
-            )
+        self._graph_fact_store.write_unit_facts(
+            conn,
+            tenant_id=tenant_id,
+            memory_unit_id=memory_unit_id,
+            graph_entities=graph_entities,
+            graph_edges=graph_edges,
+        )

@@ -8,6 +8,12 @@ from typing import Any
 from orbi.modules.mod10_memory.models import TemporalConstraint, TemporalQueryMode
 
 
+def is_active_belief_only(constraint: TemporalConstraint | None = None) -> bool:
+    """Return ``True`` when ``constraint`` queries current active beliefs (no historical/system-time replay)."""
+    resolved = constraint or TemporalConstraint(mode=TemporalQueryMode.CURRENT)
+    return resolved.as_of_recorded_ts is None and resolved.mode == TemporalQueryMode.CURRENT
+
+
 def build_bitemporal_sql_predicate(
     constraint: TemporalConstraint | None = None,
     *,

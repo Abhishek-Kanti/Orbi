@@ -47,8 +47,8 @@ from orbi.modules.mod10_memory.models import (
     TrustTier,
     VisibilityScope,
 )
+from orbi.modules.mod10_memory.ports import ORBI_ASSERTION_META_KEY, MemoryRetrievalPort
 from orbi.modules.mod10_memory.resolution import MemoryResolutionEngine
-from orbi.modules.mod10_memory.retriever import HybridMemoryRetriever
 from orbi.modules.mod10_memory.sensitivity import assess_memory_sensitivity
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 
@@ -618,7 +618,7 @@ def _parse_optional_uuid(value: Any, field_name: str) -> UUID | None:
 
 
 def _build_memory_search_adapter(
-    effective_retriever: HybridMemoryRetriever,
+    effective_retriever: MemoryRetrievalPort,
 ):
     """Build the MOD-08 tool adapter callable for ``memory.search``."""
 
@@ -794,7 +794,7 @@ def register_memory_search_tool(
     tool_registry: ToolRegistry,
     gateway: ToolExecutionGateway,
     *,
-    retriever: HybridMemoryRetriever,
+    retriever: MemoryRetrievalPort,
     actor: str = "system:memory_tools",
 ) -> None:
     """Register ONLY ``memory.search`` in MOD-07 & MOD-08 for active M6.4 Agent Runtime use.
@@ -811,7 +811,7 @@ def register_memory_tools(
     gateway: ToolExecutionGateway,
     resolution_engine: MemoryResolutionEngine,
     *,
-    retriever: HybridMemoryRetriever | None = None,
+    retriever: MemoryRetrievalPort | None = None,
     task_manager: TaskManager | None = None,
     actor: str = "system:memory_tools",
 ) -> None:
@@ -823,14 +823,10 @@ def register_memory_tools(
     tool_registry.register_tool(build_memory_search_definition(), actor=actor)
     tool_registry.register_tool(build_memory_forget_definition(), actor=actor)
 
-    effective_retriever = (
+    effective_retriever: MemoryRetrievalPort = (
         retriever
         if retriever is not None
-        else HybridMemoryRetriever.from_store(
-            resolution_engine.store.pools,
-            store=resolution_engine.store,
-            embedding_adapter=resolution_engine.store.embedding_adapter,
-        )
+        else resolution_engine.store.build_default_retriever()
     )
 
     def _auth_ctx_from_tool_ctx(ctx: ToolExecutionContext) -> MemoryAuthContext:
@@ -876,7 +872,15 @@ def register_memory_tools(
                 entity_type=str(e["entity_type"]),
                 canonical_key=str(e["canonical_key"]),
                 label=str(e.get("label") or ""),
-                attributes=dict(e.get("attributes") or {}),
+                attributes=(
+                    {
+                        k: v
+                        for k, v in dict(e["attributes"]).items()
+                        if k != ORBI_ASSERTION_META_KEY
+                    }
+                    if isinstance(e.get("attributes"), Mapping)
+                    else {}
+                ),
             )
             for e in raw_entities
         )
@@ -1048,7 +1052,7 @@ def register_memory_curation_tools(
     gateway: ToolExecutionGateway,
     resolution_engine: MemoryResolutionEngine,
     *,
-    retriever: HybridMemoryRetriever | None = None,
+    retriever: MemoryRetrievalPort | None = None,
     task_manager: TaskManager | None = None,
     audit_service: AuditService | None = None,
     clarification_ttl_seconds: int = 86400,
@@ -1064,14 +1068,10 @@ def register_memory_curation_tools(
     tool_registry.register_tool(build_memory_remember_v11_definition(), actor=actor)
     tool_registry.register_tool(build_memory_forget_definition(), actor=actor)
 
-    effective_retriever = (
+    effective_retriever: MemoryRetrievalPort = (
         retriever
         if retriever is not None
-        else HybridMemoryRetriever.from_store(
-            resolution_engine.store.pools,
-            store=resolution_engine.store,
-            embedding_adapter=resolution_engine.store.embedding_adapter,
-        )
+        else resolution_engine.store.build_default_retriever()
     )
     effective_audit = audit_service or getattr(resolution_engine, "_audit_service", None)
 
@@ -1155,7 +1155,15 @@ def register_memory_curation_tools(
                 entity_type=str(e["entity_type"]),
                 canonical_key=str(e["canonical_key"]),
                 label=str(e.get("label") or ""),
-                attributes=dict(e.get("attributes") or {}),
+                attributes=(
+                    {
+                        k: v
+                        for k, v in dict(e["attributes"]).items()
+                        if k != ORBI_ASSERTION_META_KEY
+                    }
+                    if isinstance(e.get("attributes"), Mapping)
+                    else {}
+                ),
             )
             for e in raw_entities
         )

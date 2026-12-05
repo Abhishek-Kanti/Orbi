@@ -1,7 +1,7 @@
 # Orbi — Architecture Decision Records (ADRs)
 
 - **Phase**: `04-ADR`
-- **Last Updated**: `2026-11-16`
+- **Last Updated**: `2026-12-03`
 
 ---
 
@@ -18,6 +18,11 @@
 | **[ADR-007](file:///f:/Projects/Orbi/docs/04-adr/ADR-007-memory-manager-abstraction-over-cognee.md)** | `MOD-10: Memory Manager` Ownership & Replaceable `CogneeAdapter` Boundary | **Accepted** *(Capabilities & Backends Pending Eval)* | `EVAL-03` / `OQ-06` *(6-Dim Audit & Backends)* | Decision 6; `AP-04`, `AP-09` |
 | **[ADR-008](file:///f:/Projects/Orbi/docs/04-adr/ADR-008-hybrid-memory-retrieval-architecture.md)** | Hybrid Memory Retrieval Architecture & Per-Branch OpenFGA Authorization | **Accepted** *(BM25, RRF & Reranker Pending Eval)* | `EVAL-03`, `EVAL-07`, `OQ-06`, `OQ-13`, `OQ-14` | Hybrid Retrieval Mandate; `FR-MS-08`–`13`; `AP-02`, `AP-04`, `AP-09` |
 | **[ADR-009](file:///f:/Projects/Orbi/docs/04-adr/ADR-009-autonomous-agent-automation-platform.md)** | Autonomous Agent-Driven Automation Platform & Non-Inherited Delegation | **Accepted** *(Quotas, Condition DSL & Phabric Packaging Pending Eval)* | `EVAL-05`, `EVAL-08`, `OQ-15`–`OQ-17` | Autonomous Automation Clarification; `FR-AT-01`–`10`; `AP-01`–`10` |
+| **[ADR-010](file:///f:/Projects/Orbi/docs/04-adr/ADR-010-authoritative-brain-ledger-and-derived-kg.md)** | PostgreSQL Authoritative Brain Ledger & Benchmark-Gated Derived Knowledge Graph *(Brain KG ADR-01)* | **Accepted** *(External KG Backend Pending Benchmark Gate)* | `PG vs. Neo4j vs. Apache AGE Benchmark` | Orbi's Brain Vision; `ADR-007`, `ADR-008`; `AP-04`, `AP-08`, `AP-09` |
+| **[ADR-011](file:///f:/Projects/Orbi/docs/04-adr/ADR-011-split-graph-ports-and-async-outbox-boundary.md)** | Split Graph Ports, Query-First Derived Port, Zero Dual-Writes & Outbox Remediation *(Brain KG ADR-02)* | **Accepted** *(Projection Sync Port & Outbox Remediation Gated Before External KG)* | `Pre-External-KG Outbox Remediation` | `ADR-010`, `ADR-013`; `AP-04`, `AP-09` |
+| **[ADR-012](file:///f:/Projects/Orbi/docs/04-adr/ADR-012-brain-kernel-governance-and-graphiti-rejection.md)** | Brain Kernel Governance Ownership & Rejection of External Lifecycle Frameworks (Graphiti) *(Brain KG ADR-03)* | **Accepted** | `—` | `ADR-007`, `ADR-008`; Trust Dominance, Entity Resolution & Lineage Deletion |
+| **[ADR-013](file:///f:/Projects/Orbi/docs/04-adr/ADR-013-two-phase-authorized-multi-hop-graph-retrieval.md)** | Mandatory Two-Phase Zero-Permission-Unioning Authorization for Bounded 3–5 Hop Graph Retrieval *(Brain KG ADR-04)* | **Accepted** | `Multi-Hop Authz Regression Suite` | `ADR-002`, `ADR-008`; `FR-MS-12`, `NFR-SEC-04` |
+| **[ADR-014](file:///f:/Projects/Orbi/docs/04-adr/ADR-014-brain-independence-extensible-ontology-and-b2b-seams.md)** | Brain Independence, Small Versioned Extensible Ontology & Future B2B Seams *(Brain KG ADR-05)* | **Accepted** *(Physical Extraction & B2B Protocol Deferred)* | `—` | `ADR-002`, `ADR-010`, `ADR-011`; Personal/Household Brain & B2B Compatibility |
 
 ---
 

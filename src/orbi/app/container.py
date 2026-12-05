@@ -229,6 +229,7 @@ class OrbiRuntimeContainer:
                     self.pools,
                     store=self.memory_store,
                     embedding_adapter=self.embedding_adapter,
+                    graph_query_port=self.memory_store.graph_query_port,
                     vector_min_cosine_similarity=self.settings.memory_vector_min_cosine_similarity,
                 )
 
@@ -262,6 +263,7 @@ class OrbiRuntimeContainer:
                         self.pools,
                         authz_service=self.authz_service,
                     ),
+                    graph_fact_store=self.memory_store.graph_fact_store,
                 )
                 if self._injected_memory_extractor is not None:
                     self.memory_extractor = self._injected_memory_extractor

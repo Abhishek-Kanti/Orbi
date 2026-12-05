@@ -8,7 +8,7 @@ from uuid import UUID
 
 from orbi.db.pool import DatabasePools
 from orbi.logging_config import log_event
-from orbi.modules.mod09_authz import AuthorizationService
+from orbi.modules.mod09_authz import AuthorizationService, format_ref
 from orbi.modules.mod10_memory.models import (
     AuthorizedMemoryFilterResult,
     DeletionState,
@@ -35,6 +35,24 @@ class BranchAuthzFilter:
     ) -> None:
         self._pools = pools
         self._authz_service = authz_service
+
+    def verify_actor_tenant_access(
+        self,
+        *,
+        auth_ctx: MemoryAuthContext,
+    ) -> tuple[bool, bool, str]:
+        """Verify actor tenant membership via fail-closed OpenFGA check.
+
+        Returns ``(allowed, failed_closed, reason)``. Ensures OpenFGA outage and membership
+        semantics remain consistent even when a queried entity has zero active Gate-A sources.
+        """
+        check = self._authz_service.check(
+            user=format_ref("user", auth_ctx.actor_user_id),
+            relation="member",
+            obj=format_ref("tenant", auth_ctx.tenant_id),
+            correlation_id=auth_ctx.correlation_id,
+        )
+        return (check.allowed, check.failed_closed, check.reason)
 
     def filter_authorized_active_ids(
         self,

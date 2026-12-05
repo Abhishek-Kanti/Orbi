@@ -352,7 +352,7 @@ def test_m6_3_stage4_graph_branch_multi_hop_and_tenant_isolation(
             graph_branch.retrieve_authorized(
                 query="Priya",
                 auth_ctx=ctx_a,
-                max_hops=3,
+                max_hops=6,
             )
     finally:
         _cleanup_tenant(db_pools, tenant_a)

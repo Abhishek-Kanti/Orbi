@@ -24,6 +24,7 @@ from orbi.modules.mod10_memory import (
     HybridMemoryRetriever,
     MemoryFoundationStore,
     MemoryResolutionEngine,
+    MemoryRetrievalPort,
     build_embedding_adapter,
 )
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
@@ -330,7 +331,7 @@ def bootstrap_initial_owner(
     gateway: ToolExecutionGateway,
     binding_repo: ChannelBindingRepository,
     audit_service: AuditService,
-    memory_retriever: HybridMemoryRetriever | None = None,
+    memory_retriever: MemoryRetrievalPort | None = None,
     memory_resolution_engine: MemoryResolutionEngine | None = None,
     task_manager: TaskManager | None = None,
     telegram_owner_user_id: int | None = None,

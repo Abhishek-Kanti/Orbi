@@ -12,11 +12,11 @@ from uuid import UUID
 from orbi.db.pool import DatabasePools
 from orbi.logging_config import log_event
 from orbi.modules.mod10_memory.authz_gate import BranchAuthzFilter
-from orbi.modules.mod10_memory.bitemporal import build_bitemporal_sql_predicate
+from orbi.modules.mod10_memory.bitemporal import is_active_belief_only
 from orbi.modules.mod10_memory.branches import (
+    GraphRetrievalBranch,
     PgVectorBranch,
     PostgresFtsBranch,
-    PostgresGraphBranch,
     TemporalBranch,
 )
 from orbi.modules.mod10_memory.embeddings import EmbeddingPort
@@ -35,6 +35,12 @@ from orbi.modules.mod10_memory.models import (
     QueryPlan,
     TemporalConstraint,
     VisibilityScope,
+)
+from orbi.modules.mod10_memory.ports import (
+    KnowledgeGraphQueryPort,
+    MAX_BOUNDED_GRAPH_HOPS,
+    RetrievalBranchPort,
+    RetrievalBranchRequest,
 )
 from orbi.modules.mod10_memory.query_understanding import DeterministicQueryUnderstanding
 from orbi.modules.mod10_memory.reranker import NoOpReranker, RerankerPort, safe_rerank
@@ -64,10 +70,10 @@ class HybridMemoryRetriever:
         self,
         *,
         query_understanding: DeterministicQueryUnderstanding | None = None,
-        fts_branch: Any | None = None,
-        vector_branch: Any | None = None,
-        graph_branch: Any | None = None,
-        temporal_branch: Any | None = None,
+        fts_branch: RetrievalBranchPort | Any | None = None,
+        vector_branch: RetrievalBranchPort | Any | None = None,
+        graph_branch: RetrievalBranchPort | Any | None = None,
+        temporal_branch: RetrievalBranchPort | Any | None = None,
         fusion: CandidateFusionPort | None = None,
         reranker: RerankerPort | None = None,
         authz_gate: BranchAuthzFilter | None = None,
@@ -111,6 +117,7 @@ class HybridMemoryRetriever:
         *,
         store: MemoryFoundationStore,
         embedding_adapter: EmbeddingPort | None = None,
+        graph_query_port: KnowledgeGraphQueryPort | None = None,
         fusion: CandidateFusionPort | None = None,
         reranker: RerankerPort | None = None,
         query_understanding: DeterministicQueryUnderstanding | None = None,
@@ -133,7 +140,12 @@ class HybridMemoryRetriever:
             if embedding_adapter is not None
             else None
         )
-        graph = PostgresGraphBranch(pools, store=store, authz_gate=gate)
+        graph = GraphRetrievalBranch(
+            pools,
+            store=store,
+            authz_gate=gate,
+            graph_query_port=graph_query_port or store.graph_query_port,
+        )
         temporal = TemporalBranch(pools, authz_gate=gate)
         return cls(
             query_understanding=query_understanding,
@@ -171,8 +183,8 @@ class HybridMemoryRetriever:
         resolved_branch_top_k = self._branch_top_k if branch_top_k is None else int(branch_top_k)
         if resolved_branch_top_k < 1 or resolved_branch_top_k > 100:
             raise ValueError("branch_top_k must be between 1 and 100")
-        if max_hops < 1 or max_hops > 2:
-            raise ValueError("max_hops must be 1 or 2")
+        if max_hops < 1 or max_hops > MAX_BOUNDED_GRAPH_HOPS:
+            raise ValueError(f"max_hops must be between 1 and {MAX_BOUNDED_GRAPH_HOPS}")
 
         resolved_now = now_utc or datetime.now(timezone.utc)
         if resolved_now.tzinfo is None or resolved_now.utcoffset() is None:
@@ -215,11 +227,25 @@ class HybridMemoryRetriever:
                 reason="NO_ACTIVE_BRANCHES" if plan.raw_query else "EMPTY_QUERY",
             )
 
-        # Build bounded-concurrency branch callables.
+        # Build bounded-concurrency branch callables (single RetrievalBranchPort.execute path,
+        # with fallback to retrieve_authorized only for legacy duck-typed test doubles).
+        branch_request = RetrievalBranchRequest(
+            query=plan.raw_query,
+            query_plan=plan,
+            auth_ctx=auth_ctx,
+            top_k=resolved_branch_top_k,
+            max_hops=max_hops,
+            temporal_constraint=plan.temporal_constraint,
+            visibility_scope=visibility_scope,
+            subject_entity_ids=tuple(subject_entity_ids),
+            now_utc=resolved_now,
+        )
         callables: dict[str, Callable[[], BranchResult]] = {}
         for bname in active_names:
             branch = self._branches[bname]
-            if bname == "fts":
+            if isinstance(branch, RetrievalBranchPort):
+                callables[bname] = lambda b=branch, req=branch_request: b.execute(req)
+            elif bname == "fts":
                 callables[bname] = lambda b=branch: b.retrieve_authorized(
                     query=plan.raw_query,
                     auth_ctx=auth_ctx,
@@ -363,11 +389,7 @@ class HybridMemoryRetriever:
         # (protects fusion even if a custom/injected branch skipped OpenFGA or tombstones).
         policy_version = self._extract_policy_version(sanitized_results)
         if self._authz_gate is not None and all_candidate_ids:
-            _, _, active_belief_only = build_bitemporal_sql_predicate(
-                plan.temporal_constraint,
-                now_utc=resolved_now,
-                table_alias="u",
-            )
+            active_belief_only = is_active_belief_only(plan.temporal_constraint)
             gate = self._authz_gate.filter_authorized_active_ids(
                 auth_ctx=auth_ctx,
                 candidate_ids=all_candidate_ids,

@@ -57,6 +57,7 @@ from orbi.modules.mod10_memory.models import (
     TrustTier,
     VisibilityScope,
 )
+from orbi.modules.mod10_memory.ports import ORBI_ASSERTION_META_KEY, MemoryRetrievalPort
 from orbi.modules.mod10_memory.store import (
     MemoryFoundationStore,
     _MEMORY_UNIT_COLUMNS,
@@ -165,6 +166,12 @@ def _are_temporal_scopes_compatible(
     return candidate_valid_from <= existing.valid_to and candidate_valid_to >= existing.valid_from
 
 
+def _sanitize_entity_attributes(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return {}
+    return {k: v for k, v in dict(raw).items() if k != ORBI_ASSERTION_META_KEY}
+
+
 def _serialize_graph_entities(entities: Sequence[GraphEntityAssertionInput]) -> list[dict[str, Any]]:
     return [
         {
@@ -172,7 +179,7 @@ def _serialize_graph_entities(entities: Sequence[GraphEntityAssertionInput]) -> 
             "entity_type": e.entity_type,
             "canonical_key": e.canonical_key,
             "label": e.label,
-            "attributes": dict(e.attributes),
+            "attributes": _sanitize_entity_attributes(e.attributes),
         }
         for e in entities
     ]
@@ -190,7 +197,7 @@ def _deserialize_graph_entities(raw: Any) -> tuple[GraphEntityAssertionInput, ..
                     entity_type=str(item["entity_type"]),
                     canonical_key=str(item["canonical_key"]),
                     label=str(item.get("label") or ""),
-                    attributes=dict(item.get("attributes") or {}),
+                    attributes=_sanitize_entity_attributes(item.get("attributes")),
                 )
             )
     return tuple(out)
@@ -673,7 +680,7 @@ class MemoryResolutionEngine:
         reason: str = "",
         source_task_id: UUID | None = None,
         idempotency_key: str | None = None,
-        retriever: Any | None = None,
+        retriever: MemoryRetrievalPort | None = None,
     ) -> ForgetConfirmationInitResult:
         """Identify & authorize deletion targets and persist a bound confirmation/disambiguation request.
 
@@ -2380,12 +2387,9 @@ class MemoryResolutionEngine:
                 final_map[ref] = chosen_id
         else:
             # RESOLVE_ENTITY_NEW: allocate fresh collision-free entity IDs without touching existing ones.
-            with self._pools.memory_connection() as conn:
-                rows = conn.execute(
-                    "SELECT entity_id FROM orbi_memory.memory_entities WHERE tenant_id = %s",
-                    (auth_ctx.tenant_id,),
-                ).fetchall()
-            allocated = {str(r["entity_id"]) for r in rows}
+            allocated = set(
+                self._store.graph_fact_store.list_entity_ids(tenant_id=auth_ctx.tenant_id)
+            )
             allocated.update(final_map.values())
             for item in ambiguous_list:
                 ref = str(item.get("mention_ref") or "")
@@ -2824,7 +2828,7 @@ class MemoryResolutionEngine:
             unit = _row_to_memory_unit(updated_row)
 
             if not is_lower_trust_corroboration and (candidate.graph_entities or candidate.graph_edges):
-                self._store._write_graph_projections(
+                self._store.graph_fact_store.write_unit_facts(
                     conn,
                     tenant_id=auth_ctx.tenant_id,
                     memory_unit_id=unit.memory_unit_id,
@@ -3043,7 +3047,7 @@ class MemoryResolutionEngine:
 
             # 3. Write graph projections for the new version.
             if candidate.graph_entities or candidate.graph_edges:
-                self._store._write_graph_projections(
+                self._store.graph_fact_store.write_unit_facts(
                     conn,
                     tenant_id=auth_ctx.tenant_id,
                     memory_unit_id=new_id,

@@ -1,0 +1,931 @@
+"""MOD-10: Concrete PostgreSQL implementations of ``AuthoritativeGraphFactStore`` and ``KnowledgeGraphQueryPort``.
+
+Sole runtime home of PostgreSQL SQL touching:
+- ``orbi_memory.memory_entities``
+- ``orbi_memory.memory_entity_assertions``
+- ``orbi_memory.memory_edges``
+- ``orbi_memory.memory_edge_sources``
+
+Decision 1 (Option 1A):
+- New assertions written via ``write_unit_facts`` record per-assertion structural provenance
+  inside ``attributes["_orbi_meta"] = {"entity_type": ..., "canonical_key": ...}``, stripped
+  transparently on all reads so caller-visible attributes remain clean.
+- Legacy rows lacking ``_orbi_meta`` are loaded with complete, unfiltered per-entity assertion
+  sets so ``graph_authz`` can verify whether ALL assertions on the entity are authorized before
+  exposing table-level structural metadata (failing closed otherwise).
+
+Decision 2 (Option 2A):
+- ``write_unit_facts`` preserves caller-supplied ``entity_id``, ``entity_type``, ``canonical_key``,
+  and ``predicate`` verbatim with zero automatic ontology mutation.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+from uuid import UUID, uuid4
+
+from psycopg.types.json import Jsonb
+
+from orbi.db.pool import DatabasePools
+from orbi.modules.mod10_memory.errors import MemoryTenantMismatchError
+from orbi.modules.mod10_memory.models import GraphEdgeInput, GraphEntityAssertionInput
+from orbi.modules.mod10_memory.ports import (
+    ORBI_ASSERTION_META_KEY,
+    GraphDependencySummary,
+    GraphPruneResult,
+    GraphSeedCandidate,
+    GraphTraversalQuery,
+    RawEdgeRecord,
+    RawEdgeSource,
+    RawEntityAssertion,
+    RawEntityProfileRecord,
+    RawGraphSubgraph,
+)
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _extract_assertion_meta_and_clean_attrs(
+    raw_attributes: Any,
+) -> tuple[dict[str, Any], str | None, str | None]:
+    """Strip internal ``_orbi_meta`` and return ``(clean_attrs, asserted_entity_type, asserted_canonical_key)``."""
+    if not isinstance(raw_attributes, Mapping):
+        return {}, None, None
+    clean: dict[str, Any] = {}
+    asserted_type: str | None = None
+    asserted_key: str | None = None
+    for k, v in raw_attributes.items():
+        if k == ORBI_ASSERTION_META_KEY:
+            if isinstance(v, Mapping):
+                raw_t = v.get("entity_type")
+                raw_k = v.get("canonical_key")
+                if isinstance(raw_t, str) and raw_t.strip():
+                    asserted_type = raw_t.strip()
+                if isinstance(raw_k, str) and raw_k.strip():
+                    asserted_key = raw_k.strip()
+            continue
+        clean[k] = v
+    return clean, asserted_type, asserted_key
+
+
+def _term_matches_structural_value(term: str, value: str) -> bool:
+    if not value:
+        return False
+    t_low = term.lower()
+    v_low = value.lower()
+    norm_term = t_low.replace(" ", "_")
+    return (
+        v_low == t_low
+        or v_low == norm_term
+        or t_low in v_low
+        or norm_term in v_low
+    )
+
+
+class PostgresAuthoritativeGraphFactStore:
+    """PostgreSQL-transactional authoritative graph-fact store (ADR-010, ADR-011)."""
+
+    def __init__(self, pools: DatabasePools) -> None:
+        self._pools = pools
+
+    def write_unit_facts(
+        self,
+        conn: Any,
+        *,
+        tenant_id: UUID,
+        memory_unit_id: UUID,
+        graph_entities: Sequence[GraphEntityAssertionInput],
+        graph_edges: Sequence[GraphEdgeInput],
+    ) -> None:
+        """Persist entity assertions and directed edges atomically inside caller transaction ``conn``."""
+        for ent in graph_entities:
+            eid = ent.entity_id.strip()
+            etype = ent.entity_type.strip()
+            ckey = ent.canonical_key.strip()
+            if not eid or not etype or not ckey:
+                raise ValueError("Graph entity_id, entity_type, and canonical_key must be non-empty")
+
+            conn.execute(
+                """
+                INSERT INTO orbi_memory.memory_entities (
+                    tenant_id, entity_id, entity_type, canonical_key
+                )
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (tenant_id, entity_id) DO UPDATE
+                    SET updated_at = now()
+                """,
+                (tenant_id, eid, etype, ckey),
+            )
+
+            # Option 1A: preserve caller attributes cleanly and record per-assertion structural provenance.
+            raw_ent_attrs = ent.attributes if isinstance(ent.attributes, Mapping) else {}
+            stored_attrs = {
+                k: v for k, v in dict(raw_ent_attrs).items() if k != ORBI_ASSERTION_META_KEY
+            }
+            stored_attrs[ORBI_ASSERTION_META_KEY] = {
+                "entity_type": etype,
+                "canonical_key": ckey,
+            }
+
+            conn.execute(
+                """
+                INSERT INTO orbi_memory.memory_entity_assertions (
+                    assertion_id, tenant_id, entity_id, memory_unit_id, label, attributes
+                )
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, entity_id, memory_unit_id) DO UPDATE
+                    SET label = EXCLUDED.label,
+                        attributes = EXCLUDED.attributes,
+                        updated_at = now()
+                """,
+                (
+                    uuid4(),
+                    tenant_id,
+                    eid,
+                    memory_unit_id,
+                    ent.label.strip(),
+                    Jsonb(stored_attrs),
+                ),
+            )
+
+        for edge in graph_edges:
+            from_id = edge.from_entity_id.strip()
+            pred = edge.predicate.strip()
+            to_id = edge.to_entity_id.strip()
+            if not from_id or not pred or not to_id:
+                raise ValueError("Graph edge endpoints and predicate must be non-empty")
+
+            # Verify both endpoints exist inside this exact tenant (in addition to composite FK).
+            found = conn.execute(
+                """
+                SELECT entity_id
+                FROM orbi_memory.memory_entities
+                WHERE tenant_id = %s AND entity_id = ANY(%s)
+                """,
+                (tenant_id, [from_id, to_id]),
+            ).fetchall()
+            found_ids = {r["entity_id"] for r in found}
+            if from_id not in found_ids or to_id not in found_ids:
+                raise MemoryTenantMismatchError(
+                    f"Graph edge endpoints ({from_id!r}, {to_id!r}) must exist in tenant {tenant_id}"
+                )
+
+            edge_row = conn.execute(
+                """
+                INSERT INTO orbi_memory.memory_edges (
+                    edge_id, tenant_id, from_entity_id, predicate, to_entity_id
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, from_entity_id, predicate, to_entity_id) DO UPDATE
+                    SET updated_at = now()
+                RETURNING edge_id
+                """,
+                (uuid4(), tenant_id, from_id, pred, to_id),
+            ).fetchone()
+            assert edge_row is not None
+            conn.execute(
+                """
+                INSERT INTO orbi_memory.memory_edge_sources (
+                    tenant_id, edge_id, memory_unit_id, attributes, valid_from, valid_to
+                )
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (edge_id, memory_unit_id) DO UPDATE
+                    SET attributes = EXCLUDED.attributes,
+                        valid_from = EXCLUDED.valid_from,
+                        valid_to = EXCLUDED.valid_to
+                """,
+                (
+                    tenant_id,
+                    edge_row["edge_id"],
+                    memory_unit_id,
+                    Jsonb(dict(edge.attributes)),
+                    edge.valid_from,
+                    edge.valid_to,
+                ),
+            )
+
+    def list_entity_ids(
+        self,
+        *,
+        tenant_id: UUID,
+        entity_type: str | None = None,
+    ) -> set[str]:
+        """Return canonical ``entity_id`` values within ``tenant_id`` (optionally filtered by type)."""
+        with self._pools.memory_connection() as conn:
+            if entity_type is not None:
+                rows = conn.execute(
+                    """
+                    SELECT entity_id
+                    FROM orbi_memory.memory_entities
+                    WHERE tenant_id = %s AND lower(entity_type) = lower(%s)
+                    """,
+                    (tenant_id, entity_type.strip()),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT entity_id
+                    FROM orbi_memory.memory_entities
+                    WHERE tenant_id = %s
+                    """,
+                    (tenant_id,),
+                ).fetchall()
+        return {str(r["entity_id"]) for r in rows}
+
+    def load_active_entity_profiles(
+        self,
+        *,
+        tenant_id: UUID,
+        entity_types: Sequence[str] | None = None,
+    ) -> tuple[RawEntityProfileRecord, ...]:
+        """Load active entity assertions with total per-entity assertion counts for ``EntityResolver``."""
+        normalized_types = (
+            [et.strip().lower() for et in entity_types if et and et.strip()]
+            if entity_types is not None
+            else None
+        )
+        if normalized_types is not None and not normalized_types:
+            return ()
+
+        with self._pools.memory_connection() as conn:
+            if normalized_types is not None:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        e.entity_id,
+                        e.entity_type,
+                        e.canonical_key,
+                        a.memory_unit_id,
+                        a.label,
+                        a.attributes,
+                        u.summary,
+                        u.content
+                    FROM orbi_memory.memory_entities e
+                    JOIN orbi_memory.memory_entity_assertions a
+                      ON a.tenant_id = e.tenant_id AND a.entity_id = e.entity_id
+                    JOIN orbi_memory.memory_units u
+                      ON u.tenant_id = a.tenant_id AND u.memory_unit_id = a.memory_unit_id
+                    WHERE e.tenant_id = %s
+                      AND (
+                          lower(e.entity_type) = ANY(%s)
+                          OR lower(COALESCE(a.attributes -> '_orbi_meta' ->> 'entity_type', '')) = ANY(%s)
+                      )
+                      AND u.deletion_state = 'ACTIVE'
+                      AND u.recorded_to IS NULL
+                    ORDER BY e.entity_id ASC, a.created_at ASC
+                    """,
+                    (tenant_id, normalized_types, normalized_types),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        e.entity_id,
+                        e.entity_type,
+                        e.canonical_key,
+                        a.memory_unit_id,
+                        a.label,
+                        a.attributes,
+                        u.summary,
+                        u.content
+                    FROM orbi_memory.memory_entities e
+                    JOIN orbi_memory.memory_entity_assertions a
+                      ON a.tenant_id = e.tenant_id AND a.entity_id = e.entity_id
+                    JOIN orbi_memory.memory_units u
+                      ON u.tenant_id = a.tenant_id AND u.memory_unit_id = a.memory_unit_id
+                    WHERE e.tenant_id = %s
+                      AND u.deletion_state = 'ACTIVE'
+                      AND u.recorded_to IS NULL
+                    ORDER BY e.entity_id ASC, a.created_at ASC
+                    """,
+                    (tenant_id,),
+                ).fetchall()
+
+            if not rows:
+                return ()
+
+            entity_ids = list(dict.fromkeys(str(r["entity_id"]) for r in rows))
+            # Unfiltered total assertion counts per entity to enforce Option 1A legacy fail-closed checks.
+            total_rows = conn.execute(
+                """
+                SELECT entity_id, count(*) AS cnt
+                FROM orbi_memory.memory_entity_assertions
+                WHERE tenant_id = %s AND entity_id = ANY(%s)
+                GROUP BY entity_id
+                """,
+                (tenant_id, entity_ids),
+            ).fetchall()
+            totals_by_entity = {str(r["entity_id"]): int(r["cnt"]) for r in total_rows}
+
+        grouped_meta: dict[str, tuple[str, str]] = {}
+        grouped_assertions: dict[str, list[RawEntityAssertion]] = {}
+        for r in rows:
+            eid = str(r["entity_id"])
+            grouped_meta.setdefault(eid, (str(r["entity_type"]).strip(), str(r["canonical_key"]).strip()))
+            clean_attrs, asserted_type, asserted_key = _extract_assertion_meta_and_clean_attrs(
+                r["attributes"]
+            )
+            grouped_assertions.setdefault(eid, []).append(
+                RawEntityAssertion(
+                    entity_id=eid,
+                    memory_unit_id=r["memory_unit_id"],
+                    label=str(r["label"] or "").strip(),
+                    attributes=clean_attrs,
+                    asserted_entity_type=asserted_type,
+                    asserted_canonical_key=asserted_key,
+                    unit_summary=r["summary"],
+                    unit_content=r["content"],
+                )
+            )
+
+        profiles: list[RawEntityProfileRecord] = []
+        for eid, assertions in grouped_assertions.items():
+            etype, ckey = grouped_meta[eid]
+            total_cnt = totals_by_entity.get(eid, 0)
+            profiles.append(
+                RawEntityProfileRecord(
+                    tenant_id=tenant_id,
+                    entity_id=eid,
+                    entity_type=etype,
+                    canonical_key=ckey,
+                    assertions=tuple(assertions),
+                    total_assertion_count=total_cnt,
+                    assertions_complete=(total_cnt == len(assertions)),
+                )
+            )
+        return tuple(profiles)
+
+    def collect_deletion_dependencies(
+        self,
+        conn: Any,
+        *,
+        tenant_id: UUID,
+        memory_unit_ids: Sequence[UUID],
+    ) -> GraphDependencySummary:
+        """Collect non-plaintext assertion, entity, and edge IDs linked to ``memory_unit_ids``."""
+        targets = list(dict.fromkeys(memory_unit_ids))
+        if not targets:
+            return GraphDependencySummary(assertion_ids=(), entity_ids=(), edge_ids=())
+
+        assertion_rows = conn.execute(
+            """
+            SELECT assertion_id, entity_id
+            FROM orbi_memory.memory_entity_assertions
+            WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+            """,
+            (tenant_id, targets),
+        ).fetchall()
+        edge_source_rows = conn.execute(
+            """
+            SELECT edge_id
+            FROM orbi_memory.memory_edge_sources
+            WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+            """,
+            (tenant_id, targets),
+        ).fetchall()
+
+        assertion_ids = tuple(sorted({r["assertion_id"] for r in assertion_rows}, key=str))
+        entity_ids = tuple(sorted({str(r["entity_id"]) for r in assertion_rows}))
+        edge_ids = tuple(sorted({r["edge_id"] for r in edge_source_rows}, key=str))
+        return GraphDependencySummary(
+            assertion_ids=assertion_ids,
+            entity_ids=entity_ids,
+            edge_ids=edge_ids,
+        )
+
+    def prune_unit_facts(
+        self,
+        conn: Any,
+        *,
+        tenant_id: UUID,
+        memory_unit_ids: Sequence[UUID],
+        manifest_entity_ids: Sequence[str] = (),
+        manifest_edge_ids: Sequence[UUID] = (),
+    ) -> GraphPruneResult:
+        """Prune assertions, edge sources, and orphaned edges/entities inside caller transaction ``conn``."""
+        targets = list(dict.fromkeys(memory_unit_ids))
+        if not targets and not manifest_entity_ids and not manifest_edge_ids:
+            return GraphPruneResult(
+                deleted_assertions=0,
+                deleted_edge_sources=0,
+                deleted_orphan_edges=0,
+                deleted_orphan_entities=0,
+            )
+
+        affected_edge_ids: list[UUID] = []
+        affected_entity_ids: set[str] = set()
+
+        if targets:
+            affected_edge_rows = conn.execute(
+                """
+                SELECT DISTINCT edge_id
+                FROM orbi_memory.memory_edge_sources
+                WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+                """,
+                (tenant_id, targets),
+            ).fetchall()
+            affected_edge_ids = [r["edge_id"] for r in affected_edge_rows]
+
+            affected_entity_rows = conn.execute(
+                """
+                SELECT DISTINCT entity_id
+                FROM orbi_memory.memory_entity_assertions
+                WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+                """,
+                (tenant_id, targets),
+            ).fetchall()
+            affected_entity_ids = {str(r["entity_id"]) for r in affected_entity_rows}
+
+        for eid in manifest_entity_ids:
+            if eid:
+                affected_entity_ids.add(str(eid))
+        for edge_id in manifest_edge_ids:
+            if edge_id not in affected_edge_ids:
+                affected_edge_ids.append(edge_id)
+
+        if affected_edge_ids:
+            endpoint_rows = conn.execute(
+                """
+                SELECT from_entity_id, to_entity_id
+                FROM orbi_memory.memory_edges
+                WHERE tenant_id = %s AND edge_id = ANY(%s)
+                """,
+                (tenant_id, affected_edge_ids),
+            ).fetchall()
+            for er in endpoint_rows:
+                affected_entity_ids.add(str(er["from_entity_id"]))
+                affected_entity_ids.add(str(er["to_entity_id"]))
+
+        pruned_edge_sources = 0
+        pruned_assertions = 0
+        if targets:
+            pruned_edge_sources = conn.execute(
+                """
+                DELETE FROM orbi_memory.memory_edge_sources
+                WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+                """,
+                (tenant_id, targets),
+            ).rowcount
+
+            pruned_assertions = conn.execute(
+                """
+                DELETE FROM orbi_memory.memory_entity_assertions
+                WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+                """,
+                (tenant_id, targets),
+            ).rowcount
+
+        pruned_orphan_edges = 0
+        if affected_edge_ids:
+            pruned_orphan_edges = conn.execute(
+                """
+                DELETE FROM orbi_memory.memory_edges e
+                WHERE e.tenant_id = %s
+                  AND e.edge_id = ANY(%s)
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM orbi_memory.memory_edge_sources s
+                      WHERE s.tenant_id = e.tenant_id AND s.edge_id = e.edge_id
+                  )
+                """,
+                (tenant_id, affected_edge_ids),
+            ).rowcount
+
+        pruned_orphan_entities = 0
+        if affected_entity_ids:
+            pruned_orphan_entities = conn.execute(
+                """
+                DELETE FROM orbi_memory.memory_entities ent
+                WHERE ent.tenant_id = %s
+                  AND ent.entity_id = ANY(%s)
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM orbi_memory.memory_entity_assertions a
+                      WHERE a.tenant_id = ent.tenant_id AND a.entity_id = ent.entity_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM orbi_memory.memory_edges e
+                      WHERE e.tenant_id = ent.tenant_id
+                        AND (e.from_entity_id = ent.entity_id OR e.to_entity_id = ent.entity_id)
+                  )
+                """,
+                (tenant_id, list(affected_entity_ids)),
+            ).rowcount
+
+        return GraphPruneResult(
+            deleted_assertions=int(pruned_assertions),
+            deleted_edge_sources=int(pruned_edge_sources),
+            deleted_orphan_edges=int(pruned_orphan_edges),
+            deleted_orphan_entities=int(pruned_orphan_entities),
+        )
+
+    def verify_unit_facts_absent(
+        self,
+        conn: Any,
+        *,
+        tenant_id: UUID,
+        memory_unit_ids: Sequence[UUID],
+    ) -> tuple[int, int]:
+        """Return ``(remaining_assertions, remaining_edge_sources)`` inside caller transaction ``conn``."""
+        targets = list(dict.fromkeys(memory_unit_ids))
+        if not targets:
+            return (0, 0)
+
+        rem_assertions = conn.execute(
+            """
+            SELECT count(*) AS cnt
+            FROM orbi_memory.memory_entity_assertions
+            WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+            """,
+            (tenant_id, targets),
+        ).fetchone()
+        rem_edge_sources = conn.execute(
+            """
+            SELECT count(*) AS cnt
+            FROM orbi_memory.memory_edge_sources
+            WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+            """,
+            (tenant_id, targets),
+        ).fetchone()
+        return (
+            int(rem_assertions["cnt"]) if rem_assertions is not None else 0,
+            int(rem_edge_sources["cnt"]) if rem_edge_sources is not None else 0,
+        )
+
+
+class PostgresKnowledgeGraphQueryAdapter:
+    """Query-only PostgreSQL adapter implementing ``KnowledgeGraphQueryPort`` (ADR-011, ADR-013).
+
+    Makes ZERO authorization decisions and exposes ZERO no-op mutation methods. Every candidate
+    carries strictly match-specific or complete unfiltered per-record provenance for Phase B.
+    """
+
+    def __init__(self, pools: DatabasePools) -> None:
+        self._pools = pools
+
+    def find_seed_entities(
+        self,
+        *,
+        tenant_id: UUID,
+        terms: Sequence[str],
+        explicit_entity_ids: Sequence[str] = (),
+        limit: int = 25,
+    ) -> tuple[GraphSeedCandidate, ...]:
+        """Discover raw seed candidates with strictly match-specific provenance (Refinement #1 & Option 1A)."""
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+
+        candidates: list[GraphSeedCandidate] = []
+        seen_explicit: set[str] = set()
+        for sid in explicit_entity_ids:
+            cleaned = sid.strip()
+            if cleaned and cleaned not in seen_explicit:
+                seen_explicit.add(cleaned)
+                candidates.append(
+                    GraphSeedCandidate(
+                        entity_id=cleaned,
+                        source_memory_unit_ids=(),
+                        match_basis="explicit_subject_id",
+                        requires_all_sources_authorized=False,
+                    )
+                )
+
+        clean_terms: list[str] = []
+        seen_terms: set[str] = set()
+        for raw in terms:
+            t = raw.strip()
+            tl = t.lower()
+            if len(t) >= 2 and tl not in seen_terms:
+                seen_terms.add(tl)
+                clean_terms.append(t)
+        clean_terms = clean_terms[:16]
+
+        if not clean_terms:
+            return tuple(candidates[:limit])
+
+        with self._pools.memory_connection() as conn:
+            # 1. Structural matches on memory_entities (entity_id / canonical_key) AND per-assertion
+            #    _orbi_meta.canonical_key. Every structural match is verified against UNFILTERED
+            #    memory_entity_assertions so we never rely on incident edges or partial subsets.
+            ent_predicates: list[str] = []
+            ent_params: list[Any] = [tenant_id]
+            meta_predicates: list[str] = []
+            meta_params: list[Any] = [tenant_id]
+            for term in clean_terms:
+                norm_key = term.lower().replace(" ", "_")
+                pat = f"%{_escape_like(term)}%"
+                pat_key = f"%{_escape_like(norm_key)}%"
+                ent_predicates.append(
+                    "(lower(entity_id) = lower(%s) OR lower(canonical_key) = lower(%s) "
+                    "OR canonical_key ILIKE %s ESCAPE '\\' OR entity_id ILIKE %s ESCAPE '\\')"
+                )
+                ent_params.extend([term, norm_key, pat_key, pat])
+
+                meta_predicates.append(
+                    "(lower(COALESCE(attributes -> '_orbi_meta' ->> 'canonical_key', '')) = lower(%s) "
+                    "OR lower(COALESCE(attributes -> '_orbi_meta' ->> 'canonical_key', '')) = lower(%s) "
+                    "OR COALESCE(attributes -> '_orbi_meta' ->> 'canonical_key', '') ILIKE %s ESCAPE '\\' "
+                    "OR COALESCE(attributes -> '_orbi_meta' ->> 'canonical_key', '') ILIKE %s ESCAPE '\\')"
+                )
+                meta_params.extend([term, norm_key, pat_key, pat])
+
+            ent_rows = conn.execute(
+                f"""
+                SELECT entity_id, canonical_key
+                FROM orbi_memory.memory_entities
+                WHERE tenant_id = %s
+                  AND ({" OR ".join(ent_predicates)})
+                ORDER BY entity_id ASC
+                LIMIT %s
+                """,
+                (*ent_params, max(limit * 2, 50)),
+            ).fetchall()
+
+            meta_rows = conn.execute(
+                f"""
+                SELECT DISTINCT entity_id
+                FROM orbi_memory.memory_entity_assertions
+                WHERE tenant_id = %s
+                  AND ({" OR ".join(meta_predicates)})
+                ORDER BY entity_id ASC
+                LIMIT %s
+                """,
+                (*meta_params, max(limit * 2, 50)),
+            ).fetchall()
+
+            structural_entity_map: dict[str, str] = {
+                str(r["entity_id"]): str(r["canonical_key"]) for r in ent_rows
+            }
+            for mr in meta_rows:
+                structural_entity_map.setdefault(str(mr["entity_id"]), "")
+
+            if structural_entity_map:
+                # Fetch ALL assertions (unfiltered by user/visibility/deletion) for matched entities
+                # to enforce Option 1A match-specific and all-assertions legacy provenance rules.
+                all_struct_assertions = conn.execute(
+                    """
+                    SELECT entity_id, memory_unit_id, attributes
+                    FROM orbi_memory.memory_entity_assertions
+                    WHERE tenant_id = %s
+                      AND entity_id = ANY(%s)
+                    ORDER BY entity_id ASC, created_at ASC, memory_unit_id ASC
+                    """,
+                    (tenant_id, list(structural_entity_map.keys())),
+                ).fetchall()
+
+                assertions_by_eid: dict[str, list[tuple[UUID, str | None]]] = {}
+                for ar in all_struct_assertions:
+                    _, _, asserted_key = _extract_assertion_meta_and_clean_attrs(ar["attributes"])
+                    assertions_by_eid.setdefault(str(ar["entity_id"]), []).append(
+                        (ar["memory_unit_id"], asserted_key)
+                    )
+
+                for eid in sorted(structural_entity_map.keys()):
+                    all_rows = assertions_by_eid.get(eid, [])
+                    if not all_rows:
+                        # Fail closed: edge-only entity with zero assertions has no structural provenance.
+                        continue
+
+                    table_ckey = structural_entity_map[eid]
+                    eid_matched = any(_term_matches_structural_value(t, eid) for t in clean_terms)
+                    table_ckey_matched = bool(table_ckey) and any(
+                        _term_matches_structural_value(t, table_ckey) for t in clean_terms
+                    )
+
+                    # Collect assertions whose OWN _orbi_meta explicitly matches the query term.
+                    meta_matching_mids: list[UUID] = []
+                    has_legacy_assertion = False
+                    for mid, asserted_key in all_rows:
+                        if asserted_key is None:
+                            has_legacy_assertion = True
+                            continue
+                        key_matches = any(
+                            _term_matches_structural_value(t, asserted_key) for t in clean_terms
+                        )
+                        if eid_matched or key_matches:
+                            meta_matching_mids.append(mid)
+
+                    if meta_matching_mids:
+                        candidates.append(
+                            GraphSeedCandidate(
+                                entity_id=eid,
+                                source_memory_unit_ids=tuple(dict.fromkeys(meta_matching_mids)),
+                                match_basis="structural_key",
+                                requires_all_sources_authorized=False,
+                            )
+                        )
+                    elif has_legacy_assertion and (eid_matched or table_ckey_matched):
+                        # Option 1A legacy structural rule: MUST authorize ALL assertions on this entity
+                        # before trusting table-level entity_id/canonical_key provenance.
+                        all_mids = tuple(dict.fromkeys(mid for mid, _ in all_rows))
+                        candidates.append(
+                            GraphSeedCandidate(
+                                entity_id=eid,
+                                source_memory_unit_ids=all_mids,
+                                match_basis="structural_key",
+                                requires_all_sources_authorized=True,
+                            )
+                        )
+
+            # 2. Assertion-label matches: strictly match-specific memory_unit_ids from ONLY the
+            #    exact assertion rows whose label matched a query term (never unioned across entity).
+            lbl_predicates: list[str] = []
+            lbl_params: list[Any] = [tenant_id]
+            for term in clean_terms:
+                pat = f"%{_escape_like(term)}%"
+                lbl_predicates.append("a.label ILIKE %s ESCAPE '\\'")
+                lbl_params.append(pat)
+
+            lbl_rows = conn.execute(
+                f"""
+                SELECT a.entity_id, a.memory_unit_id
+                FROM orbi_memory.memory_entity_assertions a
+                WHERE a.tenant_id = %s
+                  AND ({" OR ".join(lbl_predicates)})
+                ORDER BY a.entity_id ASC, a.memory_unit_id ASC
+                LIMIT %s
+                """,
+                (*lbl_params, max(limit * 4, 100)),
+            ).fetchall()
+
+            lbl_mids_by_eid: dict[str, list[UUID]] = {}
+            for r in lbl_rows:
+                lbl_mids_by_eid.setdefault(str(r["entity_id"]), []).append(r["memory_unit_id"])
+            for eid, mids in lbl_mids_by_eid.items():
+                candidates.append(
+                    GraphSeedCandidate(
+                        entity_id=eid,
+                        source_memory_unit_ids=tuple(dict.fromkeys(mids)),
+                        match_basis="assertion_label",
+                        requires_all_sources_authorized=False,
+                    )
+                )
+
+        return tuple(candidates)
+
+    def traverse_subgraph(
+        self,
+        *,
+        tenant_id: UUID,
+        query: GraphTraversalQuery,
+    ) -> RawGraphSubgraph:
+        """Expand bounded ``1..max_hops`` raw subgraph within ``tenant_id`` (zero authz decisions)."""
+        seeds = tuple(dict.fromkeys(s.strip() for s in query.seed_entity_ids if s and s.strip()))
+        if not seeds:
+            return RawGraphSubgraph(seed_entity_ids=(), entities=(), edges=(), truncated=False)
+
+        truncated = False
+        with self._pools.memory_connection() as conn:
+            frontier: set[str] = set(seeds)
+            visited_entities: set[str] = set(seeds)
+            candidate_edge_rows: dict[UUID, Mapping[str, Any]] = {}
+
+            for _hop in range(query.max_hops):
+                if not frontier or len(candidate_edge_rows) >= query.max_edges:
+                    if frontier and len(candidate_edge_rows) >= query.max_edges:
+                        truncated = True
+                    break
+
+                frontier_list = sorted(frontier)
+                rows = conn.execute(
+                    """
+                    SELECT edge_id, tenant_id, from_entity_id, predicate, to_entity_id
+                    FROM orbi_memory.memory_edges
+                    WHERE tenant_id = %s
+                      AND (from_entity_id = ANY(%s) OR to_entity_id = ANY(%s))
+                    ORDER BY edge_id ASC
+                    """,
+                    (tenant_id, frontier_list, frontier_list),
+                ).fetchall()
+
+                degree_used: dict[str, int] = {}
+                next_frontier: set[str] = set()
+                for row in rows:
+                    edge_id = row["edge_id"]
+                    if edge_id in candidate_edge_rows:
+                        continue
+                    if len(candidate_edge_rows) >= query.max_edges:
+                        truncated = True
+                        break
+
+                    from_id = str(row["from_entity_id"])
+                    to_id = str(row["to_entity_id"])
+                    # Enforce deterministic per-node degree cap across frontier nodes.
+                    frontier_endpoints = [ep for ep in (from_id, to_id) if ep in frontier]
+                    if frontier_endpoints and all(
+                        degree_used.get(ep, 0) >= query.max_degree_per_node
+                        for ep in frontier_endpoints
+                    ):
+                        truncated = True
+                        continue
+
+                    for ep in frontier_endpoints:
+                        degree_used[ep] = degree_used.get(ep, 0) + 1
+
+                    candidate_edge_rows[edge_id] = row
+                    for endpoint in (from_id, to_id):
+                        if endpoint not in visited_entities:
+                            visited_entities.add(endpoint)
+                            next_frontier.add(endpoint)
+
+                frontier = next_frontier
+
+            # Fetch complete unfiltered edge sources for discovered edges.
+            edge_sources_by_id: dict[UUID, list[RawEdgeSource]] = {}
+            if candidate_edge_rows:
+                edge_source_rows = conn.execute(
+                    """
+                    SELECT edge_id, memory_unit_id, attributes, valid_from, valid_to
+                    FROM orbi_memory.memory_edge_sources
+                    WHERE tenant_id = %s
+                      AND edge_id = ANY(%s)
+                    ORDER BY created_at ASC, memory_unit_id ASC
+                    """,
+                    (tenant_id, list(candidate_edge_rows.keys())),
+                ).fetchall()
+                for sr in edge_source_rows:
+                    edge_sources_by_id.setdefault(sr["edge_id"], []).append(
+                        RawEdgeSource(
+                            edge_id=sr["edge_id"],
+                            memory_unit_id=sr["memory_unit_id"],
+                            attributes=dict(sr["attributes"] or {}),
+                            valid_from=sr["valid_from"],
+                            valid_to=sr["valid_to"],
+                        )
+                    )
+
+            # Fetch complete unfiltered entity rows and ALL assertions for visited entities
+            # (establishing completeness for Option 1A legacy structural metadata checks).
+            entity_rows = conn.execute(
+                """
+                SELECT tenant_id, entity_id, entity_type, canonical_key
+                FROM orbi_memory.memory_entities
+                WHERE tenant_id = %s
+                  AND entity_id = ANY(%s)
+                ORDER BY entity_id ASC
+                """,
+                (tenant_id, list(visited_entities)),
+            ).fetchall()
+
+            assertion_rows = conn.execute(
+                """
+                SELECT entity_id, memory_unit_id, label, attributes
+                FROM orbi_memory.memory_entity_assertions
+                WHERE tenant_id = %s
+                  AND entity_id = ANY(%s)
+                ORDER BY created_at ASC, memory_unit_id ASC
+                """,
+                (tenant_id, list(visited_entities)),
+            ).fetchall()
+
+        assertions_by_entity: dict[str, list[RawEntityAssertion]] = {}
+        for ar in assertion_rows:
+            clean_attrs, asserted_type, asserted_key = _extract_assertion_meta_and_clean_attrs(
+                ar["attributes"]
+            )
+            assertions_by_entity.setdefault(str(ar["entity_id"]), []).append(
+                RawEntityAssertion(
+                    entity_id=str(ar["entity_id"]),
+                    memory_unit_id=ar["memory_unit_id"],
+                    label=str(ar["label"] or ""),
+                    attributes=clean_attrs,
+                    asserted_entity_type=asserted_type,
+                    asserted_canonical_key=asserted_key,
+                )
+            )
+
+        raw_entities = tuple(
+            RawEntityProfileRecord(
+                tenant_id=er["tenant_id"],
+                entity_id=str(er["entity_id"]),
+                entity_type=str(er["entity_type"]),
+                canonical_key=str(er["canonical_key"]),
+                assertions=tuple(assertions_by_entity.get(str(er["entity_id"]), ())),
+                total_assertion_count=len(assertions_by_entity.get(str(er["entity_id"]), ())),
+                assertions_complete=True,
+            )
+            for er in entity_rows
+        )
+
+        raw_edges = tuple(
+            RawEdgeRecord(
+                edge_id=eid,
+                tenant_id=er["tenant_id"],
+                from_entity_id=str(er["from_entity_id"]),
+                predicate=str(er["predicate"]),
+                to_entity_id=str(er["to_entity_id"]),
+                sources=tuple(edge_sources_by_id.get(eid, ())),
+            )
+            for eid, er in candidate_edge_rows.items()
+        )
+
+        return RawGraphSubgraph(
+            seed_entity_ids=seeds,
+            entities=raw_entities,
+            edges=raw_edges,
+            truncated=truncated,
+        )

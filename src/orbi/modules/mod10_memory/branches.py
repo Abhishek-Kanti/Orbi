@@ -22,6 +22,11 @@ from orbi.modules.mod10_memory.errors import (
     EmbeddingUnavailableError,
     EmbeddingValidationError,
 )
+from orbi.modules.mod10_memory.graph_authz import (
+    authorize_and_reconstruct_graph,
+    authorize_seed_candidates,
+)
+from orbi.modules.mod10_memory.graph_pg import PostgresKnowledgeGraphQueryAdapter
 from orbi.modules.mod10_memory.models import (
     BranchCandidate,
     BranchResult,
@@ -31,6 +36,12 @@ from orbi.modules.mod10_memory.models import (
     TemporalConstraint,
     TemporalQueryMode,
     VisibilityScope,
+)
+from orbi.modules.mod10_memory.ports import (
+    GraphTraversalQuery,
+    KnowledgeGraphQueryPort,
+    MAX_BOUNDED_GRAPH_HOPS,
+    RetrievalBranchRequest,
 )
 from orbi.modules.mod10_memory.store import (
     MemoryFoundationStore,
@@ -103,6 +114,18 @@ class PostgresFtsBranch:
     ) -> None:
         self._pools = pools
         self._authz_gate = authz_gate
+
+    def execute(self, request: RetrievalBranchRequest) -> BranchResult:
+        """Single-path ``RetrievalBranchPort`` entry point delegating directly to ``retrieve_authorized``."""
+        return self.retrieve_authorized(
+            query=request.query,
+            auth_ctx=request.auth_ctx,
+            top_k=request.top_k,
+            temporal_constraint=request.temporal_constraint,
+            visibility_scope=request.visibility_scope,
+            subject_entity_ids=request.subject_entity_ids,
+            now_utc=request.now_utc,
+        )
 
     def retrieve_authorized(
         self,
@@ -328,6 +351,18 @@ class PgVectorBranch:
     @property
     def default_min_cosine_similarity(self) -> float:
         return self._default_min_cosine_similarity
+
+    def execute(self, request: RetrievalBranchRequest) -> BranchResult:
+        """Single-path ``RetrievalBranchPort`` entry point delegating directly to ``retrieve_authorized``."""
+        return self.retrieve_authorized(
+            query=request.query,
+            auth_ctx=request.auth_ctx,
+            top_k=request.top_k,
+            temporal_constraint=request.temporal_constraint,
+            visibility_scope=request.visibility_scope,
+            subject_entity_ids=request.subject_entity_ids,
+            now_utc=request.now_utc,
+        )
 
     def retrieve_authorized(
         self,
@@ -564,18 +599,25 @@ _GRAPH_STOP_WORDS: frozenset[str] = frozenset(
 )
 
 
-class PostgresGraphBranch:
-    """PostgreSQL-native 1-2 hop graph retrieval branch with independent per-source authorization.
+_GRAPH_PATH_HOP_WEIGHTS: dict[int, float] = {
+    1: 0.8,
+    2: 0.5,
+    3: 0.35,
+    4: 0.25,
+    5: 0.18,
+}
 
-    Enforces `DOC-HLD-001` §4 Stage 3 source-level graph invariants:
-    - Seeds entities strictly within ``auth_ctx.tenant_id``, and authorizes every assertion-label
-      seed source via ``BranchAuthzFilter`` so private assertion labels cannot act as an inference
-      oracle for unauthorized actors.
-    - Delegates 1-2 hop expansion and independent per-source tombstone + OpenFGA checks to
-      ``MemoryFoundationStore.traverse_authorized_graph(...)`` (zero permission unioning;
-      any path depending on an unauthorized or tombstoned source is dropped; missing provenance
-      fails closed).
-    - Projects surviving authorized ``source_memory_unit_ids`` into ranked ``BranchCandidate``s.
+
+class PostgresGraphBranch:
+    """Two-phase bounded ``1..5`` hop graph retrieval branch backed by ``KnowledgeGraphQueryPort``.
+
+    Enforces ADR-013 two-phase source-level graph invariants:
+    - Phase A delegates raw seed discovery and bounded ``1..5`` hop expansion strictly to
+      ``KnowledgeGraphQueryPort`` (zero direct graph SQL inside the branch).
+    - Phase B delegates match-specific seed authorization, independent edge-source and
+      entity-assertion authorization (with Option 1A structural metadata protection), and
+      post-authorization path reconstruction strictly to ``graph_authz`` + ``BranchAuthzFilter``.
+    - Preserves exact 1-hop (``0.8``) and 2-hop (``0.5``) weights and default ``max_hops=2``.
     """
 
     branch_name: str = "graph"
@@ -584,12 +626,35 @@ class PostgresGraphBranch:
         self,
         pools: DatabasePools,
         *,
-        store: MemoryFoundationStore,
+        store: MemoryFoundationStore | None = None,
         authz_gate: BranchAuthzFilter | None = None,
+        graph_query_port: KnowledgeGraphQueryPort | None = None,
     ) -> None:
         self._pools = pools
         self._store = store
-        self._authz_gate = authz_gate or store.authz_gate
+        resolved_gate = authz_gate or (store.authz_gate if store is not None else None)
+        if resolved_gate is None:
+            raise ValueError("PostgresGraphBranch requires authz_gate or store")
+        self._authz_gate = resolved_gate
+        self._graph_query_port: KnowledgeGraphQueryPort = (
+            graph_query_port
+            or (store.graph_query_port if store is not None else PostgresKnowledgeGraphQueryAdapter(pools))
+        )
+
+    def execute(self, request: RetrievalBranchRequest) -> BranchResult:
+        """Single-path ``RetrievalBranchPort`` entry point delegating directly to ``retrieve_authorized``."""
+        return self.retrieve_authorized(
+            query=request.query,
+            auth_ctx=request.auth_ctx,
+            top_k=request.top_k,
+            max_hops=request.max_hops,
+            entity_hints=request.query_plan.entities,
+            subject_entity_ids=request.subject_entity_ids,
+            keywords=request.query_plan.keywords,
+            temporal_constraint=request.temporal_constraint,
+            visibility_scope=request.visibility_scope,
+            now_utc=request.now_utc,
+        )
 
     def _resolve_seed_entity_ids(
         self,
@@ -600,20 +665,7 @@ class PostgresGraphBranch:
         keywords: Sequence[str],
         active_belief_only: bool = True,
     ) -> tuple[tuple[str, ...], bool, str]:
-        """Match tenant-scoped graph entity IDs from explicit IDs, entity hints, and keywords.
-
-        Assertion-label matches are authorized strictly through PostgreSQL tombstone/owner checks
-        and ``BranchAuthzFilter`` (fail-closed) so a private assertion label can never seed a
-        convergent shared entity for an unauthorized actor.
-
-        Returns ``(seed_entity_ids, failed_closed, reason)``.
-        """
-        seeds: list[str] = []
-        for sid in subject_entity_ids:
-            cleaned = sid.strip()
-            if cleaned and cleaned not in seeds:
-                seeds.append(cleaned)
-
+        """Discover raw seeds via ``KnowledgeGraphQueryPort`` and authorize match-specific provenance."""
         terms: list[str] = []
         seen_terms: set[str] = set()
         for raw in (*entity_hints, *keywords):
@@ -624,81 +676,19 @@ class PostgresGraphBranch:
                 terms.append(t)
         terms = terms[:16]
 
-        if not terms:
-            return (tuple(seeds), False, "OK")
-
-        label_candidates: list[tuple[str, UUID]] = []
-        with self._pools.memory_connection() as conn:
-            # 1. Match structural canonical_key / entity_id in memory_entities within tenant_id.
-            ent_predicates: list[str] = []
-            ent_params: list[Any] = [auth_ctx.tenant_id]
-            for term in terms:
-                norm_key = term.lower().replace(" ", "_")
-                pat = f"%{_escape_like(term)}%"
-                pat_key = f"%{_escape_like(norm_key)}%"
-                ent_predicates.append(
-                    "(lower(entity_id) = lower(%s) OR lower(canonical_key) = lower(%s) "
-                    "OR canonical_key ILIKE %s ESCAPE '\\' OR entity_id ILIKE %s ESCAPE '\\')"
-                )
-                ent_params.extend([term, norm_key, pat_key, pat])
-
-            ent_rows = conn.execute(
-                f"""
-                SELECT DISTINCT entity_id
-                FROM orbi_memory.memory_entities
-                WHERE tenant_id = %s
-                  AND ({" OR ".join(ent_predicates)})
-                ORDER BY entity_id ASC
-                LIMIT 25
-                """,
-                tuple(ent_params),
-            ).fetchall()
-            for r in ent_rows:
-                eid = str(r["entity_id"])
-                if eid not in seeds:
-                    seeds.append(eid)
-
-            # 2. Match assertion labels ONLY on non-tombstoned rows visible to actor, then verify OpenFGA.
-            lbl_predicates: list[str] = []
-            lbl_params: list[Any] = [auth_ctx.tenant_id, auth_ctx.actor_principal]
-            for term in terms:
-                pat = f"%{_escape_like(term)}%"
-                lbl_predicates.append("a.label ILIKE %s ESCAPE '\\'")
-                lbl_params.append(pat)
-
-            lbl_rows = conn.execute(
-                f"""
-                SELECT a.entity_id, a.memory_unit_id
-                FROM orbi_memory.memory_entity_assertions a
-                JOIN orbi_memory.memory_units u
-                  ON u.tenant_id = a.tenant_id
-                 AND u.memory_unit_id = a.memory_unit_id
-                WHERE a.tenant_id = %s
-                  AND u.deletion_state = 'ACTIVE'
-                  AND (u.visibility_scope <> 'private_user' OR u.owner_principal = %s)
-                  AND ({" OR ".join(lbl_predicates)})
-                ORDER BY a.entity_id ASC, a.memory_unit_id ASC
-                LIMIT 50
-                """,
-                tuple(lbl_params),
-            ).fetchall()
-            for r in lbl_rows:
-                label_candidates.append((str(r["entity_id"]), r["memory_unit_id"]))
-
-        if label_candidates:
-            gate = self._authz_gate.filter_authorized_active_ids(
-                auth_ctx=auth_ctx,
-                candidate_ids=[mid for _, mid in label_candidates],
-                active_belief_only=active_belief_only,
-            )
-            if gate.failed_closed:
-                return ((), True, gate.reason)
-            authorized_mids = set(gate.authorized_ids)
-            for eid, mid in label_candidates:
-                if mid in authorized_mids and eid not in seeds:
-                    seeds.append(eid)
-
-        return (tuple(seeds[:25]), False, "OK")
+        raw_candidates = self._graph_query_port.find_seed_entities(
+            tenant_id=auth_ctx.tenant_id,
+            terms=terms,
+            explicit_entity_ids=subject_entity_ids,
+            limit=25,
+        )
+        return authorize_seed_candidates(
+            auth_ctx=auth_ctx,
+            candidates=raw_candidates,
+            authz_gate=self._authz_gate,
+            active_belief_only=active_belief_only,
+            limit=25,
+        )
 
     def retrieve_authorized(
         self,
@@ -713,12 +703,15 @@ class PostgresGraphBranch:
         temporal_constraint: TemporalConstraint | None = None,
         visibility_scope: VisibilityScope | None = None,
         now_utc: datetime | None = None,
+        max_degree_per_node: int = 64,
+        max_edges: int = 256,
+        max_paths: int = 64,
     ) -> BranchResult:
-        """Seed tenant entities, run source-authorized 1-2 hop traversal, and project ranked MemoryUnits."""
+        """Seed tenant entities, run two-phase ``1..max_hops`` traversal, and project ranked MemoryUnits."""
         if top_k < 1 or top_k > 100:
             raise ValueError("top_k must be between 1 and 100")
-        if max_hops < 1 or max_hops > 2:
-            raise ValueError("max_hops must be 1 or 2")
+        if max_hops < 1 or max_hops > MAX_BOUNDED_GRAPH_HOPS:
+            raise ValueError(f"max_hops must be between 1 and {MAX_BOUNDED_GRAPH_HOPS}")
 
         resolved_now = now_utc or datetime.now(timezone.utc)
         bt_clauses, bt_params, active_belief_only = build_bitemporal_sql_predicate(
@@ -758,11 +751,24 @@ class PostgresGraphBranch:
                 reason="NO_SEED_ENTITIES",
             )
 
-        # 1. Source-level tombstone + OpenFGA authorized 1-2 hop traversal (zero permission unioning).
-        traversal = self._store.traverse_authorized_graph(
+        # Phase A: Bounded raw subgraph expansion via KnowledgeGraphQueryPort.
+        subgraph = self._graph_query_port.traverse_subgraph(
+            tenant_id=auth_ctx.tenant_id,
+            query=GraphTraversalQuery(
+                seed_entity_ids=seed_ids,
+                max_hops=max_hops,
+                max_degree_per_node=max_degree_per_node,
+                max_edges=max_edges,
+                max_paths=max_paths,
+            ),
+        )
+        # Phase B: Mandatory three-stage source-level authorization & post-authz path reconstruction.
+        traversal = authorize_and_reconstruct_graph(
             auth_ctx=auth_ctx,
-            seed_entity_ids=seed_ids,
+            subgraph=subgraph,
+            authz_gate=self._authz_gate,
             max_hops=max_hops,
+            max_paths=max_paths,
             active_belief_only=active_belief_only,
         )
         if traversal.failed_closed:
@@ -786,10 +792,10 @@ class PostgresGraphBranch:
                 source_scores[mid] = source_scores.get(mid, 0.0) + weight
                 source_hops[mid] = min(source_hops.get(mid, hop), hop)
 
-        # Authorized multi-hop paths contribute hop-decayed weights (1-hop > 2-hop).
+        # Authorized multi-hop paths contribute hop-decayed weights (exact 1-hop=0.8, 2-hop=0.5 parity).
         for path in traversal.paths:
             hop_count = len(path.edges)
-            path_weight = 0.8 if hop_count == 1 else 0.5
+            path_weight = _GRAPH_PATH_HOP_WEIGHTS.get(hop_count, 0.15)
             for mid in path.source_memory_unit_ids:
                 source_scores[mid] = source_scores.get(mid, 0.0) + path_weight
                 source_hops[mid] = min(source_hops.get(mid, hop_count), hop_count)
@@ -903,6 +909,9 @@ class PostgresGraphBranch:
         )
 
 
+GraphRetrievalBranch = PostgresGraphBranch
+
+
 class TemporalBranch:
     """Selective PostgreSQL bitemporal retrieval branch (``CURRENT``, ``HISTORICAL``, ``RANGE``).
 
@@ -920,6 +929,25 @@ class TemporalBranch:
     ) -> None:
         self._pools = pools
         self._authz_gate = authz_gate
+
+    def execute(self, request: RetrievalBranchRequest) -> BranchResult:
+        """Single-path ``RetrievalBranchPort`` entry point delegating directly to ``retrieve_authorized``."""
+        tc = request.temporal_constraint or request.query_plan.temporal_constraint
+        if tc is None:
+            return BranchResult(
+                branch_name=self.branch_name,
+                candidates=(),
+                reason="NO_TEMPORAL_CONSTRAINT",
+            )
+        return self.retrieve_authorized(
+            auth_ctx=request.auth_ctx,
+            temporal_constraint=tc,
+            top_k=request.top_k,
+            keywords=request.query_plan.keywords,
+            subject_entity_ids=request.subject_entity_ids,
+            visibility_scope=request.visibility_scope,
+            now_utc=request.now_utc,
+        )
 
     def retrieve_authorized(
         self,

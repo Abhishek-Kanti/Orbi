@@ -27,6 +27,13 @@ from uuid import UUID
 from orbi.db.pool import DatabasePools
 from orbi.modules.mod10_memory.authz_gate import BranchAuthzFilter
 from orbi.modules.mod10_memory.errors import MemoryAuthorizationUnavailableError
+from orbi.modules.mod10_memory.graph_authz import (
+    REDACTED_CANONICAL_KEY,
+    REDACTED_ENTITY_TYPE,
+    resolve_authorized_structural_metadata,
+)
+from orbi.modules.mod10_memory.graph_pg import PostgresAuthoritativeGraphFactStore
+from orbi.modules.mod10_memory.ports import AuthoritativeGraphFactStore
 from orbi.modules.mod10_memory.models import (
     EntityAttributeCategory,
     EntityCandidateOption,
@@ -341,9 +348,13 @@ class EntityResolver:
         pools: DatabasePools,
         *,
         authz_filter: BranchAuthzFilter,
+        graph_fact_store: AuthoritativeGraphFactStore | None = None,
     ) -> None:
         self._pools = pools
         self._authz_filter = authz_filter
+        self._graph_fact_store: AuthoritativeGraphFactStore = (
+            graph_fact_store or PostgresAuthoritativeGraphFactStore(pools)
+        )
 
     def resolve_mentions(
         self,
@@ -400,16 +411,10 @@ class EntityResolver:
         distinguishing_hint: str = "",
     ) -> tuple[str, str]:
         """Allocate a collision-free canonical ``(entity_id, canonical_key)`` within ``tenant_id``."""
-        with self._pools.memory_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT entity_id
-                FROM orbi_memory.memory_entities
-                WHERE tenant_id = %s AND lower(entity_type) = lower(%s)
-                """,
-                (tenant_id, entity_type.strip()),
-            ).fetchall()
-        existing = {str(r["entity_id"]) for r in rows}
+        existing = self._graph_fact_store.list_entity_ids(
+            tenant_id=tenant_id,
+            entity_type=entity_type.strip(),
+        )
         return self._allocate_entity_id_from_set(
             entity_type=entity_type,
             surface_name=surface_name,
@@ -428,47 +433,24 @@ class EntityResolver:
         entity_types: Sequence[str],
     ) -> tuple[dict[str, list[_AuthorizedEntityProfile]], set[str]]:
         """Load active entity profiles strictly filtered by ``BranchAuthzFilter``."""
-        with self._pools.memory_connection() as conn:
-            # Fetch existing entity IDs (names only, used strictly to avoid PK collisions on CREATE_NEW).
-            id_rows = conn.execute(
-                """
-                SELECT entity_id
-                FROM orbi_memory.memory_entities
-                WHERE tenant_id = %s
-                """,
-                (auth_ctx.tenant_id,),
-            ).fetchall()
-            existing_ids = {str(r["entity_id"]) for r in id_rows}
-
-            assertion_rows = conn.execute(
-                """
-                SELECT
-                    e.entity_id,
-                    e.entity_type,
-                    e.canonical_key,
-                    a.memory_unit_id,
-                    a.label,
-                    a.attributes,
-                    u.summary,
-                    u.content
-                FROM orbi_memory.memory_entities e
-                JOIN orbi_memory.memory_entity_assertions a
-                  ON a.tenant_id = e.tenant_id AND a.entity_id = e.entity_id
-                JOIN orbi_memory.memory_units u
-                  ON u.tenant_id = a.tenant_id AND u.memory_unit_id = a.memory_unit_id
-                WHERE e.tenant_id = %s
-                  AND lower(e.entity_type) = ANY(%s)
-                  AND u.deletion_state = 'ACTIVE'
-                  AND u.recorded_to IS NULL
-                ORDER BY e.entity_id ASC, a.created_at ASC
-                """,
-                (auth_ctx.tenant_id, [et.lower() for et in entity_types]),
-            ).fetchall()
-
-        if not assertion_rows:
+        existing_ids = self._graph_fact_store.list_entity_ids(tenant_id=auth_ctx.tenant_id)
+        raw_profiles = self._graph_fact_store.load_active_entity_profiles(
+            tenant_id=auth_ctx.tenant_id,
+            entity_types=[et.lower() for et in entity_types],
+        )
+        if not raw_profiles:
             return {}, existing_ids
 
-        source_unit_ids = list(dict.fromkeys(r["memory_unit_id"] for r in assertion_rows))
+        source_unit_ids = list(
+            dict.fromkeys(
+                a.memory_unit_id
+                for prof in raw_profiles
+                for a in prof.assertions
+            )
+        )
+        if not source_unit_ids:
+            return {}, existing_ids
+
         authz_result = self._authz_filter.filter_authorized_active_ids(
             auth_ctx=auth_ctx,
             candidate_ids=source_unit_ids,
@@ -482,52 +464,55 @@ class EntityResolver:
         if not authorized_ids:
             return {}, existing_ids
 
-        by_entity: dict[str, _AuthorizedEntityProfile] = {}
-        for row in assertion_rows:
-            unit_id = row["memory_unit_id"]
-            if unit_id not in authorized_ids:
-                continue
-            eid = str(row["entity_id"])
-            etype = str(row["entity_type"]).strip().lower()
-            ckey = str(row["canonical_key"]).strip()
-            profile = by_entity.get(eid)
-            if profile is None:
-                profile = _AuthorizedEntityProfile(
-                    entity_id=eid,
-                    entity_type=etype,
-                    canonical_key=ckey,
-                )
-                by_entity[eid] = profile
-
-            profile.source_memory_unit_ids.append(unit_id)
-            label = str(row["label"] or "").strip()
-            if label and label not in profile.labels:
-                profile.labels.append(label)
-
-            raw_attrs = dict(row["attributes"] or {})
-            raw_aliases = raw_attrs.get("aliases") or raw_attrs.get("alias")
-            if isinstance(raw_aliases, str) and raw_aliases.strip():
-                profile.aliases.add(raw_aliases.strip())
-            elif isinstance(raw_aliases, list):
-                for item in raw_aliases:
-                    if isinstance(item, str) and item.strip():
-                        profile.aliases.add(item.strip())
-
-            canonical_attrs = _canonicalize_attributes(
-                raw_attrs,
-                entity_type=etype,
-                names=[label, ckey.replace("_", " ")],
-            )
-            for slot, vals in canonical_attrs.items():
-                profile.attributes.setdefault(slot, set()).update(vals)
-
-            context_source = f"{label} {row['summary'] or ''} {row['content'] or ''}"
-            for tok in _TOKEN_RE.findall(context_source.lower()):
-                if len(tok) >= 3 and tok not in _STOPWORDS:
-                    profile.context_tokens.add(tok)
-
+        requested_types = {et.strip().lower() for et in entity_types}
         profiles_by_type: dict[str, list[_AuthorizedEntityProfile]] = {}
-        for profile in by_entity.values():
+        for raw_prof in raw_profiles:
+            auth_assertions = tuple(
+                a for a in raw_prof.assertions if a.memory_unit_id in authorized_ids
+            )
+            if not auth_assertions:
+                continue
+            resolved_type, resolved_key = resolve_authorized_structural_metadata(
+                raw_prof,
+                auth_assertions,
+            )
+            etype = resolved_type.strip().lower()
+            if etype == REDACTED_ENTITY_TYPE or etype not in requested_types:
+                continue
+            ckey = resolved_key.strip() if resolved_key != REDACTED_CANONICAL_KEY else ""
+            profile = _AuthorizedEntityProfile(
+                entity_id=raw_prof.entity_id,
+                entity_type=etype,
+                canonical_key=ckey,
+            )
+            for assertion in auth_assertions:
+                profile.source_memory_unit_ids.append(assertion.memory_unit_id)
+                label = assertion.label.strip()
+                if label and label not in profile.labels:
+                    profile.labels.append(label)
+
+                raw_attrs = dict(assertion.attributes or {})
+                raw_aliases = raw_attrs.get("aliases") or raw_attrs.get("alias")
+                if isinstance(raw_aliases, str) and raw_aliases.strip():
+                    profile.aliases.add(raw_aliases.strip())
+                elif isinstance(raw_aliases, list):
+                    for item in raw_aliases:
+                        if isinstance(item, str) and item.strip():
+                            profile.aliases.add(item.strip())
+
+                canonical_attrs = _canonicalize_attributes(
+                    raw_attrs,
+                    entity_type=etype,
+                    names=[label, ckey.replace("_", " ")] if ckey else [label],
+                )
+                for slot, vals in canonical_attrs.items():
+                    profile.attributes.setdefault(slot, set()).update(vals)
+
+                context_source = f"{label} {assertion.unit_summary or ''} {assertion.unit_content or ''}"
+                for tok in _TOKEN_RE.findall(context_source.lower()):
+                    if len(tok) >= 3 and tok not in _STOPWORDS:
+                        profile.context_tokens.add(tok)
+
             profiles_by_type.setdefault(profile.entity_type, []).append(profile)
         return profiles_by_type, existing_ids
 
