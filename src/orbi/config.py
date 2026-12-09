@@ -70,6 +70,56 @@ class OrbiSettings(BaseSettings):
         gt=0.0,
         description="Strict HTTP timeout in seconds for OpenFGA authorization checks.",
     )
+    openfga_acl_write_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        le=5.0,
+        description=(
+            "Strict maximum per-request HTTP timeout in seconds for OpenFGA ACL writes and "
+            "revocations (hard upper bound <= 5.0s for M6.7 lease-deadline safety)."
+        ),
+    )
+
+    # M6.7 Stage 2: Durable recurring OpenFGA tombstone hygiene & outbox retention pruning
+    memory_openfga_hygiene_batch_size: int = Field(
+        default=20,
+        ge=1,
+        le=200,
+        description="Maximum number of COMPLETED tombstones checked per OpenFGA hygiene pass.",
+    )
+    memory_openfga_hygiene_repair_quota: int = Field(
+        default=15,
+        ge=0,
+        le=200,
+        description=(
+            "Maximum slots per hygiene batch reserved for REPAIR_PENDING tombstones "
+            "(leaving batch_size - repair_quota guaranteed slots for ordinary CLEAN tombstones)."
+        ),
+    )
+    memory_openfga_hygiene_fast_tier_hours: int = Field(
+        default=24,
+        ge=1,
+        le=168,
+        description="Age threshold (hours since deletion_completed_at) for fast hygiene cadence.",
+    )
+    memory_openfga_hygiene_fast_interval_minutes: int = Field(
+        default=15,
+        ge=1,
+        le=1440,
+        description="Minimum re-check interval in minutes for tombstones younger than fast_tier_hours.",
+    )
+    memory_openfga_hygiene_steady_interval_hours: int = Field(
+        default=24,
+        ge=1,
+        le=168,
+        description="Minimum re-check interval in hours for steady-state tombstones.",
+    )
+    memory_outbox_terminal_retention_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+        description="Retention window in days before pruning eligible terminal PROCESSED/CANCELLED outbox rows.",
+    )
 
     model_provider: ModelProvider = Field(
         default="stub",
@@ -563,6 +613,18 @@ class OrbiSettings(BaseSettings):
             raise ValueError("memory_pool_max_size must be >= memory_pool_min_size")
         if self.checkpoint_pool_max_size < self.checkpoint_pool_min_size:
             raise ValueError("checkpoint_pool_max_size must be >= checkpoint_pool_min_size")
+        if (
+            self.memory_openfga_hygiene_batch_size > 1
+            and self.memory_openfga_hygiene_repair_quota >= self.memory_openfga_hygiene_batch_size
+        ):
+            raise ValueError(
+                "memory_openfga_hygiene_repair_quota must be < memory_openfga_hygiene_batch_size "
+                "when batch_size > 1 to guarantee non-starvation of ordinary tombstones"
+            )
+        if self.memory_openfga_hygiene_repair_quota > self.memory_openfga_hygiene_batch_size:
+            raise ValueError(
+                "memory_openfga_hygiene_repair_quota must be <= memory_openfga_hygiene_batch_size"
+            )
         if not self.approval_hmac_secret.get_secret_value().strip():
             raise ValueError("approval_hmac_secret must not be empty")
         if self.allow_sensitive_tool_approvals:

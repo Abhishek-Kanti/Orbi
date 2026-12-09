@@ -39,6 +39,14 @@ class MemoryDeletionError(MemoryError):
     """Raised when a memory deletion request cannot proceed or fails verification."""
 
 
+class MemoryDeletionDerivedTargetPendingError(MemoryDeletionError):
+    """Raised fail-closed when a derived graph target/generation blocks deletion completion."""
+
+
+class LeaseBudgetExceededError(MemoryError):
+    """Raised when remaining monotonic lease budget is insufficient to begin an external write."""
+
+
 class EmbeddingError(MemoryError):
     """Base error for MOD-10 memory embedding adapters and persistence."""
 

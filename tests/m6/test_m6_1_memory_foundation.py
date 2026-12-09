@@ -1132,10 +1132,28 @@ def test_stale_outbox_events_converge_to_latest_pg_state_on_visibility_downgrade
             ]
         )
 
-        # Run reconciler on the stale PENDING ACL_UPDATE outbox rows
+        # Run reconciler on the stale PENDING ACL_UPDATE outbox rows:
+        # Memory A (downgraded ACTIVE) converges -> PROCESSED;
+        # Memory B (tombstoned PENDING_PROPAGATION) revokes obsolete tuples -> CANCELLED.
         summary = store.reconcile_pending_acl_sync(ignore_backoff=True)
-        assert summary["processed"] == 2
+        assert summary["processed"] == 1
+        assert summary["cancelled"] == 1
         assert summary["failed"] == 0
+        with db_pools.memory_connection() as conn:
+            statuses = {
+                row["memory_unit_id"]: row["status"]
+                for row in conn.execute(
+                    """
+                    SELECT memory_unit_id, status
+                    FROM orbi_memory.memory_sync_outbox
+                    WHERE memory_unit_id = ANY(%s)
+                      AND op_type = 'ACL_UPDATE'
+                    """,
+                    ([mem_downgraded_id, mem_tombstoned_id],),
+                ).fetchall()
+            }
+        assert statuses[mem_downgraded_id] == "PROCESSED"
+        assert statuses[mem_tombstoned_id] == "CANCELLED"
 
         # Memory A (downgraded to PRIVATE_USER): ONLY {owner_principal, tenant}, NO shared_tenant!
         tuples_a = set(authz.read_object_tuples(obj=format_ref("memory_unit", mem_downgraded_id)))

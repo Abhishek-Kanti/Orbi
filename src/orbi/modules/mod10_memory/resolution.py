@@ -2812,6 +2812,7 @@ class MemoryResolutionEngine:
                     last_confirmed_at = %s,
                     confidence = %s,
                     corroborating_provenance = %s,
+                    source_version = source_version + 1,
                     updated_at = now()
                 WHERE tenant_id = %s AND memory_unit_id = %s
                 RETURNING {_MEMORY_UNIT_COLUMNS}
@@ -2836,22 +2837,20 @@ class MemoryResolutionEngine:
                     graph_edges=candidate.graph_edges,
                 )
 
-            conn.execute(
-                """
-                INSERT INTO orbi_memory.memory_sync_outbox (
-                    event_id, tenant_id, memory_unit_id, op_type, payload, status
-                )
-                VALUES (%s, %s, %s, 'METADATA_UPDATE', %s, 'PENDING')
-                """,
-                (
-                    uuid4(),
-                    auth_ctx.tenant_id,
-                    unit.memory_unit_id,
-                    Jsonb(
+            self._store._fanout_graph_projection_events_in_conn(
+                conn,
+                tenant_id=auth_ctx.tenant_id,
+                events=(
+                    (
+                        unit.memory_unit_id,
+                        "GRAPH_UPSERT",
+                        unit.source_version,
                         {
+                            "memory_unit_id": str(unit.memory_unit_id),
+                            "source_version": unit.source_version,
                             "resolution_origin": ResolutionOrigin.REINFORCE.value,
                             "confirmation_count": unit.confirmation_count,
-                        }
+                        },
                     ),
                 ),
             )
@@ -3032,17 +3031,15 @@ class MemoryResolutionEngine:
             assert new_row is not None
             new_unit = _row_to_memory_unit(new_row)
 
-            # 2. Atomically retire the prior belief row (enforces bitemporal CHECK invariant).
-            conn.execute(
-                """
-                UPDATE orbi_memory.memory_units
-                SET valid_to = %s,
-                    recorded_to = %s,
-                    superseded_by = %s,
-                    updated_at = now()
-                WHERE tenant_id = %s AND memory_unit_id = %s
-                """,
-                (old_valid_to, now_utc, new_id, auth_ctx.tenant_id, target_unit.memory_unit_id),
+            # 2. Atomically retire the prior belief row via shared helper (exact single +1 source_version).
+            retired_source_version = self._store._retire_belief_in_conn(
+                conn,
+                tenant_id=auth_ctx.tenant_id,
+                memory_unit_id=target_unit.memory_unit_id,
+                valid_to=old_valid_to,
+                recorded_to=now_utc,
+                superseded_by=new_id,
+                close_valid_time=False,
             )
 
             # 3. Write graph projections for the new version.
@@ -3055,23 +3052,33 @@ class MemoryResolutionEngine:
                     graph_edges=candidate.graph_edges,
                 )
 
-            # 4. Enqueue RETIRE_BELIEF (old) and ACL_UPDATE (new) in the same atomic transaction.
-            conn.execute(
-                """
-                INSERT INTO orbi_memory.memory_sync_outbox (
-                    event_id, tenant_id, memory_unit_id, op_type, payload, status
-                )
-                VALUES (%s, %s, %s, 'RETIRE_BELIEF', %s, 'PENDING')
-                """,
-                (
-                    uuid4(),
-                    auth_ctx.tenant_id,
-                    target_unit.memory_unit_id,
-                    Jsonb(
+            # 4. Conditional graph projection fan-out (Level 3.5 shared advisory -> Level 4 FOR SHARE -> Level 7)
+            # plus explicit target_consumer ACL_UPDATE and EMBEDDING UPSERT rows in the same atomic TX.
+            self._store._fanout_graph_projection_events_in_conn(
+                conn,
+                tenant_id=auth_ctx.tenant_id,
+                events=(
+                    (
+                        new_id,
+                        "GRAPH_UPSERT",
+                        new_unit.source_version,
                         {
+                            "memory_unit_id": str(new_id),
+                            "source_version": new_unit.source_version,
+                            "resolution_origin": origin.value,
+                            "supersedes": str(target_unit.memory_unit_id),
+                        },
+                    ),
+                    (
+                        target_unit.memory_unit_id,
+                        "GRAPH_RETIRE",
+                        retired_source_version,
+                        {
+                            "memory_unit_id": str(target_unit.memory_unit_id),
+                            "source_version": retired_source_version,
                             "superseded_by": str(new_id),
                             "resolution_origin": origin.value,
-                        }
+                        },
                     ),
                 ),
             )
@@ -3080,34 +3087,51 @@ class MemoryResolutionEngine:
                 "content_hash": content_hash,
                 "resolution_origin": origin.value,
                 "supersedes": str(target_unit.memory_unit_id),
+                "source_version": new_unit.source_version,
             }
             if resolved_visibility == VisibilityScope.CUSTOM_ACL and normalized_custom_readers:
                 acl_payload["custom_reader_user_ids"] = normalized_custom_readers
             conn.execute(
                 """
                 INSERT INTO orbi_memory.memory_sync_outbox (
-                    event_id, tenant_id, memory_unit_id, op_type, payload, status
+                    event_id,
+                    tenant_id,
+                    memory_unit_id,
+                    op_type,
+                    target_consumer,
+                    source_version,
+                    payload,
+                    status
                 )
-                VALUES (%s, %s, %s, 'ACL_UPDATE', %s, 'PENDING')
+                VALUES (%s, %s, %s, 'ACL_UPDATE', 'ACL', %s, %s, 'PENDING')
                 """,
-                (acl_outbox_id, auth_ctx.tenant_id, new_id, Jsonb(acl_payload)),
+                (acl_outbox_id, auth_ctx.tenant_id, new_id, new_unit.source_version, Jsonb(acl_payload)),
             )
             conn.execute(
                 """
                 INSERT INTO orbi_memory.memory_sync_outbox (
-                    event_id, tenant_id, memory_unit_id, op_type, payload, status
+                    event_id,
+                    tenant_id,
+                    memory_unit_id,
+                    op_type,
+                    target_consumer,
+                    source_version,
+                    payload,
+                    status
                 )
-                VALUES (%s, %s, %s, 'UPSERT', %s, 'PENDING')
+                VALUES (%s, %s, %s, 'UPSERT', 'EMBEDDING', %s, %s, 'PENDING')
                 """,
                 (
                     embedding_outbox_id,
                     auth_ctx.tenant_id,
                     new_id,
+                    new_unit.source_version,
                     Jsonb(
                         {
                             "memory_unit_id": str(new_id),
                             "content_hash": content_hash,
                             "resolution_origin": origin.value,
+                            "source_version": new_unit.source_version,
                             "operation": "EMBEDDING_UPSERT",
                         }
                     ),

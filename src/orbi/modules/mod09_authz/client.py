@@ -15,6 +15,7 @@ _USER_REF_RE = re.compile(
 _RELATION_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _OBJECT_REF_RE = re.compile(r"^[a-z][a-z0-9_]*:[A-Za-z0-9._-]+$")
 _BATCH_CHECK_CHUNK_SIZE = 50
+_DEFAULT_READ_MAX_PAGES = 500
 
 
 class OpenFGAError(RuntimeError):
@@ -89,9 +90,20 @@ class OpenFGAClient:
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be > 0")
         try:
-            response = self._client.request(method, path, json=json_body)
+            if timeout_seconds is not None:
+                response = self._client.request(
+                    method,
+                    path,
+                    json=json_body,
+                    timeout=timeout_seconds,
+                )
+            else:
+                response = self._client.request(method, path, json=json_body)
         except httpx.RequestError as exc:
             raise OpenFGAUnavailableError(
                 f"OpenFGA request {method} {path} failed: {exc}"
@@ -178,6 +190,7 @@ class OpenFGAClient:
         writes: Sequence[TupleKey] = (),
         deletes: Sequence[TupleKey] = (),
         authorization_model_id: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> None:
         """Write and/or delete relationship tuples in a single OpenFGA `/write` call."""
         if not writes and not deletes:
@@ -189,7 +202,28 @@ class OpenFGAClient:
             body["deletes"] = {"tuple_keys": [t.to_api_dict() for t in deletes]}
         if authorization_model_id:
             body["authorization_model_id"] = authorization_model_id
-        self._request("POST", f"/stores/{store_id}/write", json_body=body)
+        self._request(
+            "POST",
+            f"/stores/{store_id}/write",
+            json_body=body,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def delete_tuples(
+        self,
+        store_id: str,
+        *,
+        deletes: Sequence[TupleKey],
+        authorization_model_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        """Delete relationship tuples in a single OpenFGA `/write` call."""
+        self.write_tuples(
+            store_id,
+            deletes=deletes,
+            authorization_model_id=authorization_model_id,
+            timeout_seconds=timeout_seconds,
+        )
 
     def read_tuples(
         self,
@@ -198,8 +232,16 @@ class OpenFGAClient:
         user: str | None = None,
         relation: str | None = None,
         object: str | None = None,
+        page_size: int | None = None,
+        max_pages: int = _DEFAULT_READ_MAX_PAGES,
+        timeout_seconds: float | None = None,
     ) -> list[TupleKey]:
-        """Read matching tuples from ``store_id``."""
+        """Exhaustively read all matching tuples from ``store_id``, failing closed on pagination errors."""
+        if max_pages < 1:
+            raise ValueError("max_pages must be >= 1")
+        if page_size is not None and page_size < 1:
+            raise ValueError("page_size must be >= 1")
+
         tuple_filter: dict[str, str] = {}
         if user is not None:
             tuple_filter["user"] = user
@@ -207,19 +249,81 @@ class OpenFGAClient:
             tuple_filter["relation"] = relation
         if object is not None:
             tuple_filter["object"] = object
-        body = {"tuple_key": tuple_filter} if tuple_filter else {}
-        payload = self._request("POST", f"/stores/{store_id}/read", json_body=body)
-        tuples = payload.get("tuples", [])
+
         parsed: list[TupleKey] = []
-        for entry in tuples:
-            key = entry.get("key") or {}
-            parsed.append(
-                TupleKey(
-                    user=key["user"],
-                    relation=key["relation"],
-                    object=key["object"],
+        seen_tokens: set[str] = set()
+        continuation_token = ""
+        pages_read = 0
+
+        while True:
+            pages_read += 1
+            if pages_read > max_pages:
+                raise OpenFGAUnavailableError(
+                    f"OpenFGA /read exceeded max_pages={max_pages} for store {store_id}"
                 )
+
+            body: dict[str, Any] = {}
+            if tuple_filter:
+                body["tuple_key"] = tuple_filter
+            if page_size is not None:
+                body["page_size"] = page_size
+            if continuation_token:
+                body["continuation_token"] = continuation_token
+
+            payload = self._request(
+                "POST",
+                f"/stores/{store_id}/read",
+                json_body=body,
+                timeout_seconds=timeout_seconds,
             )
+
+            tuples = payload.get("tuples")
+            if not isinstance(tuples, list):
+                raise OpenFGAUnavailableError(
+                    f"OpenFGA /read response missing list 'tuples': {payload!r}"
+                )
+            for entry in tuples:
+                if not isinstance(entry, dict):
+                    raise OpenFGAUnavailableError(
+                        f"OpenFGA /read returned malformed tuple entry: {entry!r}"
+                    )
+                key = entry.get("key")
+                if not isinstance(key, dict):
+                    raise OpenFGAUnavailableError(
+                        f"OpenFGA /read tuple entry missing 'key' map: {entry!r}"
+                    )
+                try:
+                    parsed.append(
+                        TupleKey(
+                            user=key["user"],
+                            relation=key["relation"],
+                            object=key["object"],
+                        )
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise OpenFGAUnavailableError(
+                        f"OpenFGA /read returned malformed tuple key: {key!r}"
+                    ) from exc
+
+            raw_next_token = payload.get("continuation_token", "")
+            if raw_next_token is None:
+                next_token = ""
+            elif isinstance(raw_next_token, str):
+                next_token = raw_next_token
+            else:
+                raise OpenFGAUnavailableError(
+                    f"OpenFGA /read returned non-string continuation_token: {raw_next_token!r}"
+                )
+
+            if not next_token:
+                break
+            if next_token == continuation_token or next_token in seen_tokens:
+                raise OpenFGAUnavailableError(
+                    f"OpenFGA /read returned duplicate or cycling continuation_token={next_token!r}"
+                )
+            seen_tokens.add(next_token)
+            continuation_token = next_token
+
         return parsed
 
     def check(

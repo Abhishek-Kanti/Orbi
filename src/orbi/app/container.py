@@ -218,6 +218,13 @@ class OrbiRuntimeContainer:
                     authz_service=self.authz_service,
                     audit_service=self.audit_service,
                     embedding_adapter=self.embedding_adapter,
+                    openfga_acl_write_timeout_seconds=self.settings.openfga_acl_write_timeout_seconds,
+                    hygiene_batch_size=self.settings.memory_openfga_hygiene_batch_size,
+                    hygiene_repair_quota=self.settings.memory_openfga_hygiene_repair_quota,
+                    hygiene_fast_tier_hours=self.settings.memory_openfga_hygiene_fast_tier_hours,
+                    hygiene_fast_interval_minutes=self.settings.memory_openfga_hygiene_fast_interval_minutes,
+                    hygiene_steady_interval_hours=self.settings.memory_openfga_hygiene_steady_interval_hours,
+                    outbox_terminal_retention_days=self.settings.memory_outbox_terminal_retention_days,
                 )
                 self.memory_resolution_engine = MemoryResolutionEngine(
                     self.pools,
@@ -570,6 +577,8 @@ class OrbiRuntimeContainer:
                 "deletions": None,
                 "clarifications": None,
                 "clarification_dispatch": None,
+                "openfga_hygiene": None,
+                "outbox_pruner": None,
                 "errors": [],
             }
             # 1. ACL outbox reconciliation (independent failure boundary).
@@ -608,6 +617,9 @@ class OrbiRuntimeContainer:
                         "skipped_stale_or_deleted": emb.skipped_stale_or_deleted,
                         "failed": emb.failed,
                         "dead_lettered": emb.dead_lettered,
+                        "cancelled": emb.cancelled,
+                        "swept_cancelled": emb.swept_cancelled,
+                        "swept_dead_lettered": emb.swept_dead_lettered,
                     }
                 except Exception as exc:
                     summary["errors"].append(f"embeddings:{type(exc).__name__}")
@@ -637,6 +649,9 @@ class OrbiRuntimeContainer:
                     "completed": dels.completed,
                     "retried": dels.retried,
                     "failed_reconciliation": dels.failed_reconciliation,
+                    "deferred_for_active_acl": dels.deferred_for_active_acl,
+                    "swept_cancelled": dels.swept_cancelled,
+                    "swept_dead_lettered": dels.swept_dead_lettered,
                 }
             except Exception as exc:
                 summary["errors"].append(f"deletions:{type(exc).__name__}")
@@ -699,6 +714,54 @@ class OrbiRuntimeContainer:
                             "error_type": type(exc).__name__,
                         },
                     )
+
+            # 6. Fair recurring OpenFGA tombstone hygiene (independent failure boundary).
+            try:
+                hyg = self.memory_store.reconcile_openfga_tombstone_hygiene(
+                    actor=f"system:{self._worker_id}-hygiene",
+                )
+                summary["openfga_hygiene"] = {
+                    "checked": hyg.checked,
+                    "repair_checked": hyg.repair_checked,
+                    "ordinary_checked": hyg.ordinary_checked,
+                    "late_tuples_repaired": hyg.late_tuples_repaired,
+                    "repair_failures": hyg.repair_failures,
+                    "repair_pending_remaining": hyg.repair_pending_remaining,
+                }
+            except Exception as exc:
+                summary["errors"].append(f"openfga_hygiene:{type(exc).__name__}")
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory.reconcile.openfga_hygiene_failed",
+                    f"Memory OpenFGA tombstone hygiene failed ({type(exc).__name__}); will retry",
+                    module="APP",
+                    metadata={
+                        "worker_id": self._worker_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+
+            # 7. Guarded terminal outbox retention pruning (independent failure boundary).
+            try:
+                pruned = self.memory_store.prune_terminal_outbox_events()
+                summary["outbox_pruner"] = {
+                    "pruned": pruned.pruned,
+                    "retention_days": pruned.retention_days,
+                }
+            except Exception as exc:
+                summary["errors"].append(f"outbox_pruner:{type(exc).__name__}")
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory.reconcile.outbox_pruner_failed",
+                    f"Memory outbox retention pruning failed ({type(exc).__name__}); will retry",
+                    module="APP",
+                    metadata={
+                        "worker_id": self._worker_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
 
             return summary
         finally:
@@ -834,6 +897,15 @@ class OrbiRuntimeContainer:
             and workers_ok
             and polling_ok
         )
+        hygiene_repair_pending_count: int | None = 0
+        if pg_ok and self.memory_store is not None:
+            try:
+                hygiene_repair_pending_count = (
+                    self.memory_store.count_openfga_hygiene_repair_pending()
+                )
+            except Exception:
+                hygiene_repair_pending_count = None
+
         return {
             "ready": ready,
             "components": {
@@ -851,6 +923,7 @@ class OrbiRuntimeContainer:
                     self.settings.memory_tools_enabled and self.settings.memory_extraction_enabled
                 ),
                 "memory_extraction_worker_ready": self.memory_extraction_worker is not None,
+                "openfga_hygiene_repair_pending_count": hygiene_repair_pending_count,
             },
         }
 

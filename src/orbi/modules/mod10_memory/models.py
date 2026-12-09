@@ -130,6 +130,13 @@ class EmbeddingSyncState(StrEnum):
     FAILED_DLQ = "FAILED_DLQ"
 
 
+class OpenFGAHygieneState(StrEnum):
+    """Durable OpenFGA tombstone hygiene status for a ``COMPLETED`` deleted ``MemoryUnit``."""
+
+    CLEAN = "CLEAN"
+    REPAIR_PENDING = "REPAIR_PENDING"
+
+
 @dataclass(frozen=True)
 class MemoryAuthContext:
     """Authenticated principal and tenant context supplied to MOD-10 read/write gates."""
@@ -175,6 +182,11 @@ class MemoryUnit:
     created_at: datetime
     updated_at: datetime
     embedding_sync_state: EmbeddingSyncState = EmbeddingSyncState.PENDING
+    source_version: int = 1
+    deletion_completed_at: datetime | None = None
+    openfga_hygiene_state: OpenFGAHygieneState = OpenFGAHygieneState.CLEAN
+    openfga_hygiene_checked_at: datetime | None = None
+    openfga_hygiene_last_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -387,6 +399,7 @@ class DeletionRequestRecord:
     completed_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    pg_graph_done: bool = False
 
 
 @dataclass(frozen=True)
@@ -398,6 +411,29 @@ class DeletionReconcileSummary:
     completed: int
     retried: int
     failed_reconciliation: int
+    deferred_for_active_acl: int = 0
+    swept_cancelled: int = 0
+    swept_dead_lettered: int = 0
+
+
+@dataclass(frozen=True)
+class OpenFGAHygieneSummary:
+    """Counts reported by ``reconcile_openfga_tombstone_hygiene``."""
+
+    checked: int
+    repair_checked: int
+    ordinary_checked: int
+    late_tuples_repaired: int
+    repair_failures: int
+    repair_pending_remaining: int
+
+
+@dataclass(frozen=True)
+class OutboxPruneSummary:
+    """Counts reported by ``prune_terminal_outbox_events``."""
+
+    pruned: int
+    retention_days: int
 
 
 @dataclass(frozen=True)
@@ -425,6 +461,9 @@ class EmbeddingReconcileSummary:
     skipped_stale_or_deleted: int
     failed: int
     dead_lettered: int
+    cancelled: int = 0
+    swept_cancelled: int = 0
+    swept_dead_lettered: int = 0
 
 
 @dataclass(frozen=True)

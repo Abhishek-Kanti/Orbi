@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -356,6 +356,8 @@ class AuthorizationService:
         writes: Sequence[TupleKey],
         actor: str = "system:task_manager",
         correlation_id: UUID | None = None,
+        timeout_seconds: float | None = None,
+        timeout_provider: Callable[[str], float | None] | None = None,
     ) -> PolicyState:
         """Register resource-instance relationship tuples without bumping ``policy_version``.
 
@@ -373,6 +375,14 @@ class AuthorizationService:
 
         unique_writes = list(dict.fromkeys(writes))
 
+        def _timeout_kwargs(operation: str) -> dict[str, Any]:
+            resolved = (
+                timeout_provider(operation)
+                if timeout_provider is not None
+                else timeout_seconds
+            )
+            return {"timeout_seconds": resolved} if resolved is not None else {}
+
         def _find_missing(candidates: Sequence[TupleKey]) -> list[TupleKey]:
             result: list[TupleKey] = []
             for tuple_key in candidates:
@@ -381,6 +391,7 @@ class AuthorizationService:
                     user=tuple_key.user,
                     relation=tuple_key.relation,
                     object=tuple_key.object,
+                    **_timeout_kwargs("read_tuples"),
                 )
                 if tuple_key not in existing:
                     result.append(tuple_key)
@@ -395,6 +406,7 @@ class AuthorizationService:
                     state.openfga_store_id,
                     writes=missing,
                     authorization_model_id=state.openfga_model_id,
+                    **_timeout_kwargs("write_tuples"),
                 )
                 written_count = len(missing)
             except OpenFGAClientError:
@@ -405,6 +417,7 @@ class AuthorizationService:
                         state.openfga_store_id,
                         writes=still_missing,
                         authorization_model_id=state.openfga_model_id,
+                        **_timeout_kwargs("write_tuples_retry"),
                     )
                     written_count = len(still_missing)
 
@@ -430,6 +443,8 @@ class AuthorizationService:
         deletes: Sequence[TupleKey],
         actor: str = "system:memory_manager",
         correlation_id: UUID | None = None,
+        timeout_seconds: float | None = None,
+        timeout_provider: Callable[[str], float | None] | None = None,
     ) -> PolicyState:
         """Idempotently remove resource-instance tuples without bumping ``policy_version``."""
         state = self.get_policy_state()
@@ -442,6 +457,14 @@ class AuthorizationService:
 
         unique_deletes = list(dict.fromkeys(deletes))
 
+        def _timeout_kwargs(operation: str) -> dict[str, Any]:
+            resolved = (
+                timeout_provider(operation)
+                if timeout_provider is not None
+                else timeout_seconds
+            )
+            return {"timeout_seconds": resolved} if resolved is not None else {}
+
         def _find_present(candidates: Sequence[TupleKey]) -> list[TupleKey]:
             result: list[TupleKey] = []
             for tuple_key in candidates:
@@ -450,6 +473,7 @@ class AuthorizationService:
                     user=tuple_key.user,
                     relation=tuple_key.relation,
                     object=tuple_key.object,
+                    **_timeout_kwargs("read_tuples"),
                 )
                 if tuple_key in existing:
                     result.append(tuple_key)
@@ -464,6 +488,7 @@ class AuthorizationService:
                     state.openfga_store_id,
                     deletes=present,
                     authorization_model_id=state.openfga_model_id,
+                    **_timeout_kwargs("write_tuples"),
                 )
                 deleted_count = len(present)
             except OpenFGAClientError:
@@ -474,6 +499,7 @@ class AuthorizationService:
                         state.openfga_store_id,
                         deletes=still_present,
                         authorization_model_id=state.openfga_model_id,
+                        **_timeout_kwargs("write_tuples_retry"),
                     )
                     deleted_count = len(still_present)
 
@@ -493,14 +519,28 @@ class AuthorizationService:
 
         return state
 
-    def read_object_tuples(self, *, obj: str) -> list[TupleKey]:
-        """Read all OpenFGA tuples currently attached to ``obj`` (e.g. ``memory_unit:<id>``)."""
+    def read_object_tuples(
+        self,
+        *,
+        obj: str,
+        page_size: int | None = None,
+        max_pages: int | None = None,
+        timeout_seconds: float | None = None,
+    ) -> list[TupleKey]:
+        """Exhaustively read all OpenFGA tuples currently attached to ``obj``."""
         state = self.get_policy_state()
         if state is None:
             raise RuntimeError(
                 f"Authorization store {self._store_name!r} is not bootstrapped"
             )
-        return self._client.read_tuples(state.openfga_store_id, object=obj)
+        kwargs: dict[str, Any] = {}
+        if page_size is not None:
+            kwargs["page_size"] = page_size
+        if max_pages is not None:
+            kwargs["max_pages"] = max_pages
+        if timeout_seconds is not None:
+            kwargs["timeout_seconds"] = timeout_seconds
+        return self._client.read_tuples(state.openfga_store_id, object=obj, **kwargs)
 
     def _audit(
         self,
