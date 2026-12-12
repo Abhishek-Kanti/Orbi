@@ -16,7 +16,9 @@ memory plaintext, prompts, or credentials into domain exception messages.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
+from uuid import UUID
 
 from orbi.logging_config import sanitize_log_text
 from orbi.modules.mod10_memory.errors import (
@@ -26,7 +28,13 @@ from orbi.modules.mod10_memory.errors import (
     GraphProjectionError,
     LeaseBudgetExceededError,
     MemoryDeletionError,
+    MemoryProjectionDecommissionError,
+    MemoryProjectionLiveVerificationMismatchError,
     MemoryProjectionRepairError,
+)
+from orbi.modules.mod10_memory.ports import (
+    ProjectionAbsenceReport,
+    ProjectionEmptyReport,
 )
 from orbi.modules.mod15_audit.redaction import REDACTED
 
@@ -68,6 +76,7 @@ class GraphProjectionErrorCategory(StrEnum):
     STALE_OR_CANCELLED = "STALE_OR_CANCELLED"
     MALFORMED_EVENT_METADATA = "MALFORMED_EVENT_METADATA"
     MISSING_GENERATION_ID = "MISSING_GENERATION_ID"
+    GENERATION_SEALED = "GENERATION_SEALED"
     DB_ERROR = "DB_ERROR"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
@@ -79,14 +88,22 @@ _ALLOWLISTED_DOMAIN_EXCEPTIONS: tuple[type[BaseException], ...] = (
     GraphProjectionAdapterConflictError,
     GraphProjectionAdapterError,
     LeaseBudgetExceededError,
+    MemoryProjectionDecommissionError,
+    MemoryProjectionLiveVerificationMismatchError,
     MemoryProjectionRepairError,
     MemoryDeletionError,
     GraphProjectionError,
 )
 
 
+_SNAKE_CASE_IDENTIFIER_RE = re.compile(r"^(?:[a-z]+(?:_[a-z]+)+|[A-Z]+(?:_[A-Z]+)+)$")
+
+
 def _redact_opaque_token(match: re.Match[str]) -> str:
     token = match.group(0)
+    # Preserve pure ASCII snake_case / UPPER_SNAKE_CASE domain error identifiers (zero digits/mixed-case/token punctuation).
+    if _SNAKE_CASE_IDENTIFIER_RE.fullmatch(token):
+        return token
     # Avoid redacting pure ASCII CamelCase identifiers; target high-entropy tokens containing digits or token punctuation.
     if any(ch.isdigit() or ch in "+/_=-" for ch in token):
         return "[REDACTED_OPAQUE_TOKEN]"
@@ -214,3 +231,141 @@ def parse_and_resanitize_stored_error(
     if match is not None and match.group(1) in _VALID_CATEGORY_VALUES:
         return match.group(1), sanitized
     return GraphProjectionErrorCategory.INTERNAL_ERROR.value, sanitized
+
+
+def validate_projection_absence_report(
+    report: object,
+    *,
+    expected_projection_name: str,
+    expected_generation_id: int,
+    expected_tenant_id: UUID,
+    expected_unit_ids: Sequence[UUID],
+    required_tombstone_versions: Mapping[UUID, int],
+) -> tuple[bool, str | None]:
+    """Fail-closed validation of ``ProjectionAbsenceReport`` identity, counts, lineage, and resurrection fence."""
+    if not isinstance(report, ProjectionAbsenceReport):
+        return False, "ADAPTER_INVALID_RESPONSE: report is not a ProjectionAbsenceReport"
+    if not isinstance(report.projection_name, str) or report.projection_name != expected_projection_name:
+        return False, "ADAPTER_INVALID_RESPONSE: projection_name mismatch"
+    if (
+        not isinstance(report.generation_id, int)
+        or isinstance(report.generation_id, bool)
+        or report.generation_id != expected_generation_id
+    ):
+        return False, "ADAPTER_INVALID_RESPONSE: generation_id mismatch"
+    if report.tenant_id != expected_tenant_id:
+        return False, "ADAPTER_INVALID_RESPONSE: tenant_id mismatch"
+
+    expected_set = set(expected_unit_ids)
+    checked_set = set(report.checked_memory_unit_ids or ())
+    if checked_set != expected_set:
+        return False, "ADAPTER_INVALID_RESPONSE: checked_memory_unit_ids mismatch"
+
+    if (
+        not isinstance(report.remaining_assertion_count, int)
+        or isinstance(report.remaining_assertion_count, bool)
+        or report.remaining_assertion_count < 0
+        or not isinstance(report.remaining_edge_source_count, int)
+        or isinstance(report.remaining_edge_source_count, bool)
+        or report.remaining_edge_source_count < 0
+    ):
+        return False, "ADAPTER_INVALID_RESPONSE: negative or invalid remaining counts"
+
+    if report.absent is not True:
+        return (
+            False,
+            f"ADAPTER_CONFLICT: projection retains {report.remaining_assertion_count} assertion(s) "
+            f"and {report.remaining_edge_source_count} edge source(s) across "
+            f"{len(report.remaining_unit_ids)} unit(s)",
+        )
+
+    if (
+        report.remaining_assertion_count != 0
+        or report.remaining_edge_source_count != 0
+        or len(report.remaining_unit_ids) != 0
+    ):
+        return False, "ADAPTER_INVALID_RESPONSE: absent=True contradicts non-zero remaining facts"
+
+    if report.fenced_against_resurrection is not True:
+        return (
+            False,
+            "ADAPTER_CONFLICT: generation is not sealed and deletion tombstone fence is missing",
+        )
+
+    if report.generation_sealed is True:
+        return True, None
+
+    if len(report.missing_tombstone_unit_ids) != 0:
+        return (
+            False,
+            "ADAPTER_INVALID_RESPONSE: fenced_against_resurrection=True contradicts missing_tombstone_unit_ids",
+        )
+
+    verified_map: dict[UUID, int] = {}
+    for entry in report.verified_tombstone_versions:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            return False, "ADAPTER_INVALID_RESPONSE: malformed verified_tombstone_versions entry"
+        uid, ver = entry
+        if not isinstance(uid, UUID) or not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
+            return False, "ADAPTER_INVALID_RESPONSE: invalid tombstone version entry"
+        verified_map[uid] = max(verified_map.get(uid, 0), ver)
+
+    for uid in expected_set:
+        req_ver = required_tombstone_versions.get(uid)
+        if req_ver is None or req_ver < 1:
+            return False, "ADAPTER_INVALID_RESPONSE: missing required_tombstone_version for lineage unit"
+        obs_ver = verified_map.get(uid)
+        if obs_ver is None or obs_ver < req_ver:
+            return (
+                False,
+                "ADAPTER_CONFLICT: verified tombstone version does not satisfy frozen v_del fence",
+            )
+
+    return True, None
+
+
+def validate_projection_empty_report(
+    report: object,
+    *,
+    expected_projection_name: str,
+    expected_generation_id: int,
+) -> tuple[bool, str | None]:
+    """Fail-closed validation of ``ProjectionEmptyReport`` identity, permanent seal, and zero counts."""
+    if not isinstance(report, ProjectionEmptyReport):
+        return False, "ADAPTER_INVALID_RESPONSE: report is not a ProjectionEmptyReport"
+    if not isinstance(report.projection_name, str) or report.projection_name != expected_projection_name:
+        return False, "ADAPTER_INVALID_RESPONSE: projection_name mismatch"
+    if (
+        not isinstance(report.generation_id, int)
+        or isinstance(report.generation_id, bool)
+        or report.generation_id != expected_generation_id
+    ):
+        return False, "ADAPTER_INVALID_RESPONSE: generation_id mismatch"
+
+    count_fields = (
+        ("remaining_tenant_count", report.remaining_tenant_count),
+        ("remaining_unit_count", report.remaining_unit_count),
+        ("remaining_assertion_count", report.remaining_assertion_count),
+        ("remaining_edge_source_count", report.remaining_edge_source_count),
+        ("remaining_entity_count", report.remaining_entity_count),
+        ("remaining_edge_count", report.remaining_edge_count),
+    )
+    for fname, val in count_fields:
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            return False, f"ADAPTER_INVALID_RESPONSE: invalid {fname}"
+
+    if report.generation_sealed is not True:
+        return False, "ADAPTER_CONFLICT: generation is not permanently sealed"
+
+    non_zero = [f"{fname}={val}" for fname, val in count_fields if val != 0]
+    if report.empty is not True:
+        return (
+            False,
+            f"GENERATION_NOT_EMPTY: remaining {', '.join(non_zero) if non_zero else 'facts detected'}",
+        )
+    if non_zero:
+        return (
+            False,
+            f"ADAPTER_INVALID_RESPONSE: empty=True contradicts non-zero counts ({', '.join(non_zero)})",
+        )
+    return True, None

@@ -135,6 +135,7 @@ class _Stage3TestEnv:
         m0_settings: OrbiSettings,
         *,
         grant_openfga_admins: bool = True,
+        adapters: dict[str, InMemoryDerivedGraphAdapter] | None = None,
     ) -> tuple[OpenFGAClient, AuthorizationService, AuditService, MemoryFoundationStore]:
         audit = AuditService(self.db_pools)
         client = OpenFGAClient(
@@ -166,6 +167,7 @@ class _Stage3TestEnv:
             authz_service=authz,
             audit_service=audit,
             embedding_adapter=StubEmbeddingAdapter(),
+            derived_projection_adapters=adapters,
         )
         return client, authz, audit, store
 
@@ -518,6 +520,7 @@ def test_derived_projection_multihop_authz_blocks_unauthorized_intermediate_node
     worker = GraphProjectionSyncWorker(
         stage3_env.db_pools, store=store, adapters={pname: adapter}, audit_service=audit
     )
+    store._derived_projection_adapters[pname] = adapter
 
     owner_ctx = MemoryAuthContext(tid, owner_id, format_ref("user", owner_id))
     member_ctx = MemoryAuthContext(tid, member_id, format_ref("user", member_id))
@@ -739,6 +742,12 @@ def test_dual_draining_and_disabled_producer_and_worker_policy(
     adapter_act = InMemoryDerivedGraphAdapter()
     adapter_drn = InMemoryDerivedGraphAdapter()
     adapter_dis = InMemoryDerivedGraphAdapter()
+    # Stage 4 Investigation A + G.5: permanently seal DISABLED target before live absence verification
+    # so no delayed pre-disable write can resurrect facts after COMPLETED.
+    adapter_dis.seal_generation(projection_name=p_disabled, generation_id=1)
+    store._derived_projection_adapters.update(
+        {p_active: adapter_act, p_draining: adapter_drn, p_disabled: adapter_dis}
+    )
     worker = GraphProjectionSyncWorker(
         stage3_env.db_pools,
         store=store,
@@ -895,6 +904,7 @@ def test_late_overlapping_deletion_receipt_reconciliation_and_crash_recovery(
     worker = GraphProjectionSyncWorker(
         stage3_env.db_pools, store=store, adapters={pname: adapter}, audit_service=audit
     )
+    store._derived_projection_adapters[pname] = adapter
 
     # Create U1, then supersede U1 -> U2 (verified lineage U2 -> superseded U1).
     u1 = _create_unit_with_graph(
@@ -993,6 +1003,7 @@ def test_dead_lettered_graph_delete_option_a_replay_and_full_recovery(
     worker = GraphProjectionSyncWorker(
         stage3_env.db_pools, store=store, adapters={pname: adapter}, audit_service=audit, max_attempts=2
     )
+    store._derived_projection_adapters[pname] = adapter
     issuer = ProjectionOperatorCapabilityIssuer(operator_hmac_secret=_TEST_OPERATOR_HMAC_SECRET)
     recovery = GraphProjectionRecoveryOperatorService(
         stage3_env.db_pools,
@@ -1554,6 +1565,7 @@ def test_null_generation_repair_three_cases_and_non_lifecycle_audit(
     worker = GraphProjectionSyncWorker(
         stage3_env.db_pools, store=store, adapters={pname: adapter}, audit_service=audit
     )
+    store._derived_projection_adapters[pname] = adapter
     issuer = ProjectionOperatorCapabilityIssuer(operator_hmac_secret=_TEST_OPERATOR_HMAC_SECRET)
     recovery = GraphProjectionRecoveryOperatorService(
         stage3_env.db_pools,
@@ -1887,6 +1899,7 @@ def test_multi_connection_e_phase2_reconciler_worker_replay_zero_deadlocks(
     worker = GraphProjectionSyncWorker(
         stage3_env.db_pools, store=store, adapters={pname: adapter}, audit_service=audit
     )
+    store._derived_projection_adapters[pname] = adapter
     issuer = ProjectionOperatorCapabilityIssuer(operator_hmac_secret=_TEST_OPERATOR_HMAC_SECRET)
     recovery = GraphProjectionRecoveryOperatorService(
         stage3_env.db_pools,
@@ -1981,6 +1994,7 @@ def test_stage3_additional_edge_cases_multitarget_l7_wait_case3_and_drift_varian
     worker_both = GraphProjectionSyncWorker(
         stage3_env.db_pools, store=store, adapters={pa: adapter_a, pb: adapter_b}, audit_service=audit
     )
+    store._derived_projection_adapters.update({pa: adapter_a, pb: adapter_b})
     issuer = ProjectionOperatorCapabilityIssuer(operator_hmac_secret=_TEST_OPERATOR_HMAC_SECRET)
     recovery = GraphProjectionRecoveryOperatorService(
         stage3_env.db_pools,

@@ -26,10 +26,15 @@ from orbi.modules.mod10_memory.graph_pg import (
 )
 from orbi.modules.mod10_memory.ports import (
     AuthoritativeGraphFactStore,
+    DerivedGraphProjectionSyncPort,
     GraphTraversalQuery,
     KnowledgeGraphQueryPort,
     MAX_BOUNDED_GRAPH_HOPS,
     MemoryRetrievalPort,
+)
+from orbi.modules.mod10_memory.projection_diagnostics import (
+    sanitize_projection_diagnostic_text,
+    validate_projection_absence_report,
 )
 from orbi.modules.mod10_memory.embeddings import (
     EmbeddingPort,
@@ -44,6 +49,7 @@ from orbi.modules.mod10_memory.errors import (
     MemoryDeletionDerivedTargetPendingError,
     MemoryDeletionError,
     MemoryNotFoundError,
+    MemoryProjectionLiveVerificationMismatchError,
     MemoryResolutionError,
     MemorySharingConfirmationRequiredError,
     MemoryTenantMismatchError,
@@ -119,6 +125,7 @@ _CATEGORY_1_PROJECTION_AUDIT_EVENTS: frozenset[str] = frozenset(
         "memory.projection.activated",
         "memory.projection.decommissioned",
         "memory.projection.decommissioned_break_glass",
+        "memory.projection.decommissioned_entire_projection_break_glass",
         "memory.projection.tombstone_drift",
         "memory.projection.shadow_tombstone_leak_detected",
         "memory.projection.target_deleted",
@@ -252,6 +259,7 @@ _DELETION_REQUEST_COLUMNS = """
     openfga_done,
     last_error,
     completed_at,
+    propagation_sla_deadline_at,
     created_at,
     updated_at
 """
@@ -364,6 +372,7 @@ def _row_to_deletion_request(row: Mapping[str, Any]) -> DeletionRequestRecord:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         pg_graph_done=bool(row.get("pg_graph_done", False)),
+        propagation_sla_deadline_at=row.get("propagation_sla_deadline_at"),
     )
 
 
@@ -380,7 +389,11 @@ class MemoryFoundationStore:
         embedding_adapter: EmbeddingPort | None = None,
         graph_fact_store: AuthoritativeGraphFactStore | None = None,
         graph_query_port: KnowledgeGraphQueryPort | None = None,
+        derived_projection_adapters: Mapping[str, DerivedGraphProjectionSyncPort] | None = None,
         openfga_acl_write_timeout_seconds: float = 5.0,
+        projection_verify_timeout_seconds: float = 5.0,
+        deletion_propagation_sla_seconds: float = 300.0,
+        deletion_projection_deferral_max_backoff_seconds: float = 30.0,
         direct_generation_span_limit: int = _DIRECT_GENERATION_SPAN_LIMIT,
         hygiene_batch_size: int = 20,
         hygiene_repair_quota: int = 15,
@@ -392,6 +405,12 @@ class MemoryFoundationStore:
     ) -> None:
         if openfga_acl_write_timeout_seconds <= 0.0 or openfga_acl_write_timeout_seconds > 5.0:
             raise ValueError("openfga_acl_write_timeout_seconds must be in (0.0, 5.0]")
+        if projection_verify_timeout_seconds <= 0.0:
+            raise ValueError("projection_verify_timeout_seconds must be > 0")
+        if deletion_propagation_sla_seconds <= 0.0:
+            raise ValueError("deletion_propagation_sla_seconds must be > 0")
+        if deletion_projection_deferral_max_backoff_seconds <= 0.0:
+            raise ValueError("deletion_projection_deferral_max_backoff_seconds must be > 0")
         if direct_generation_span_limit < 1:
             raise ValueError("direct_generation_span_limit must be >= 1")
         if hygiene_batch_size < 1:
@@ -414,7 +433,15 @@ class MemoryFoundationStore:
         self._graph_query_port: KnowledgeGraphQueryPort = (
             graph_query_port or PostgresKnowledgeGraphQueryAdapter(pools)
         )
+        self._derived_projection_adapters: dict[str, DerivedGraphProjectionSyncPort] = (
+            dict(derived_projection_adapters) if derived_projection_adapters else {}
+        )
         self._openfga_acl_write_timeout_seconds = float(openfga_acl_write_timeout_seconds)
+        self._projection_verify_timeout_seconds = float(projection_verify_timeout_seconds)
+        self._deletion_propagation_sla_seconds = float(deletion_propagation_sla_seconds)
+        self._deletion_projection_deferral_max_backoff_seconds = float(
+            deletion_projection_deferral_max_backoff_seconds
+        )
         self._direct_generation_span_limit = int(direct_generation_span_limit)
         self._hygiene_batch_size = int(hygiene_batch_size)
         self._hygiene_repair_quota = int(hygiene_repair_quota)
@@ -427,6 +454,7 @@ class MemoryFoundationStore:
         self._on_after_producer_advisory_lock: Callable[[], None] | None = None
         self._on_before_finalization_target_lock: Callable[[], None] | None = None
         self._on_after_finalization_target_lock: Callable[[], None] | None = None
+        self._on_after_live_verification_before_finalize: Callable[[], None] | None = None
         self._on_before_prune_lock: Callable[[], None] | None = None
         self._on_after_sweep_discovery: Callable[[], None] | None = None
         self._on_after_claim_advisory_lock: Callable[[], None] | None = None
@@ -990,7 +1018,7 @@ class MemoryFoundationStore:
                   {proj_clause}
                   {gen_clause}
                   AND o.cancel_requested = FALSE
-                  AND o.attempt_count >= %s
+                  AND (o.attempt_count - o.deferral_count) >= %s
                   AND (
                       o.status = 'PENDING'
                       OR (o.status = 'PROCESSING' AND (o.locked_until IS NULL OR o.locked_until <= now()))
@@ -1084,6 +1112,7 @@ class MemoryFoundationStore:
                        generation_id,
                        source_version,
                        attempt_count,
+                       deferral_count,
                        lease_token,
                        cancel_requested,
                        locked_until,
@@ -1148,7 +1177,8 @@ class MemoryFoundationStore:
                 return "skipped"
 
             current_attempts = int(locked_outbox["attempt_count"])
-            if current_attempts < int(max_attempts):
+            current_deferrals = int(locked_outbox.get("deferral_count") or 0)
+            if (current_attempts - current_deferrals) < int(max_attempts):
                 return "skipped"
 
             # Priority 2: exhausted attempts -> DEAD_LETTERED
@@ -1509,7 +1539,7 @@ class MemoryFoundationStore:
                   AND {consumer_pred}
                   {scope_sql}
                   AND o.cancel_requested = FALSE
-                  AND o.attempt_count < %s
+                  AND (o.attempt_count - o.deferral_count) < %s
                   AND (
                       o.status = 'PENDING'
                       OR (o.status = 'PROCESSING' AND (o.locked_until IS NULL OR o.locked_until <= now()))
@@ -1636,7 +1666,7 @@ class MemoryFoundationStore:
                       {proj_clause}
                       {gen_clause}
                       AND o.cancel_requested = FALSE
-                      AND o.attempt_count < %s
+                      AND (o.attempt_count - o.deferral_count) < %s
                       AND (
                           (o.status = 'PROCESSING' AND (o.locked_until IS NULL OR o.locked_until <= now()))
                           OR (o.status = 'PENDING' AND (%s::boolean OR o.next_attempt_at <= now()))
@@ -1706,7 +1736,7 @@ class MemoryFoundationStore:
                       {proj_clause}
                       {gen_clause}
                       AND o.cancel_requested = FALSE
-                      AND o.attempt_count < %s
+                      AND (o.attempt_count - o.deferral_count) < %s
                       AND (
                           (o.status = 'PROCESSING' AND (o.locked_until IS NULL OR o.locked_until <= now()))
                           OR (o.status = 'PENDING' AND (%s::boolean OR o.next_attempt_at <= now()))
@@ -2467,6 +2497,7 @@ class MemoryFoundationStore:
                     UPDATE orbi_memory.memory_sync_outbox o
                     SET status = 'PENDING',
                         attempt_count = 0,
+                        deferral_count = 0,
                         next_attempt_at = now(),
                         claimed_by_worker_id = NULL,
                         lease_token = NULL,
@@ -3450,6 +3481,11 @@ class MemoryFoundationStore:
                 "content_hashes": {
                     str(r["memory_unit_id"]): str(r["content_hash"]) for r in unit_rows
                 },
+                **(
+                    {"content_hash": str(unit_rows[0]["content_hash"])}
+                    if len(unit_rows) == 1 and unit_rows[0].get("content_hash") is not None
+                    else {}
+                ),
                 "canonical_content_hashes": {
                     str(r["memory_unit_id"]): compute_canonical_memory_content_hash(str(r["content"]))
                     for r in unit_rows
@@ -3670,6 +3706,60 @@ class MemoryFoundationStore:
                 req_receipt_pairs.add((pname, gen_id))
 
         # Source 3: Global GRAPH_PROJECTION outbox history (ALL units) + null-generation guard.
+        # Note: Source 4 audit rows are fetched first so G.2 ENTIRE_PROJECTION_DESTROYED
+        # break-glass audits can be checked against cancelled pre-audit NULL-gen rows.
+        audit_rows = conn.execute(
+            """
+            SELECT audit_event_id, event_type, actor, outcome, details, created_at
+            FROM orbi_app.audit_events
+            WHERE event_type LIKE 'memory.projection.%'
+            ORDER BY created_at ASC, audit_event_id ASC
+            """
+        ).fetchall()
+
+        valid_entire_proj_break_glass: dict[str, list[Mapping[str, Any]]] = {}
+        for arow in audit_rows:
+            if (
+                str(arow["event_type"])
+                == "memory.projection.decommissioned_entire_projection_break_glass"
+                and str(arow["outcome"]) == "SUCCESS"
+                and _is_non_blank(arow.get("actor"))
+            ):
+                dmap = arow["details"] if isinstance(arow["details"], Mapping) else {}
+                raw_p = dmap.get("projection_name")
+                if (
+                    _is_non_blank(raw_p)
+                    and str(dmap.get("decommission_proof") or "") == "OPERATOR_ATTESTED_DESTROYED"
+                    and str(dmap.get("scope") or "") == "ENTIRE_PROJECTION_DESTROYED"
+                    and _is_non_blank(dmap.get("reason"))
+                ):
+                    p_clean = str(raw_p).strip(_WHITESPACE_TRIM_CHARS)
+                    if self._audit_proof_passes_entire_projection_anti_reuse_guards(
+                        conn,
+                        target_row=targets_by_name.get(p_clean),
+                        projection_name=p_clean,
+                        audit_row=arow,
+                    ):
+                        valid_entire_proj_break_glass.setdefault(p_clean, []).append(arow)
+
+        def _is_null_gen_row_cleared_by_entire_projection_break_glass(
+            pname_raw: str | None,
+            ev_id: UUID,
+            ev_status: str,
+            ev_created_at: datetime | None,
+        ) -> bool:
+            if not _is_non_blank(pname_raw) or ev_status != "CANCELLED" or ev_created_at is None:
+                return False
+            p_clean = str(pname_raw).strip(_WHITESPACE_TRIM_CHARS)
+            for bg_row in valid_entire_proj_break_glass.get(p_clean, ()):
+                bg_details = bg_row["details"] if isinstance(bg_row["details"], Mapping) else {}
+                cleared_ids = bg_details.get("cleared_null_gen_event_ids")
+                if not isinstance(cleared_ids, list):
+                    continue
+                if str(ev_id) in {str(x) for x in cleared_ids} and ev_created_at < bg_row["created_at"]:
+                    return True
+            return False
+
         global_outbox_rows = conn.execute(
             """
             SELECT target_projection_name, MAX(generation_id) AS max_gen
@@ -3689,7 +3779,7 @@ class MemoryFoundationStore:
         if unique_unit_ids:
             null_gen_lineage = conn.execute(
                 """
-                SELECT event_id, target_projection_name
+                SELECT event_id, target_projection_name, status, created_at
                 FROM orbi_memory.memory_sync_outbox
                 WHERE target_consumer = 'GRAPH_PROJECTION'
                   AND tenant_id = %s
@@ -3700,6 +3790,13 @@ class MemoryFoundationStore:
                 (tenant_id, unique_unit_ids),
             ).fetchall()
             for nrow in null_gen_lineage:
+                if _is_null_gen_row_cleared_by_entire_projection_break_glass(
+                    nrow["target_projection_name"],
+                    nrow["event_id"],
+                    str(nrow["status"]),
+                    nrow["created_at"],
+                ):
+                    continue
                 unestablished_blockers.append(
                     {
                         "projection_name": str(nrow["target_projection_name"] or "<UNKNOWN>"),
@@ -3711,7 +3808,7 @@ class MemoryFoundationStore:
 
         null_gen_orphaned = conn.execute(
             """
-            SELECT o.event_id, o.target_projection_name
+            SELECT o.event_id, o.target_projection_name, o.status, o.created_at
             FROM orbi_memory.memory_sync_outbox o
             WHERE o.target_consumer = 'GRAPH_PROJECTION'
               AND o.generation_id IS NULL
@@ -3724,6 +3821,13 @@ class MemoryFoundationStore:
             """
         ).fetchall()
         for nrow in null_gen_orphaned:
+            if _is_null_gen_row_cleared_by_entire_projection_break_glass(
+                nrow["target_projection_name"],
+                nrow["event_id"],
+                str(nrow["status"]),
+                nrow["created_at"],
+            ):
+                continue
             unestablished_blockers.append(
                 {
                     "projection_name": str(nrow["target_projection_name"] or "<UNKNOWN>"),
@@ -3735,14 +3839,6 @@ class MemoryFoundationStore:
 
         # Source 4: Immutable MOD-15 projection audit history (`memory.projection.%`)
         # with fail-closed 3-category classification & 19-digit pre-int() BIGINT range validation.
-        audit_rows = conn.execute(
-            """
-            SELECT audit_event_id, event_type, actor, outcome, details, created_at
-            FROM orbi_app.audit_events
-            WHERE event_type LIKE 'memory.projection.%'
-            ORDER BY created_at ASC, audit_event_id ASC
-            """
-        ).fetchall()
 
         deleted_audited_projections: set[str] = set()
         for arow in audit_rows:
@@ -3807,6 +3903,23 @@ class MemoryFoundationStore:
                         )
                     else:
                         _record_projection(pname)
+            elif ev_type == "memory.projection.decommissioned_entire_projection_break_glass":
+                raw_through = details_map.get("destroyed_through_generation_id")
+                parsed_through, err_code = _parse_audit_generation_id(raw_through, allow_zero=True)
+                if err_code is not None or "destroyed_through_generation_id" not in details_map:
+                    unestablished_blockers.append(
+                        {
+                            "projection_name": pname,
+                            "generation_id": None,
+                            "reason": err_code or "generation_id_missing",
+                            "event_type": ev_type,
+                            "audit_event_id": audit_id,
+                        }
+                    )
+                elif parsed_through is not None and parsed_through >= 1:
+                    _record_projection(pname, parsed_through)
+                else:
+                    _record_projection(pname)
             else:
                 # Category 1 (Generation-Required) & Category 3 (Unknown memory.projection.% -> Fail-Closed Default)
                 if not has_gen_key:
@@ -3909,9 +4022,24 @@ class MemoryFoundationStore:
         if receipt is None:
             return False
 
+        active_build_for_gen = conn.execute(
+            """
+            SELECT 1
+            FROM orbi_memory.memory_projection_builds b
+            WHERE b.projection_name = %s
+              AND b.generation_id = %s
+              AND b.status = ANY(%s)
+              AND (b.tenant_id IS NULL OR b.tenant_id = %s)
+            LIMIT 1
+            """,
+            (projection_name, generation_id, list(_IN_PROGRESS_BUILD_STATUSES), tenant_id),
+        ).fetchone()
+        if active_build_for_gen is not None:
+            return False
+
         unique_units = list(dict.fromkeys(target_unit_ids))
         if unique_units:
-            pending = conn.execute(
+            blocking = conn.execute(
                 """
                 SELECT 1
                 FROM orbi_memory.memory_sync_outbox o
@@ -3920,12 +4048,15 @@ class MemoryFoundationStore:
                   AND o.target_consumer = 'GRAPH_PROJECTION'
                   AND o.target_projection_name = %s
                   AND (o.generation_id = %s OR o.generation_id IS NULL)
-                  AND o.status IN ('PENDING', 'PROCESSING')
+                  AND (
+                      o.status IN ('PENDING', 'PROCESSING')
+                      OR (o.status = 'DEAD_LETTERED' AND o.op_type = 'GRAPH_DELETE')
+                  )
                 LIMIT 1
                 """,
                 (tenant_id, unique_units, projection_name, generation_id),
             ).fetchone()
-            if pending is not None:
+            if blocking is not None:
                 return False
         return True
 
@@ -4044,31 +4175,26 @@ class MemoryFoundationStore:
 
             proof = target_row.get("decommission_proof")
             if proof == "VERIFIED_EMPTY":
-                return (
-                    target_row.get("last_verified_at") is not None
-                    and int(target_row.get("last_drift_count") or 0) == 0
-                )
-            if proof == "OPERATOR_ATTESTED_DESTROYED":
-                reason = target_row.get("decommission_reason")
-                if not _is_non_blank(reason):
+                if (
+                    target_row.get("last_verified_at") is None
+                    or int(target_row.get("last_drift_count") or 0) != 0
+                ):
                     return False
-                break_glass_audits = conn.execute(
+                verified_empty_audits = conn.execute(
                     """
                     SELECT audit_event_id, event_type, actor, details, created_at
                     FROM orbi_app.audit_events a
-                    WHERE a.event_type = 'memory.projection.decommissioned_break_glass'
+                    WHERE a.event_type = 'memory.projection.decommissioned'
                       AND a.outcome = 'SUCCESS'
                       AND length(btrim(a.actor, E' \\t\\n\\r\\f' || chr(11))) > 0
                       AND btrim(COALESCE(a.details ->> 'projection_name', ''), E' \\t\\n\\r\\f' || chr(11)) = %s
-                      AND a.details ->> 'decommission_proof' = 'OPERATOR_ATTESTED_DESTROYED'
+                      AND a.details ->> 'decommission_proof' = 'VERIFIED_EMPTY'
                       AND a.details ->> 'generation_id' = %s
-                      AND a.details ->> 'reason' = %s
-                      AND length(btrim(COALESCE(a.details ->> 'reason', ''), E' \\t\\n\\r\\f' || chr(11))) > 0
                     ORDER BY a.created_at DESC, a.audit_event_id DESC
                     """,
-                    (projection_name, str(generation_id), str(reason)),
+                    (projection_name, str(generation_id)),
                 ).fetchall()
-                for arow in break_glass_audits:
+                for arow in verified_empty_audits:
                     if self._audit_proof_passes_anti_reuse_guards(
                         conn,
                         target_row=target_row,
@@ -4077,6 +4203,59 @@ class MemoryFoundationStore:
                         audit_row=arow,
                     ):
                         return True
+                return False
+            if proof == "OPERATOR_ATTESTED_DESTROYED":
+                reason = target_row.get("decommission_reason")
+                if not _is_non_blank(reason):
+                    return False
+                break_glass_audits = conn.execute(
+                    """
+                    SELECT audit_event_id, event_type, actor, details, created_at
+                    FROM orbi_app.audit_events a
+                    WHERE a.event_type IN (
+                          'memory.projection.decommissioned_break_glass',
+                          'memory.projection.decommissioned_entire_projection_break_glass'
+                      )
+                      AND a.outcome = 'SUCCESS'
+                      AND length(btrim(a.actor, E' \\t\\n\\r\\f' || chr(11))) > 0
+                      AND btrim(COALESCE(a.details ->> 'projection_name', ''), E' \\t\\n\\r\\f' || chr(11)) = %s
+                      AND a.details ->> 'decommission_proof' = 'OPERATOR_ATTESTED_DESTROYED'
+                      AND a.details ->> 'reason' = %s
+                      AND length(btrim(COALESCE(a.details ->> 'reason', ''), E' \\t\\n\\r\\f' || chr(11))) > 0
+                    ORDER BY a.created_at DESC, a.audit_event_id DESC
+                    """,
+                    (projection_name, str(reason)),
+                ).fetchall()
+                for arow in break_glass_audits:
+                    ev_t = str(arow["event_type"])
+                    dmap = arow["details"] if isinstance(arow["details"], Mapping) else {}
+                    if ev_t == "memory.projection.decommissioned_break_glass":
+                        if str(dmap.get("generation_id") or "") != str(generation_id):
+                            continue
+                        if self._audit_proof_passes_anti_reuse_guards(
+                            conn,
+                            target_row=target_row,
+                            projection_name=projection_name,
+                            generation_id=generation_id,
+                            audit_row=arow,
+                        ):
+                            return True
+                    elif (
+                        ev_t == "memory.projection.decommissioned_entire_projection_break_glass"
+                        and str(dmap.get("scope") or "") == "ENTIRE_PROJECTION_DESTROYED"
+                    ):
+                        parsed_through, err_c = _parse_audit_generation_id(
+                            dmap.get("destroyed_through_generation_id"),
+                            allow_zero=True,
+                        )
+                        if err_c is None and parsed_through is not None and parsed_through >= generation_id:
+                            if self._audit_proof_passes_entire_projection_anti_reuse_guards(
+                                conn,
+                                target_row=target_row,
+                                projection_name=projection_name,
+                                audit_row=arow,
+                            ):
+                                return True
                 return False
             return False
 
@@ -4091,26 +4270,49 @@ class MemoryFoundationStore:
             WHERE a.outcome = 'SUCCESS'
               AND length(btrim(a.actor, E' \\t\\n\\r\\f' || chr(11))) > 0
               AND btrim(COALESCE(a.details ->> 'projection_name', ''), E' \\t\\n\\r\\f' || chr(11)) = %s
-              AND a.details ->> 'generation_id' = %s
               AND (
                   (
                       a.event_type = 'memory.projection.decommissioned'
                       AND a.details ->> 'decommission_proof' = 'VERIFIED_EMPTY'
+                      AND a.details ->> 'generation_id' = %s
                   )
                   OR (
                       a.event_type = 'memory.projection.decommissioned_break_glass'
                       AND a.details ->> 'decommission_proof' = 'OPERATOR_ATTESTED_DESTROYED'
+                      AND a.details ->> 'generation_id' = %s
+                      AND length(btrim(COALESCE(a.details ->> 'reason', ''), E' \\t\\n\\r\\f' || chr(11))) > 0
+                  )
+                  OR (
+                      a.event_type = 'memory.projection.decommissioned_entire_projection_break_glass'
+                      AND a.details ->> 'decommission_proof' = 'OPERATOR_ATTESTED_DESTROYED'
+                      AND a.details ->> 'scope' = 'ENTIRE_PROJECTION_DESTROYED'
                       AND length(btrim(COALESCE(a.details ->> 'reason', ''), E' \\t\\n\\r\\f' || chr(11))) > 0
                   )
               )
             ORDER BY a.created_at DESC, a.audit_event_id DESC
             """,
-            (projection_name, str(generation_id)),
+            (projection_name, str(generation_id), str(generation_id)),
         ).fetchall()
         if not proof_audits:
             return False
 
         for arow in proof_audits:
+            ev_t = str(arow["event_type"])
+            dmap = arow["details"] if isinstance(arow["details"], Mapping) else {}
+            if ev_t == "memory.projection.decommissioned_entire_projection_break_glass":
+                parsed_through, err_c = _parse_audit_generation_id(
+                    dmap.get("destroyed_through_generation_id"),
+                    allow_zero=True,
+                )
+                if err_c is None and parsed_through is not None and parsed_through >= generation_id:
+                    if self._audit_proof_passes_entire_projection_anti_reuse_guards(
+                        conn,
+                        target_row=target_row,
+                        projection_name=projection_name,
+                        audit_row=arow,
+                    ):
+                        return True
+                continue
             if self._audit_proof_passes_anti_reuse_guards(
                 conn,
                 target_row=target_row,
@@ -4121,6 +4323,88 @@ class MemoryFoundationStore:
                 return True
 
         return False
+
+    def _audit_proof_passes_entire_projection_anti_reuse_guards(
+        self,
+        conn: psycopg.Connection[dict[str, Any]],
+        *,
+        target_row: Mapping[str, Any] | None,
+        projection_name: str,
+        audit_row: Mapping[str, Any],
+    ) -> bool:
+        """Verify strengthened projection-wide anti-reuse invariants for ENTIRE_PROJECTION_DESTROYED."""
+        audit_id = audit_row["audit_event_id"]
+        audit_ts = audit_row["created_at"]
+        details_map = audit_row["details"] if isinstance(audit_row["details"], Mapping) else {}
+
+        if target_row is not None:
+            if str(target_row.get("status")) != "DISABLED" or target_row.get("serving_generation_id") is not None:
+                return False
+            target_created_at = target_row.get("created_at")
+            if target_created_at is None or target_created_at >= audit_ts:
+                return False
+            if "target_created_at" in details_map:
+                raw_tca = str(details_map.get("target_created_at") or "").strip()
+                try:
+                    parsed_tca = datetime.fromisoformat(raw_tca)
+                except ValueError:
+                    return False
+                if parsed_tca != target_created_at:
+                    return False
+
+        later_build = conn.execute(
+            """
+            SELECT 1
+            FROM orbi_memory.memory_projection_builds b
+            WHERE b.projection_name = %s
+              AND (
+                  b.status = ANY(%s)
+                  OR b.started_at >= %s
+                  OR (b.updated_at IS NOT NULL AND b.updated_at > %s)
+                  OR (b.completed_at IS NOT NULL AND b.completed_at > %s)
+              )
+            LIMIT 1
+            """,
+            (projection_name, list(_IN_PROGRESS_BUILD_STATUSES), audit_ts, audit_ts, audit_ts),
+        ).fetchone()
+        if later_build is not None:
+            return False
+
+        later_outbox = conn.execute(
+            """
+            SELECT 1
+            FROM orbi_memory.memory_sync_outbox o
+            WHERE o.target_consumer = 'GRAPH_PROJECTION'
+              AND o.target_projection_name = %s
+              AND (
+                  o.status IN ('PENDING', 'PROCESSING')
+                  OR o.created_at >= %s
+                  OR o.updated_at > %s
+                  OR (o.processed_at IS NOT NULL AND o.processed_at > %s)
+              )
+            LIMIT 1
+            """,
+            (projection_name, audit_ts, audit_ts, audit_ts),
+        ).fetchone()
+        if later_outbox is not None:
+            return False
+
+        later_audit = conn.execute(
+            """
+            SELECT 1
+            FROM orbi_app.audit_events later
+            WHERE later.audit_event_id <> %s
+              AND later.created_at >= %s
+              AND btrim(COALESCE(later.details ->> 'projection_name', ''), E' \\t\\n\\r\\f' || chr(11)) = %s
+              AND later.event_type = ANY(%s)
+            LIMIT 1
+            """,
+            (audit_id, audit_ts, projection_name, list(_POST_DECOMM_LIFECYCLE_AUDIT_EVENTS)),
+        ).fetchone()
+        if later_audit is not None:
+            return False
+
+        return True
 
     def _audit_proof_passes_anti_reuse_guards(
         self,
@@ -4261,8 +4545,13 @@ class MemoryFoundationStore:
         deletion_request_id: UUID | None,
         target_unit_ids: Sequence[UUID],
         locked_target_rows: Sequence[Mapping[str, Any]] | None = None,
-    ) -> None:
-        """Fail closed with ``MemoryDeletionDerivedTargetPendingError`` if any dependency or blocker remains."""
+    ) -> dict[str, tuple[tuple[str, int], ...]]:
+        """Fail closed with ``MemoryDeletionDerivedTargetPendingError`` if any dependency or blocker remains.
+
+        Returns classified ``mechanism_a_pairs`` (satisfied via ``VERIFIED_ABSENT`` receipt and
+        requiring live adapter cross-check) and ``mechanism_b_pairs`` (satisfied via verified
+        generation-level decommission proof).
+        """
         inventory = self._collect_deletion_generation_dependencies(
             conn,
             tenant_id=tenant_id,
@@ -4280,16 +4569,31 @@ class MemoryFoundationStore:
 
         targets_by_name = inventory["targets_by_name"]
         unsatisfied: list[tuple[str, int]] = []
+        mechanism_a_pairs: list[tuple[str, int]] = []
+        mechanism_b_pairs: list[tuple[str, int]] = []
         for pname, gen_id in inventory["dependencies"]:
-            if not self._is_deletion_generation_dependency_satisfied(
+            # Check Mechanism B first so a decommissioned generation does not require live adapter
+            # reachability even if an old VERIFIED_ABSENT receipt exists; otherwise require Mechanism A.
+            if self._is_generation_decommissioned_with_valid_proof(
+                conn,
+                target_row=targets_by_name.get(pname),
+                projection_name=pname,
+                generation_id=gen_id,
+                deletion_request_id=deletion_request_id,
+                tenant_id=tenant_id,
+                target_unit_ids=target_unit_ids,
+            ):
+                mechanism_b_pairs.append((pname, gen_id))
+            elif self._is_deletion_generation_verified_absent(
                 conn,
                 deletion_request_id=deletion_request_id,
                 tenant_id=tenant_id,
                 target_unit_ids=target_unit_ids,
-                target_row=targets_by_name.get(pname),
                 projection_name=pname,
                 generation_id=gen_id,
             ):
+                mechanism_a_pairs.append((pname, gen_id))
+            else:
                 unsatisfied.append((pname, gen_id))
 
         if unsatisfied:
@@ -4297,6 +4601,10 @@ class MemoryFoundationStore:
                 "Deletion blocked fail-closed by unverified derived graph projection generation(s): "
                 f"{unsatisfied}"
             )
+        return {
+            "mechanism_a_pairs": tuple(mechanism_a_pairs),
+            "mechanism_b_pairs": tuple(mechanism_b_pairs),
+        }
 
     def advance_deletion_to_pending_propagation(
         self,
@@ -4632,12 +4940,16 @@ class MemoryFoundationStore:
                 UPDATE orbi_memory.memory_deletion_requests
                 SET status = 'PENDING_PROPAGATION',
                     pg_lexical_done = TRUE,
+                    propagation_sla_deadline_at = COALESCE(
+                        propagation_sla_deadline_at,
+                        clock_timestamp() + (%s::double precision * interval '1 second')
+                    ),
                     last_error = NULL,
                     updated_at = now()
                 WHERE tenant_id = %s AND deletion_request_id = %s
                 RETURNING {_DELETION_REQUEST_COLUMNS}
                 """,
-                (tenant_id, deletion_request_id),
+                (self._deletion_propagation_sla_seconds, tenant_id, deletion_request_id),
             ).fetchone()
             assert updated_row is not None
             updated = _row_to_deletion_request(updated_row)
@@ -4841,6 +5153,7 @@ class MemoryFoundationStore:
         retried = 0
         failed_reconciliation = swept_dead_lettered
         deferred_for_active_acl = 0
+        deferred_for_projection_lag = 0
         for claimed in claimed_rows:
             outcome = self._execute_claimed_deletion_event(
                 claimed=claimed,
@@ -4853,6 +5166,8 @@ class MemoryFoundationStore:
                 completed += 1
             elif outcome == "deferred_active_acl":
                 deferred_for_active_acl += 1
+            elif outcome == "deferred_projection_lag":
+                deferred_for_projection_lag += 1
             elif outcome == "failed_reconciliation":
                 failed_reconciliation += 1
             elif outcome == "retried":
@@ -4865,6 +5180,7 @@ class MemoryFoundationStore:
             retried=retried,
             failed_reconciliation=failed_reconciliation,
             deferred_for_active_acl=deferred_for_active_acl,
+            deferred_for_projection_lag=deferred_for_projection_lag,
             swept_cancelled=swept_cancelled,
             swept_dead_lettered=swept_dead_lettered,
         )
@@ -4878,17 +5194,30 @@ class MemoryFoundationStore:
         requested_by_principal: str,
         correlation_id: UUID,
         deletion_request_id: UUID | None = None,
-    ) -> None:
-        """DOC-HLD-001 §6 Step 7 + M6.7 §2.3: assert full lineage has zero surviving plaintext, indices, outbox ops, OpenFGA tuples, or unsatisfied derived projection generations."""
+    ) -> tuple[frozenset[tuple[str, int]], dict[UUID, int]]:
+        """DOC-HLD-001 §6 Step 7 + M6.7 Stage 4: 3-phase PG + live adapter + OpenFGA zero-retrievability gate.
+
+        - Phase A (short PG TX): asserts scrubbed tombstones, zero PG graph facts/embeddings/non-DELETE
+          outbox rows, bitemporal zero-retrievability, and complete 5-source projection barrier.
+        - Phase B (zero DB locks): independently calls ``adapter.verify_unit_sources_absent`` with
+          frozen ``v_del`` tombstone requirements for every Mechanism-A generation, failing closed on
+          missing adapters, outages, or contradictory/unfenced reports, then verifies zero OpenFGA tuples.
+        Returns ``(live_verified_mechanism_a_pairs, v_del_by_unit)`` for Phase C locked revalidation.
+        """
         if not target_ids:
-            return
+            return frozenset(), {}
         unique_targets = list(dict.fromkeys(target_ids))
+        mechanism_a_pairs: tuple[tuple[str, int], ...] = ()
+        v_del_by_unit: dict[UUID, int] = {}
+
+        # Phase A: Short PostgreSQL verification TX (commits BEFORE any external adapter/OpenFGA I/O!).
         with self._pools.memory_connection() as conn:
             unit_rows = conn.execute(
                 """
                 SELECT memory_unit_id,
                        deletion_state,
                        deletion_request_id,
+                       source_version,
                        content,
                        summary,
                        source_provenance,
@@ -4921,6 +5250,7 @@ class MemoryFoundationStore:
             bad_units: list[str] = []
             recorded_timestamps: list[datetime] = []
             for row in unit_rows:
+                v_del_by_unit[row["memory_unit_id"]] = int(row["source_version"])
                 tsv_text = str(row["search_tsv_text"] or "").strip()
                 if (
                     row["deletion_state"] == DeletionState.ACTIVE.value
@@ -5017,13 +5347,75 @@ class MemoryFoundationStore:
                         f"{[str(r['memory_unit_id']) for r in surviving]}"
                     )
 
-            # Complete 5-source derived graph projection deletion barrier (v9 §2.3).
-            self._assert_deletion_projection_barrier_satisfied(
+            # Complete 5-source derived graph projection deletion barrier (v9 §2.3 + Stage 4).
+            barrier = self._assert_deletion_projection_barrier_satisfied(
                 conn,
                 tenant_id=tenant_id,
                 deletion_request_id=resolved_deletion_request_id,
                 target_unit_ids=unique_targets,
             )
+            mechanism_a_pairs = barrier["mechanism_a_pairs"]
+
+        # Phase B: Independent live derived-projection cross-check — ZERO DB locks held!
+        # Strict fail-closed (G.4): every Mechanism-A generation MUST have a registered live adapter
+        # and pass full identity + count + resurrection-fence (tombstone >= v_del or seal) validation.
+        live_verified: set[tuple[str, int]] = set()
+        for pname, gen_id in mechanism_a_pairs:
+            adapter = self._derived_projection_adapters.get(pname)
+            if adapter is None:
+                raise MemoryDeletionDerivedTargetPendingError(
+                    f"No live derived graph adapter registered to independently cross-check ({pname!r}, gen={gen_id})"
+                )
+            try:
+                report = adapter.verify_unit_sources_absent(
+                    projection_name=pname,
+                    generation_id=gen_id,
+                    tenant_id=tenant_id,
+                    memory_unit_ids=unique_targets,
+                    required_tombstone_versions=v_del_by_unit,
+                    timeout_seconds=self._projection_verify_timeout_seconds,
+                )
+            except Exception as exc:
+                raise MemoryDeletionDerivedTargetPendingError(
+                    f"Live derived graph absence verification unavailable for ({pname!r}, gen={gen_id}): "
+                    f"{type(exc).__name__}"
+                ) from exc
+
+            ok, err_reason = validate_projection_absence_report(
+                report,
+                expected_projection_name=pname,
+                expected_generation_id=gen_id,
+                expected_tenant_id=tenant_id,
+                expected_unit_ids=unique_targets,
+                required_tombstone_versions=v_del_by_unit,
+            )
+            if not ok:
+                sanitized_reason = sanitize_projection_diagnostic_text(
+                    err_reason or "ADAPTER_CONFLICT: live verification mismatch"
+                )
+                self._audit_service.record_event(
+                    correlation_id=correlation_id,
+                    tenant_id=tenant_id,
+                    event_type="memory.deletion.live_verification_mismatch",
+                    actor=requested_by_principal,
+                    outcome=AuditOutcome.FAILURE,
+                    details={
+                        "deletion_request_id": (
+                            str(resolved_deletion_request_id)
+                            if resolved_deletion_request_id is not None
+                            else None
+                        ),
+                        "projection_name": pname,
+                        "generation_id": gen_id,
+                        "target_unit_count": len(unique_targets),
+                        "reason": sanitized_reason,
+                    },
+                )
+                raise MemoryProjectionLiveVerificationMismatchError(
+                    f"Independent live verification contradicted VERIFIED_ABSENT for "
+                    f"({pname!r}, gen={gen_id}): {sanitized_reason}"
+                )
+            live_verified.add((pname, gen_id))
 
         for mid in unique_targets:
             surviving_tuples = self._authz_service.read_object_tuples(
@@ -5053,6 +5445,7 @@ class MemoryFoundationStore:
             raise MemoryDeletionError(
                 f"Zero-retrievability verification failed: BranchAuthzFilter still authorized {gate.authorized_ids}"
             )
+        return frozenset(live_verified), dict(v_del_by_unit)
 
     def _execute_claimed_deletion_event(
         self,
@@ -5259,7 +5652,7 @@ class MemoryFoundationStore:
                                 """
                                 UPDATE orbi_memory.memory_sync_outbox
                                 SET status = 'PENDING',
-                                    attempt_count = GREATEST(attempt_count - 1, 0),
+                                    deferral_count = deferral_count + 1,
                                     lease_token = NULL,
                                     claimed_by_worker_id = NULL,
                                     locked_until = NULL,
@@ -5279,7 +5672,7 @@ class MemoryFoundationStore:
                 actor=actor,
                 correlation_id=correlation_id,
             )
-            self._verify_zero_retrievability(
+            live_verified_mech_a, verified_v_del = self._verify_zero_retrievability(
                 tenant_id=tenant_id,
                 target_ids=req.target_memory_unit_ids,
                 requested_by_user_id=req.requested_by_user_id,
@@ -5287,6 +5680,8 @@ class MemoryFoundationStore:
                 correlation_id=correlation_id,
                 deletion_request_id=deletion_request_id,
             )
+            if self._on_after_live_verification_before_finalize is not None:
+                self._on_after_live_verification_before_finalize()
             # Mark outbox row PROCESSED and finalize COMPLETED state + redacted audit under canonical locks.
             raw_exclude = payload.get("exclude_candidate_id")
             exclude_cand_id = UUID(str(raw_exclude)) if raw_exclude else None
@@ -5298,10 +5693,169 @@ class MemoryFoundationStore:
                 correlation_id=correlation_id,
                 lease_token=lease_token,
                 worker_id=worker_id,
+                live_verified_mechanism_a=live_verified_mech_a,
+                verified_v_del_by_unit=verified_v_del,
             )
             if completed_req is None:
                 return "stale_lease"
             return "completed"
+        except MemoryDeletionDerivedTargetPendingError as lag_exc:
+            # G.3: Expected derived-projection lag uses bounded deferral (incrementing deferral_count
+            # without decrementing attempt_count or consuming hard-failure retry budget) + durable SLA.
+            lag_err_text = sanitize_projection_diagnostic_text(
+                f"{type(lag_exc).__name__}: {str(lag_exc)[:220]}"
+            )
+            with self._pools.memory_connection() as conn:
+                req_row = conn.execute(
+                    f"""
+                    SELECT {_DELETION_REQUEST_COLUMNS}
+                    FROM orbi_memory.memory_deletion_requests
+                    WHERE tenant_id = %s AND deletion_request_id = %s
+                    FOR UPDATE
+                    """,
+                    (tenant_id, deletion_request_id),
+                ).fetchone()
+                t_ids = (
+                    sorted(dict.fromkeys(req_row["target_memory_unit_ids"] or ()))
+                    if req_row is not None
+                    else []
+                )
+                if t_ids:
+                    conn.execute(
+                        """
+                        SELECT memory_unit_id
+                        FROM orbi_memory.memory_units
+                        WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+                        ORDER BY memory_unit_id ASC
+                        FOR UPDATE
+                        """,
+                        (tenant_id, t_ids),
+                    ).fetchall()
+                locked_outbox = conn.execute(
+                    """
+                    SELECT status, lease_token, claimed_by_worker_id, attempt_count, deferral_count, cancel_requested
+                    FROM orbi_memory.memory_sync_outbox
+                    WHERE tenant_id = %s AND event_id = %s
+                    FOR UPDATE
+                    """,
+                    (tenant_id, event_id),
+                ).fetchone()
+                if (
+                    locked_outbox is None
+                    or locked_outbox["status"] != "PROCESSING"
+                    or locked_outbox["lease_token"] != lease_token
+                    or locked_outbox["claimed_by_worker_id"] != worker_id
+                ):
+                    return "stale_lease"
+                if (
+                    req_row is not None
+                    and str(req_row["status"]) == DeletionState.COMPLETED.value
+                ):
+                    conn.execute(
+                        """
+                        UPDATE orbi_memory.memory_sync_outbox
+                        SET status = 'CANCELLED',
+                            claimed_by_worker_id = NULL,
+                            lease_token = NULL,
+                            locked_until = NULL,
+                            processed_at = COALESCE(processed_at, now()),
+                            updated_at = now()
+                        WHERE tenant_id = %s AND event_id = %s
+                        """,
+                        (tenant_id, event_id),
+                    )
+                    return "completed"
+                if bool(locked_outbox["cancel_requested"]):
+                    conn.execute(
+                        """
+                        UPDATE orbi_memory.memory_sync_outbox
+                        SET status = 'CANCELLED',
+                            claimed_by_worker_id = NULL,
+                            lease_token = NULL,
+                            locked_until = NULL,
+                            processed_at = COALESCE(processed_at, now()),
+                            updated_at = now()
+                        WHERE tenant_id = %s AND event_id = %s
+                        """,
+                        (tenant_id, event_id),
+                    )
+                    return "cancelled"
+
+                new_deferral_count = int(locked_outbox.get("deferral_count") or 0) + 1
+                backoff_seconds = min(
+                    self._deletion_projection_deferral_max_backoff_seconds,
+                    float(2 * (2 ** min(new_deferral_count - 1, 4))),
+                )
+                now_row = conn.execute("SELECT clock_timestamp() AS db_now").fetchone()
+                assert now_row is not None
+                db_now: datetime = now_row["db_now"]
+                sla_deadline = req_row.get("propagation_sla_deadline_at") if req_row is not None else None
+                sla_exceeded = sla_deadline is not None and db_now > sla_deadline
+
+                # Always keep DELETE outbox row PENDING (recoverable/retryable, never DEAD_LETTERED for lag).
+                conn.execute(
+                    """
+                    UPDATE orbi_memory.memory_sync_outbox
+                    SET status = 'PENDING',
+                        deferral_count = deferral_count + 1,
+                        next_attempt_at = clock_timestamp() + (%s::double precision * interval '1 second'),
+                        claimed_by_worker_id = NULL,
+                        lease_token = NULL,
+                        locked_until = NULL,
+                        last_error = %s,
+                        updated_at = clock_timestamp()
+                    WHERE tenant_id = %s AND event_id = %s
+                    """,
+                    (backoff_seconds, lag_err_text, tenant_id, event_id),
+                )
+                if req_row is not None:
+                    prev_req_status = str(req_row["status"])
+                    if sla_exceeded:
+                        sla_err = sanitize_projection_diagnostic_text(
+                            f"[PROJECTION_SLA_EXCEEDED] {lag_err_text}"
+                        )
+                        conn.execute(
+                            """
+                            UPDATE orbi_memory.memory_deletion_requests
+                            SET status = 'FAILED_REQUIRES_RECONCILIATION',
+                                last_error = %s,
+                                updated_at = clock_timestamp()
+                            WHERE tenant_id = %s
+                              AND deletion_request_id = %s
+                              AND status != 'COMPLETED'
+                            """,
+                            (sla_err, tenant_id, deletion_request_id),
+                        )
+                        if prev_req_status != DeletionState.FAILED_REQUIRES_RECONCILIATION.value:
+                            self._audit_service.record_event(
+                                correlation_id=correlation_id,
+                                tenant_id=tenant_id,
+                                event_type="memory.deletion.projection_sla_exceeded",
+                                actor=actor,
+                                outcome=AuditOutcome.FAILURE,
+                                details={
+                                    "deletion_request_id": str(deletion_request_id),
+                                    "event_id": str(event_id),
+                                    "deferral_count": new_deferral_count,
+                                    "sla_deadline_at": sla_deadline.isoformat(),
+                                    "reason": sla_err,
+                                },
+                                conn=conn,
+                                created_at=db_now,
+                            )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE orbi_memory.memory_deletion_requests
+                            SET last_error = %s,
+                                updated_at = clock_timestamp()
+                            WHERE tenant_id = %s
+                              AND deletion_request_id = %s
+                              AND status != 'COMPLETED'
+                            """,
+                            (lag_err_text, tenant_id, deletion_request_id),
+                        )
+            return "deferred_projection_lag"
         except Exception as exc:
             # Strictly error class/summary only — never embed memory plaintext.
             err_text = f"{type(exc).__name__}: {str(exc)[:240]}"
@@ -5339,7 +5893,7 @@ class MemoryFoundationStore:
 
                 locked_outbox = conn.execute(
                     """
-                    SELECT status, lease_token, claimed_by_worker_id, attempt_count, cancel_requested
+                    SELECT status, lease_token, claimed_by_worker_id, attempt_count, deferral_count, cancel_requested
                     FROM orbi_memory.memory_sync_outbox
                     WHERE tenant_id = %s AND event_id = %s
                     FOR UPDATE
@@ -5391,9 +5945,11 @@ class MemoryFoundationStore:
                     return "cancelled"
 
                 current_attempt = int(locked_outbox["attempt_count"])
-                exhausted = current_attempt >= max_attempts
+                current_deferrals = int(locked_outbox.get("deferral_count") or 0)
+                effective_hard_attempts = max(0, current_attempt - current_deferrals)
+                exhausted = effective_hard_attempts >= max_attempts
                 new_outbox_status = "DEAD_LETTERED" if exhausted else "PENDING"
-                backoff_seconds = min(60.0, float(2 ** min(current_attempt, 6)))
+                backoff_seconds = min(60.0, float(2 ** min(effective_hard_attempts, 6)))
 
                 conn.execute(
                     """
@@ -5409,6 +5965,10 @@ class MemoryFoundationStore:
                     """,
                     (new_outbox_status, backoff_seconds, err_text, tenant_id, event_id),
                 )
+                already_failed_reconcile = (
+                    req_row is not None
+                    and str(req_row["status"]) == DeletionState.FAILED_REQUIRES_RECONCILIATION.value
+                )
                 updated_req = conn.execute(
                     f"""
                     UPDATE orbi_memory.memory_deletion_requests
@@ -5423,7 +5983,7 @@ class MemoryFoundationStore:
                     (
                         (
                             DeletionState.FAILED_REQUIRES_RECONCILIATION.value
-                            if exhausted
+                            if (exhausted or already_failed_reconcile)
                             else DeletionState.PENDING_PROPAGATION.value
                         ),
                         err_text,
@@ -5729,6 +6289,8 @@ class MemoryFoundationStore:
         correlation_id: UUID,
         lease_token: UUID | None = None,
         worker_id: str | None = None,
+        live_verified_mechanism_a: frozenset[tuple[str, int]] | None = None,
+        verified_v_del_by_unit: Mapping[UUID, int] | None = None,
     ) -> DeletionRequestRecord | None:
         """Atomically re-verify the 5-source projection barrier under canonical locks (1 -> 2 -> 3.5 -> 4 -> 5-7) and finalize ``COMPLETED``."""
         with self._pools.memory_connection() as conn:
@@ -5765,11 +6327,12 @@ class MemoryFoundationStore:
                     str(v) for v in raw_canon_hashes.values() if isinstance(v, str) and v.strip()
                 )
 
+            locked_v_del_by_unit: dict[UUID, int] = {}
             if target_ids:
                 # Canonical Level 2: memory_units ORDER BY memory_unit_id ASC FOR UPDATE
                 hash_rows = conn.execute(
                     """
-                    SELECT memory_unit_id, content_hash
+                    SELECT memory_unit_id, content_hash, source_version
                     FROM orbi_memory.memory_units
                     WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
                     ORDER BY memory_unit_id ASC
@@ -5778,6 +6341,7 @@ class MemoryFoundationStore:
                     (tenant_id, target_ids),
                 ).fetchall()
                 for hrow in hash_rows:
+                    locked_v_del_by_unit[hrow["memory_unit_id"]] = int(hrow["source_version"])
                     if hrow.get("content_hash"):
                         deleted_hashes.add(str(hrow["content_hash"]))
 
@@ -5834,13 +6398,33 @@ class MemoryFoundationStore:
                     return None
 
             # Re-verify complete 5-source projection barrier under Levels 1 + 2 + 3.5 + 4 locks!
-            self._assert_deletion_projection_barrier_satisfied(
+            locked_barrier = self._assert_deletion_projection_barrier_satisfied(
                 conn,
                 tenant_id=tenant_id,
                 deletion_request_id=deletion_request_id,
                 target_unit_ids=target_ids,
                 locked_target_rows=locked_targets,
             )
+            locked_mech_a = set(locked_barrier["mechanism_a_pairs"])
+            if locked_mech_a:
+                if (
+                    live_verified_mechanism_a is None
+                    or not locked_mech_a.issubset(live_verified_mechanism_a)
+                ):
+                    missing_live = sorted(
+                        locked_mech_a - (set(live_verified_mechanism_a) if live_verified_mechanism_a else set())
+                    )
+                    raise MemoryDeletionDerivedTargetPendingError(
+                        "Deletion blocked fail-closed: Mechanism-A dependency set changed between "
+                        f"live verification and finalization ({missing_live})"
+                    )
+                if (
+                    verified_v_del_by_unit is None
+                    or dict(verified_v_del_by_unit) != locked_v_del_by_unit
+                ):
+                    raise MemoryDeletionDerivedTargetPendingError(
+                        "Deletion blocked fail-closed: target lineage v_del changed between live verification and finalization"
+                    )
 
             if target_ids:
                 conn.execute(
@@ -6906,154 +7490,27 @@ class MemoryFoundationStore:
         auth_ctx: MemoryAuthContext,
         memory_unit_id: UUID,
     ) -> DeletionRequestRecord:
-        """Authorize deletion, capture non-plaintext manifest, scrub plaintext, and set tombstone."""
-        corr_id = auth_ctx.correlation_id or uuid4()
+        """Compatibility wrapper over the durable deletion coordinator (Phases 1 -> 2).
 
-        # 1. Fail-closed MOD-09 deleter authorization check before any mutation.
-        authz = self._authz_service.authorize_memory_mutation(
+        Routes strictly through ``create_deletion_request`` and
+        ``advance_deletion_to_pending_propagation`` so lineage resolution, fail-closed
+        authorization, frozen ``v_del``, canonical locks, outbox cancellation, target capture,
+        and ``GRAPH_DELETE`` emission can never be bypassed.
+        """
+        corr_id = auth_ctx.correlation_id or uuid4()
+        req = self.create_deletion_request(
+            auth_ctx=auth_ctx,
+            target_memory_unit_ids=[memory_unit_id],
+        )
+        if req.status == DeletionState.COMPLETED:
+            return req
+        advanced, _ = self.advance_deletion_to_pending_propagation(
             tenant_id=auth_ctx.tenant_id,
-            user_id=auth_ctx.actor_user_id,
-            memory_unit_id=memory_unit_id,
-            relation="deleter",
+            deletion_request_id=req.deletion_request_id,
+            actor=auth_ctx.actor_principal,
             correlation_id=corr_id,
         )
-        if authz.failed_closed:
-            raise MemoryAuthorizationUnavailableError(
-                f"Cannot verify deletion authorization fail-closed: {authz.reason}"
-            )
-        if not authz.allowed:
-            raise MemoryAuthorizationError(
-                f"Actor {auth_ctx.actor_principal} lacks deleter permission on memory_unit:{memory_unit_id}"
-            )
-
-        mem_ref = format_ref("memory_unit", memory_unit_id)
-        openfga_tuples = self._authz_service.read_object_tuples(obj=mem_ref)
-
-        with self._pools.memory_connection() as conn:
-            self._require_tenant_member(
-                conn,
-                tenant_id=auth_ctx.tenant_id,
-                user_id=auth_ctx.actor_user_id,
-            )
-            unit_row = conn.execute(
-                """
-                SELECT memory_unit_id, tenant_id, content_hash, deletion_state
-                FROM orbi_memory.memory_units
-                WHERE memory_unit_id = %s
-                FOR UPDATE
-                """,
-                (memory_unit_id,),
-            ).fetchone()
-            if unit_row is None:
-                raise MemoryNotFoundError(f"Unknown memory_unit_id: {memory_unit_id}")
-            if unit_row["tenant_id"] != auth_ctx.tenant_id:
-                raise MemoryTenantMismatchError("Cannot delete a MemoryUnit from another tenant")
-
-            graph_deps = self._graph_fact_store.collect_deletion_dependencies(
-                conn,
-                tenant_id=auth_ctx.tenant_id,
-                memory_unit_ids=[memory_unit_id],
-            )
-
-            # Pre-scrub non-plaintext deletion_dependency_manifest (zero conversational plaintext).
-            manifest = {
-                "target_memory_unit_ids": [str(memory_unit_id)],
-                "content_hash": unit_row["content_hash"],
-                "graph_assertion_ids": [str(aid) for aid in graph_deps.assertion_ids],
-                "graph_entity_ids": list(graph_deps.entity_ids),
-                "graph_edge_ids": [str(eid) for eid in graph_deps.edge_ids],
-                "openfga_tuple_keys": [t.to_api_dict() for t in openfga_tuples],
-            }
-
-            deletion_request_id = uuid4()
-            req_row = conn.execute(
-                f"""
-                INSERT INTO orbi_memory.memory_deletion_requests (
-                    deletion_request_id,
-                    tenant_id,
-                    requested_by_user_id,
-                    requested_by_principal,
-                    target_memory_unit_ids,
-                    status,
-                    deletion_dependency_manifest
-                )
-                VALUES (%s, %s, %s, %s, %s, 'PENDING_PROPAGATION', %s)
-                RETURNING {_DELETION_REQUEST_COLUMNS}
-                """,
-                (
-                    deletion_request_id,
-                    auth_ctx.tenant_id,
-                    auth_ctx.actor_user_id,
-                    auth_ctx.actor_principal,
-                    [memory_unit_id],
-                    Jsonb(manifest),
-                ),
-            ).fetchone()
-            assert req_row is not None
-
-            # Scrub plaintext & subject references atomically while retaining tombstone row.
-            conn.execute(
-                """
-                UPDATE orbi_memory.memory_units
-                SET deletion_state = 'PENDING_PROPAGATION',
-                    deleted_at = now(),
-                    deletion_request_id = %s,
-                    content = NULL,
-                    summary = NULL,
-                    source_provenance = NULL,
-                    corroborating_provenance = '[]'::jsonb,
-                    subject_entity_ids = '{}'::text[],
-                    sync_state = 'PENDING_OUTBOX',
-                    updated_at = now()
-                WHERE tenant_id = %s AND memory_unit_id = %s
-                """,
-                (deletion_request_id, auth_ctx.tenant_id, memory_unit_id),
-            )
-
-            conn.execute(
-                """
-                INSERT INTO orbi_memory.memory_sync_outbox (
-                    event_id,
-                    tenant_id,
-                    memory_unit_id,
-                    op_type,
-                    target_consumer,
-                    payload,
-                    status
-                )
-                VALUES (%s, %s, %s, 'DELETE', 'DELETION_COORDINATOR', %s, 'PENDING')
-                """,
-                (
-                    uuid4(),
-                    auth_ctx.tenant_id,
-                    memory_unit_id,
-                    Jsonb(
-                        {
-                            "deletion_request_id": str(deletion_request_id),
-                            "deletion_dependency_manifest": manifest,
-                        }
-                    ),
-                ),
-            )
-
-            self._audit_service.record_event(
-                correlation_id=corr_id,
-                tenant_id=auth_ctx.tenant_id,
-                event_type="memory.deletion.pending_propagation",
-                actor=auth_ctx.actor_principal,
-                outcome=AuditOutcome.INFO,
-                details={
-                    "deletion_request_id": str(deletion_request_id),
-                    "memory_unit_id": str(memory_unit_id),
-                    "content_hash": unit_row["content_hash"],
-                    "graph_assertion_count": len(manifest["graph_assertion_ids"]),
-                    "graph_edge_count": len(manifest["graph_edge_ids"]),
-                    "openfga_tuple_count": len(manifest["openfga_tuple_keys"]),
-                },
-                conn=conn,
-            )
-
-            return _row_to_deletion_request(req_row)
+        return advanced
 
     def prune_graph_projections_and_complete_deletion(
         self,
@@ -7063,187 +7520,87 @@ class MemoryFoundationStore:
         actor: str = "system:memory_deletion_worker",
         correlation_id: UUID | None = None,
     ) -> DeletionRequestRecord:
-        """Explicitly prune graph sources/assertions, remove OpenFGA tuples, and complete tombstone.
+        """Compatibility wrapper completing deletion strictly via the durable deletion coordinator.
 
-        Because deletion keeps tombstone rows in ``memory_units`` rather than physically deleting
-        them, graph projections MUST be pruned explicitly (never relying on ``ON DELETE CASCADE``).
+        Never bypasses active ACL lease quiescence, manifest-based graph pruning, OpenFGA
+        revocation, independent live derived-projection cross-checks, or canonical finalization.
+        Fails closed with ``MemoryDeletionDerivedTargetPendingError`` or ``MemoryDeletionError``
+        if the coordinator cannot verify completion.
         """
         corr_id = correlation_id or uuid4()
+        req = self.get_deletion_request(
+            tenant_id=tenant_id,
+            deletion_request_id=deletion_request_id,
+        )
+        if req is None:
+            raise MemoryNotFoundError(f"Unknown deletion_request_id: {deletion_request_id}")
+        if req.status == DeletionState.COMPLETED:
+            return req
 
-        with self._pools.memory_connection() as conn:
-            req_row = conn.execute(
-                f"""
-                SELECT {_DELETION_REQUEST_COLUMNS}
-                FROM orbi_memory.memory_deletion_requests
-                WHERE tenant_id = %s AND deletion_request_id = %s
-                FOR UPDATE
-                """,
-                (tenant_id, deletion_request_id),
-            ).fetchone()
-            if req_row is None:
-                raise MemoryNotFoundError(f"Unknown deletion_request_id: {deletion_request_id}")
-            req = _row_to_deletion_request(req_row)
-
-            target_ids = list(req.target_memory_unit_ids)
-            pruned_edge_sources = 0
-            pruned_assertions = 0
-            pruned_orphan_edges = 0
-            pruned_orphan_entities = 0
-
-            if target_ids:
-                prune_res = self._graph_fact_store.prune_unit_facts(
-                    conn,
-                    tenant_id=tenant_id,
-                    memory_unit_ids=target_ids,
-                )
-                pruned_edge_sources = prune_res.deleted_edge_sources
-                pruned_assertions = prune_res.deleted_assertions
-                pruned_orphan_edges = prune_res.deleted_orphan_edges
-                pruned_orphan_entities = prune_res.deleted_orphan_entities
-
-                pruned_embeddings = conn.execute(
-                    """
-                    DELETE FROM orbi_memory.memory_embeddings
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                    """,
-                    (tenant_id, target_ids),
-                ).rowcount
-
-                # Cancel any pending/processing non-DELETE outbox events (UPSERT, ACL_UPDATE, RETIRE_BELIEF)
-                # for tombstoned targets so stale events cannot restore deleted data or OpenFGA tuples.
-                conn.execute(
-                    """
-                    UPDATE orbi_memory.memory_sync_outbox
-                    SET status = 'PROCESSED',
-                        claimed_by_worker_id = NULL,
-                        locked_until = NULL,
-                        last_error = NULL,
-                        processed_at = now(),
-                        updated_at = now()
-                    WHERE tenant_id = %s
-                      AND memory_unit_id = ANY(%s)
-                      AND op_type <> 'DELETE'
-                      AND status IN ('PENDING', 'PROCESSING')
-                    """,
-                    (tenant_id, target_ids),
-                )
-
-            # Commit PG graph pruning before OpenFGA HTTP I/O (zero DB locks held over network).
-            conn.execute(
-                """
-                UPDATE orbi_memory.memory_deletion_requests
-                SET graph_recomputed_done = TRUE,
-                    updated_at = now()
-                WHERE tenant_id = %s AND deletion_request_id = %s
-                """,
-                (tenant_id, deletion_request_id),
+        outbox_event_id: UUID | None = None
+        if req.status == DeletionState.REQUESTED:
+            req, outbox_event_id = self.advance_deletion_to_pending_propagation(
+                tenant_id=tenant_id,
+                deletion_request_id=deletion_request_id,
+                actor=actor,
+                correlation_id=corr_id,
             )
+        else:
+            del_consumer_pred = _consumer_sql_predicate("o", "DELETION_COORDINATOR", "DELETE")
+            with self._pools.memory_connection() as conn:
+                existing = conn.execute(
+                    f"""
+                    SELECT o.event_id
+                    FROM orbi_memory.memory_sync_outbox o
+                    WHERE o.tenant_id = %s
+                      AND {del_consumer_pred}
+                      AND o.payload ->> 'deletion_request_id' = %s
+                      AND o.status IN ('PENDING', 'PROCESSING')
+                    ORDER BY o.event_seq ASC
+                    LIMIT 1
+                    """,
+                    (tenant_id, str(deletion_request_id)),
+                ).fetchone()
+                if existing is not None:
+                    outbox_event_id = existing["event_id"]
 
-        # 4. Remove OpenFGA tuples outside the PG transaction (idempotent & concurrent-safe).
-        tuples_to_delete: list[TupleKey] = []
-        for raw_tk in req.deletion_dependency_manifest.get("openfga_tuple_keys") or ():
-            if isinstance(raw_tk, Mapping):
-                tuples_to_delete.append(
-                    TupleKey(
-                        user=str(raw_tk["user"]),
-                        relation=str(raw_tk["relation"]),
-                        object=str(raw_tk["object"]),
-                    )
-                )
-        for mid in target_ids:
-            tuples_to_delete.extend(
-                self._authz_service.read_object_tuples(obj=format_ref("memory_unit", mid))
-            )
-        if tuples_to_delete:
-            self._authz_service.delete_entity_tuples(
-                deletes=tuples_to_delete,
+        if outbox_event_id is None:
+            req, outbox_event_id = self.advance_deletion_to_pending_propagation(
+                tenant_id=tenant_id,
+                deletion_request_id=deletion_request_id,
                 actor=actor,
                 correlation_id=corr_id,
             )
 
-        # 5. Finalize terminal COMPLETED tombstone, outbox state, and redacted MOD-15 audit.
-        with self._pools.memory_connection() as conn:
-            if target_ids:
-                conn.execute(
-                    """
-                    UPDATE orbi_memory.memory_units
-                    SET deletion_state = 'COMPLETED',
-                        sync_state = 'SYNCED',
-                        updated_at = now()
-                    WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
-                    """,
-                    (tenant_id, target_ids),
-                )
-                conn.execute(
-                    """
-                    UPDATE orbi_memory.memory_sync_outbox
-                    SET status = 'PROCESSED',
-                        claimed_by_worker_id = NULL,
-                        locked_until = NULL,
-                        processed_at = now(),
-                        updated_at = now()
-                    WHERE tenant_id = %s
-                      AND memory_unit_id = ANY(%s)
-                      AND op_type = 'DELETE'
-                      AND status IN ('PENDING', 'PROCESSING')
-                    """,
-                    (tenant_id, target_ids),
-                )
-
-            updated_req_row = conn.execute(
-                f"""
-                UPDATE orbi_memory.memory_deletion_requests
-                SET status = 'COMPLETED',
-                    pg_lexical_done = TRUE,
-                    vector_done = TRUE,
-                    graph_recomputed_done = TRUE,
-                    openfga_done = TRUE,
-                    completed_at = now(),
-                    updated_at = now()
-                WHERE tenant_id = %s AND deletion_request_id = %s
-                RETURNING {_DELETION_REQUEST_COLUMNS}
-                """,
-                (tenant_id, deletion_request_id),
-            ).fetchone()
-            assert updated_req_row is not None
-            completed_req = _row_to_deletion_request(updated_req_row)
-
-            # 6. Append redacted MOD-15 MEMORY_FORGOTTEN audit event (zero plaintext).
-            self._audit_service.record_event(
-                correlation_id=corr_id,
+        if outbox_event_id is not None:
+            self.execute_deletion_outbox_event(
                 tenant_id=tenant_id,
-                event_type="memory.forgotten",
-                actor=req.requested_by_principal,
-                outcome=AuditOutcome.SUCCESS,
-                details={
-                    "deletion_request_id": str(deletion_request_id),
-                    "target_memory_unit_ids": [str(m) for m in target_ids],
-                    "content_hash": req.deletion_dependency_manifest.get("content_hash"),
-                    "pruned_edge_sources": pruned_edge_sources,
-                    "pruned_assertions": pruned_assertions,
-                    "pruned_orphan_edges": pruned_orphan_edges,
-                    "pruned_orphan_entities": pruned_orphan_entities,
-                },
-                conn=conn,
+                event_id=outbox_event_id,
+                worker_id="compat:prune_graph_projections_and_complete_deletion",
+                actor=actor,
+                correlation_id=corr_id,
             )
 
-        log_event(
-            _LOGGER,
-            logging.INFO,
-            "memory.forgotten",
-            "Completed explicit memory deletion and graph projection pruning",
-            module="MOD-10",
-            correlation_id=corr_id,
-            metadata={
-                "deletion_request_id": str(deletion_request_id),
-                "target_count": len(target_ids),
-                "pruned_edge_sources": pruned_edge_sources,
-                "pruned_assertions": pruned_assertions,
-                "pruned_orphan_edges": pruned_orphan_edges,
-                "pruned_orphan_entities": pruned_orphan_entities,
-            },
+        refreshed = self.get_deletion_request(
+            tenant_id=tenant_id,
+            deletion_request_id=deletion_request_id,
         )
-        return completed_req
+        if refreshed is None:
+            raise MemoryNotFoundError(f"Unknown deletion_request_id: {deletion_request_id}")
+        if refreshed.status != DeletionState.COMPLETED:
+            # Fail closed with the concrete blocking condition rather than forcing COMPLETED!
+            last_err = refreshed.last_error or "Deletion has not reached COMPLETED state"
+            if "MemoryProjectionLiveVerificationMismatchError" in last_err:
+                raise MemoryProjectionLiveVerificationMismatchError(last_err)
+            if (
+                "MemoryDeletionDerivedTargetPendingError" in last_err
+                or "PROJECTION_SLA_EXCEEDED" in last_err
+                or "derived graph" in last_err.lower()
+                or "projection" in last_err.lower()
+            ):
+                raise MemoryDeletionDerivedTargetPendingError(last_err)
+            raise MemoryDeletionError(last_err)
+        return refreshed
 
     def _require_tenant_member(
         self,

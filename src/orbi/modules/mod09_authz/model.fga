@@ -3,6 +3,10 @@ model
 
 type user
 
+type platform
+  relations
+    define projection_operator: [user]
+
 type tenant
   relations
     define admin: [user]

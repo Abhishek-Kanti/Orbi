@@ -35,6 +35,7 @@ from orbi.modules.mod10_memory.projection_diagnostics import (
     GraphProjectionErrorCategory,
     format_projection_error,
     sanitize_projection_diagnostic_text,
+    validate_projection_absence_report,
 )
 from orbi.modules.mod10_memory.store import (
     _IN_PROGRESS_BUILD_STATUSES,
@@ -566,6 +567,20 @@ class GraphProjectionSyncWorker:
         if self._on_after_adapter_io is not None:
             self._on_after_adapter_io(claimed)
 
+        # Stage 4: permanently sealed generation rejects GRAPH_UPSERT / GRAPH_RETIRE -> CANCELLED.
+        if bool(getattr(apply_res, "generation_sealed_rejected", False)) and op_type in (
+            "GRAPH_UPSERT",
+            "GRAPH_RETIRE",
+        ):
+            return self._finalize_cancel_tx(
+                tenant_id=tenant_id,
+                memory_unit_id=memory_unit_id,
+                event_id=event_id,
+                lease_token=lease_token,
+                worker_id=worker_id,
+                projection_name=pname,
+            )
+
         # Phase 3: Canonical Lock-Ordered Completion TX (L2 -> L3.5 -> L4 -> L7).
         # Commits BEFORE triggering receipt reconciliation (never locks L6 while holding L7!).
         outcome = self._finalize_success_tx(
@@ -953,6 +968,23 @@ class GraphProjectionSyncWorker:
             if not target_ids:
                 return "empty_lineage"
 
+            unit_rows = conn.execute(
+                """
+                SELECT memory_unit_id, deletion_state, deleted_at, source_version
+                FROM orbi_memory.memory_units
+                WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
+                """,
+                (tenant_id, list(target_ids)),
+            ).fetchall()
+            if len(unit_rows) != len(target_ids) or any(
+                str(u["deletion_state"]) == "ACTIVE" or u["deleted_at"] is None
+                for u in unit_rows
+            ):
+                return "pending_events"
+            v_del_by_unit: dict[UUID, int] = {
+                u["memory_unit_id"]: int(u["source_version"]) for u in unit_rows
+            }
+
             receipt_row = conn.execute(
                 """
                 SELECT status
@@ -1018,6 +1050,7 @@ class GraphProjectionSyncWorker:
                 generation_id=generation_id,
                 tenant_id=tenant_id,
                 memory_unit_ids=target_ids,
+                required_tombstone_versions=v_del_by_unit,
                 timeout_seconds=self._adapter_timeout_seconds,
             )
         except Exception as exc:
@@ -1032,12 +1065,21 @@ class GraphProjectionSyncWorker:
             )
             return "adapter_error"
 
-        if not absence.absent:
+        report_ok, report_err = validate_projection_absence_report(
+            absence,
+            expected_projection_name=pname,
+            expected_generation_id=generation_id,
+            expected_tenant_id=tenant_id,
+            expected_unit_ids=target_ids,
+            required_tombstone_versions=v_del_by_unit,
+        )
+        if not report_ok:
             summary_msg = sanitize_projection_diagnostic_text(
-                f"[ADAPTER_CONFLICT] Derived projection still retains "
-                f"{absence.remaining_assertion_count} assertion(s) and "
-                f"{absence.remaining_edge_source_count} edge source(s) across "
-                f"{len(absence.remaining_unit_ids)} unit(s)"
+                f"[{report_err or 'ADAPTER_CONFLICT'}]"
+                if report_err and ":" not in report_err
+                else f"[{report_err.split(':', 1)[0].strip()}] {report_err.split(':', 1)[1].strip()}"
+                if report_err
+                else "[ADAPTER_CONFLICT] Derived projection absence verification failed"
             )
             self._record_receipt_non_terminal_error_tx(
                 tenant_id=tenant_id,
@@ -1047,6 +1089,8 @@ class GraphProjectionSyncWorker:
                 target_ids=target_ids,
                 error_summary=summary_msg,
             )
+            if report_err and report_err.startswith("ADAPTER_INVALID_RESPONSE"):
+                return "adapter_error"
             return "still_present"
 
         if self._on_before_receipt_tx is not None:
@@ -1078,7 +1122,7 @@ class GraphProjectionSyncWorker:
 
             locked_units = conn.execute(
                 """
-                SELECT memory_unit_id, deletion_state, deleted_at
+                SELECT memory_unit_id, deletion_state, deleted_at, source_version
                 FROM orbi_memory.memory_units
                 WHERE tenant_id = %s AND memory_unit_id = ANY(%s)
                 ORDER BY memory_unit_id ASC
@@ -1091,6 +1135,11 @@ class GraphProjectionSyncWorker:
                 for u in locked_units
             ):
                 return "pending_events"
+            locked_v_del_by_unit = {
+                u["memory_unit_id"]: int(u["source_version"]) for u in locked_units
+            }
+            if locked_v_del_by_unit != v_del_by_unit:
+                return "lineage_changed"
 
             conn.execute(
                 "SELECT pg_advisory_xact_lock_shared(%s, %s)",

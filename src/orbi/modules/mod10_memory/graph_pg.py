@@ -467,8 +467,23 @@ class PostgresAuthoritativeGraphFactStore:
         ).fetchall()
 
         assertion_ids = tuple(sorted({r["assertion_id"] for r in assertion_rows}, key=str))
-        entity_ids = tuple(sorted({str(r["entity_id"]) for r in assertion_rows}))
+        entity_id_set: set[str] = {str(r["entity_id"]) for r in assertion_rows}
         edge_ids = tuple(sorted({r["edge_id"] for r in edge_source_rows}, key=str))
+        if edge_ids:
+            endpoint_rows = conn.execute(
+                """
+                SELECT from_entity_id, to_entity_id
+                FROM orbi_memory.memory_edges
+                WHERE tenant_id = %s AND edge_id = ANY(%s)
+                """,
+                (tenant_id, list(edge_ids)),
+            ).fetchall()
+            for er in endpoint_rows:
+                if er["from_entity_id"]:
+                    entity_id_set.add(str(er["from_entity_id"]))
+                if er["to_entity_id"]:
+                    entity_id_set.add(str(er["to_entity_id"]))
+        entity_ids = tuple(sorted(entity_id_set))
         return GraphDependencySummary(
             assertion_ids=assertion_ids,
             entity_ids=entity_ids,

@@ -400,6 +400,7 @@ class DeletionRequestRecord:
     created_at: datetime
     updated_at: datetime
     pg_graph_done: bool = False
+    propagation_sla_deadline_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -412,6 +413,7 @@ class DeletionReconcileSummary:
     retried: int
     failed_reconciliation: int
     deferred_for_active_acl: int = 0
+    deferred_for_projection_lag: int = 0
     swept_cancelled: int = 0
     swept_dead_lettered: int = 0
 

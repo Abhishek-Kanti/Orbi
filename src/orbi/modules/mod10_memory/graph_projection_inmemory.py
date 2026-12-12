@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
@@ -36,6 +36,8 @@ from orbi.modules.mod10_memory.ports import (
     ProjectionAbsenceReport,
     ProjectionApplyResult,
     ProjectionDigest,
+    ProjectionEmptyReport,
+    ProjectionSealResult,
     RawEdgeRecord,
     RawEdgeSource,
     RawEntityAssertion,
@@ -81,6 +83,7 @@ class InMemoryDerivedGraphAdapter:
     ) -> None:
         self._lock = threading.RLock()
         self._state: dict[tuple[str, int, UUID], _TenantGenerationState] = {}
+        self._sealed_generations: set[tuple[str, int]] = set()
         self._healthy: bool = True
         self._on_before_operation = on_before_operation
         self._injected_failures: deque[tuple[str | None, Exception]] = deque()
@@ -207,6 +210,16 @@ class InMemoryDerivedGraphAdapter:
             uid = snapshot.memory_unit_id
             ver = int(snapshot.source_version)
 
+            # Invariant 7: Permanent generation-level write seal (never resurrect into sealed gen).
+            if (pname, generation_id) in self._sealed_generations:
+                return ProjectionApplyResult(
+                    applied=False,
+                    applied_version=state.unit_versions.get(uid, 0),
+                    stale_rejected=True,
+                    tombstoned_rejected=False,
+                    generation_sealed_rejected=True,
+                )
+
             # Invariant 2: Permanent deletion tombstone fence (never resurrect deleted unit).
             tomb_ver = state.tombstones.get(uid)
             if tomb_ver is not None:
@@ -326,6 +339,14 @@ class InMemoryDerivedGraphAdapter:
 
         with self._lock:
             state = self._get_or_create_state(pname, generation_id, tenant_id)
+            if (pname, generation_id) in self._sealed_generations:
+                return ProjectionApplyResult(
+                    applied=False,
+                    applied_version=state.unit_versions.get(memory_unit_id, 0),
+                    stale_rejected=True,
+                    tombstoned_rejected=False,
+                    generation_sealed_rejected=True,
+                )
             tomb_ver = state.tombstones.get(memory_unit_id)
             if tomb_ver is not None:
                 return ProjectionApplyResult(
@@ -395,60 +416,166 @@ class InMemoryDerivedGraphAdapter:
         generation_id: int,
         tenant_id: UUID,
         memory_unit_ids: Sequence[UUID],
+        required_tombstone_versions: Mapping[UUID, int] | None = None,
         timeout_seconds: float | None = None,
     ) -> ProjectionAbsenceReport:
-        """Read-only, idempotent full-lineage absence verification for ``(projection_name, generation_id, tenant_id)``."""
+        """Read-only, idempotent full-lineage absence + resurrection-fence verification."""
         _ = timeout_seconds
         pname = self._validate_scope(projection_name, generation_id)
         self._before_op("verify_unit_sources_absent", pname, generation_id)
 
         unique_ids = tuple(dict.fromkeys(memory_unit_ids))
         target_set = set(unique_ids)
-        if not target_set:
-            return ProjectionAbsenceReport(
-                projection_name=pname,
-                generation_id=generation_id,
-                tenant_id=tenant_id,
-                checked_memory_unit_ids=(),
-                absent=True,
-            )
 
         with self._lock:
-            state = self._state.get((pname, generation_id, tenant_id))
-            if state is None:
+            is_sealed = (pname, generation_id) in self._sealed_generations
+            if not target_set:
                 return ProjectionAbsenceReport(
                     projection_name=pname,
                     generation_id=generation_id,
                     tenant_id=tenant_id,
-                    checked_memory_unit_ids=unique_ids,
+                    checked_memory_unit_ids=(),
                     absent=True,
+                    generation_sealed=is_sealed,
+                    fenced_against_resurrection=True,
                 )
 
+            state = self._state.get((pname, generation_id, tenant_id))
             rem_units: set[UUID] = set()
             rem_assertions = 0
             rem_edge_sources = 0
+            verified_tombstones: list[tuple[UUID, int]] = []
+            missing_tombstones: list[UUID] = []
 
-            for ent_bucket in state.entities.values():
-                for uid in ent_bucket.assertions_by_unit:
-                    if uid in target_set:
-                        rem_assertions += 1
-                        rem_units.add(uid)
+            if state is not None:
+                for ent_bucket in state.entities.values():
+                    for uid in ent_bucket.assertions_by_unit:
+                        if uid in target_set:
+                            rem_assertions += 1
+                            rem_units.add(uid)
 
-            for edge_bucket in state.edges.values():
-                for uid in edge_bucket.sources_by_unit:
-                    if uid in target_set:
-                        rem_edge_sources += 1
-                        rem_units.add(uid)
+                for edge_bucket in state.edges.values():
+                    for uid in edge_bucket.sources_by_unit:
+                        if uid in target_set:
+                            rem_edge_sources += 1
+                            rem_units.add(uid)
 
+            for uid in sorted(target_set, key=str):
+                tomb_ver = state.tombstones.get(uid) if state is not None else None
+                if tomb_ver is not None:
+                    verified_tombstones.append((uid, int(tomb_ver)))
+                req_ver = (
+                    required_tombstone_versions.get(uid)
+                    if required_tombstone_versions is not None
+                    else None
+                )
+                if not is_sealed:
+                    if req_ver is None or req_ver < 1 or tomb_ver is None or int(tomb_ver) < int(req_ver):
+                        missing_tombstones.append(uid)
+
+            is_absent = rem_assertions == 0 and rem_edge_sources == 0
+            is_fenced = is_absent and (is_sealed or len(missing_tombstones) == 0)
             return ProjectionAbsenceReport(
                 projection_name=pname,
                 generation_id=generation_id,
                 tenant_id=tenant_id,
                 checked_memory_unit_ids=unique_ids,
-                absent=(rem_assertions == 0 and rem_edge_sources == 0),
+                absent=is_absent,
                 remaining_unit_ids=tuple(sorted(rem_units, key=str)),
                 remaining_assertion_count=rem_assertions,
                 remaining_edge_source_count=rem_edge_sources,
+                generation_sealed=is_sealed,
+                verified_tombstone_versions=tuple(verified_tombstones),
+                missing_tombstone_unit_ids=tuple(missing_tombstones),
+                fenced_against_resurrection=is_fenced,
+            )
+
+    def seal_generation(
+        self,
+        *,
+        projection_name: str,
+        generation_id: int,
+        timeout_seconds: float | None = None,
+    ) -> ProjectionSealResult:
+        """Idempotently and permanently seal ``(projection_name, generation_id)`` against upsert/retire."""
+        _ = timeout_seconds
+        pname = self._validate_scope(projection_name, generation_id)
+        self._before_op("seal_generation", pname, generation_id)
+
+        with self._lock:
+            key = (pname, generation_id)
+            already = key in self._sealed_generations
+            self._sealed_generations.add(key)
+            return ProjectionSealResult(
+                projection_name=pname,
+                generation_id=generation_id,
+                sealed=True,
+                already_sealed=already,
+            )
+
+    def verify_generation_empty(
+        self,
+        *,
+        projection_name: str,
+        generation_id: int,
+        timeout_seconds: float | None = None,
+    ) -> ProjectionEmptyReport:
+        """Exhaustive cross-tenant emptiness verification for ``(projection_name, generation_id)``."""
+        _ = timeout_seconds
+        pname = self._validate_scope(projection_name, generation_id)
+        self._before_op("verify_generation_empty", pname, generation_id)
+
+        with self._lock:
+            is_sealed = (pname, generation_id) in self._sealed_generations
+            remaining_tenants: set[UUID] = set()
+            remaining_units: set[tuple[UUID, UUID]] = set()
+            remaining_assertions = 0
+            remaining_edge_sources = 0
+            remaining_entities = 0
+            remaining_edges = 0
+
+            for (sp, sg, stid), state in self._state.items():
+                if sp != pname or sg != generation_id:
+                    continue
+                tenant_has_data = False
+                if state.entities:
+                    remaining_entities += len(state.entities)
+                    tenant_has_data = True
+                if state.edges:
+                    remaining_edges += len(state.edges)
+                    tenant_has_data = True
+                for ent_bucket in state.entities.values():
+                    for uid in ent_bucket.assertions_by_unit:
+                        remaining_assertions += 1
+                        remaining_units.add((stid, uid))
+                        tenant_has_data = True
+                for edge_bucket in state.edges.values():
+                    for uid in edge_bucket.sources_by_unit:
+                        remaining_edge_sources += 1
+                        remaining_units.add((stid, uid))
+                        tenant_has_data = True
+                if tenant_has_data:
+                    remaining_tenants.add(stid)
+
+            is_empty = (
+                len(remaining_tenants) == 0
+                and len(remaining_units) == 0
+                and remaining_assertions == 0
+                and remaining_edge_sources == 0
+                and remaining_entities == 0
+                and remaining_edges == 0
+            )
+            return ProjectionEmptyReport(
+                projection_name=pname,
+                generation_id=generation_id,
+                generation_sealed=is_sealed,
+                empty=is_empty,
+                remaining_tenant_count=len(remaining_tenants),
+                remaining_unit_count=len(remaining_units),
+                remaining_assertion_count=remaining_assertions,
+                remaining_edge_source_count=remaining_edge_sources,
+                remaining_entity_count=remaining_entities,
+                remaining_edge_count=remaining_edges,
             )
 
     def compute_generation_digest(

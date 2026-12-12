@@ -18,6 +18,17 @@ ORBI_AUTHZ_MODEL_JSON: dict[str, Any] = {
     "type_definitions": [
         {"type": "user"},
         {
+            "type": "platform",
+            "relations": {
+                "projection_operator": {"this": {}},
+            },
+            "metadata": {
+                "relations": {
+                    "projection_operator": _direct_only([{"type": "user"}]),
+                }
+            },
+        },
+        {
             "type": "tenant",
             "relations": {
                 "admin": {"this": {}},

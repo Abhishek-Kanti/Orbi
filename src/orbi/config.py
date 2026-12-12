@@ -141,6 +141,30 @@ class OrbiSettings(BaseSettings):
         description="Maximum number of non-terminal deletion receipts reconciled per periodic sweep.",
     )
 
+    # M6.7 Stage 4: Live verification SLA, bounded projection-lag deferral, and global decommission capability secret
+    memory_deletion_propagation_sla_seconds: float = Field(
+        default=300.0,
+        gt=0.0,
+        le=86400.0,
+        description=(
+            "Durable wall-clock SLA (seconds) after entering PENDING_PROPAGATION before expected "
+            "derived-projection lag exposes FAILED_REQUIRES_RECONCILIATION while keeping DELETE recoverable."
+        ),
+    )
+    memory_deletion_projection_deferral_max_backoff_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=300.0,
+        description="Maximum bounded backoff (seconds) when deferring DELETE due to expected projection lag.",
+    )
+    projection_global_operator_hmac_secret: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Optional dedicated HMAC master secret (>= 16 chars) for signing short-lived global "
+            "platform-operator projection decommission capabilities."
+        ),
+    )
+
     model_provider: ModelProvider = Field(
         default="stub",
         description="Free-first model provider (`stub` default for tests; `ollama` for local).",

@@ -10,7 +10,7 @@ Defines strictly the 4 Phase 1 architectural seams:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
@@ -248,13 +248,14 @@ class ProjectionApplyResult:
     applied_version: int
     stale_rejected: bool = False
     tombstoned_rejected: bool = False
+    generation_sealed_rejected: bool = False
     assertion_count: int = 0
     edge_source_count: int = 0
 
 
 @dataclass(frozen=True)
 class ProjectionAbsenceReport:
-    """Result of full-lineage source-absence verification against one projection generation."""
+    """Result of full-lineage source-absence and resurrection-fence verification for one generation."""
 
     projection_name: str
     generation_id: int
@@ -264,6 +265,36 @@ class ProjectionAbsenceReport:
     remaining_unit_ids: tuple[UUID, ...] = ()
     remaining_assertion_count: int = 0
     remaining_edge_source_count: int = 0
+    generation_sealed: bool = False
+    verified_tombstone_versions: tuple[tuple[UUID, int], ...] = ()
+    missing_tombstone_unit_ids: tuple[UUID, ...] = ()
+    fenced_against_resurrection: bool = False
+
+
+@dataclass(frozen=True)
+class ProjectionSealResult:
+    """Result of permanently sealing a projection generation against all future upsert/retire writes."""
+
+    projection_name: str
+    generation_id: int
+    sealed: bool
+    already_sealed: bool = False
+
+
+@dataclass(frozen=True)
+class ProjectionEmptyReport:
+    """Zero-plaintext exhaustive cross-tenant emptiness report for one projection generation."""
+
+    projection_name: str
+    generation_id: int
+    generation_sealed: bool
+    empty: bool
+    remaining_tenant_count: int = 0
+    remaining_unit_count: int = 0
+    remaining_assertion_count: int = 0
+    remaining_edge_source_count: int = 0
+    remaining_entity_count: int = 0
+    remaining_edge_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -396,9 +427,15 @@ class DerivedGraphProjectionSyncPort(Protocol):
     4. **Multi-source edge & entity preservation**: removing or replacing one unit's facts MUST
        preserve other source units' assertions/edge-sources on shared entities and edges.
     5. **Strict ``(projection_name, generation_id, tenant_id)`` isolation** across all operations.
-    6. **Read-only, idempotent, concurrent-safe ``verify_unit_sources_absent``** checking the
-       complete ``memory_unit_ids`` lineage (returning ``absent=True`` iff zero assertions and
-       zero edge-sources remain for every unit in the lineage).
+    6. **Read-only, idempotent, concurrent-safe, fence-aware ``verify_unit_sources_absent``**
+       atomically checking the complete ``memory_unit_ids`` lineage AND confirming resurrection
+       fencing (``fenced_against_resurrection=True`` iff zero facts remain AND either the
+       generation is permanently sealed or every unit holds a permanent tombstone
+       ``>= required_tombstone_versions[uid]``).
+    7. **Permanent, idempotent generation-level write seal (``seal_generation`` + ``verify_generation_empty``)**:
+       once sealed, ``(projection_name, generation_id)`` MUST atomically reject every subsequent
+       ``upsert_unit_projection`` and ``retire_unit_projection`` forever (never unsealable),
+       while continuing to allow ``delete_unit_sources`` and exhaustive cross-tenant empty scans.
     """
 
     def upsert_unit_projection(
@@ -442,9 +479,28 @@ class DerivedGraphProjectionSyncPort(Protocol):
         generation_id: int,
         tenant_id: UUID,
         memory_unit_ids: Sequence[UUID],
+        required_tombstone_versions: Mapping[UUID, int] | None = None,
         timeout_seconds: float | None = None,
     ) -> ProjectionAbsenceReport:
-        """Read-only, idempotent check confirming zero facts remain for the complete lineage."""
+        """Read-only, idempotent check confirming zero facts and resurrection fence for full lineage."""
+
+    def seal_generation(
+        self,
+        *,
+        projection_name: str,
+        generation_id: int,
+        timeout_seconds: float | None = None,
+    ) -> ProjectionSealResult:
+        """Idempotently install a permanent generation-level write fence blocking all future upserts/retires."""
+
+    def verify_generation_empty(
+        self,
+        *,
+        projection_name: str,
+        generation_id: int,
+        timeout_seconds: float | None = None,
+    ) -> ProjectionEmptyReport:
+        """Read-only, idempotent, exhaustive cross-tenant emptiness check for ``(projection_name, generation_id)``."""
 
     def compute_generation_digest(
         self,

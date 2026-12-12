@@ -81,3 +81,24 @@ class GraphProjectionAdapterConflictError(GraphProjectionAdapterError):
 
 class MemoryProjectionRepairError(MemoryDeletionError):
     """Raised fail-closed when a NULL-generation GRAPH_DELETE row cannot be deterministically repaired."""
+
+
+class MemoryProjectionDecommissionError(GraphProjectionError):
+    """Raised fail-closed when a derived graph projection generation cannot be safely decommissioned."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "DECOMMISSION_FAILED",
+        retryable: bool = False,
+        decommission_op_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = bool(retryable)
+        self.decommission_op_id = decommission_op_id
+
+
+class MemoryProjectionLiveVerificationMismatchError(MemoryDeletionError):
+    """Raised fail-closed when independent live adapter verification contradicts a VERIFIED_ABSENT receipt."""

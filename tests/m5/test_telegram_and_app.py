@@ -200,6 +200,7 @@ def test_m5_exact_schema_tables(db_pools: DatabasePools) -> None:
         "delivery_receipts",
         "interaction_requests",
         "personal_notes",
+        "platform_operators",
         "step_execution_receipts",
         "task_lifecycle_outbox",
         "task_lifecycle_processed_events",

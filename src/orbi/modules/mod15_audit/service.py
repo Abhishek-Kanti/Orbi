@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
@@ -58,16 +59,24 @@ class AuditService:
         interaction_id: UUID | None = None,
         details: Mapping[str, Any] | None = None,
         conn: psycopg.Connection[dict[str, Any]] | None = None,
+        created_at: datetime | None = None,
     ) -> UUID:
         """Persist an immutable audit event, redacting sensitive details beforehand.
 
         If ``conn`` is supplied, the insert executes inside the caller's active
         transaction. Otherwise a connection is borrowed from ``app_pool``.
+        When ``created_at`` is provided, it must be a timezone-aware ``datetime``
+        (sourced from PostgreSQL wall-clock queries such as ``clock_timestamp()``)
+        and is inserted explicitly instead of relying on transaction-start ``now()``.
         """
         if not event_type or not event_type.strip():
             raise ValueError("event_type must be a non-empty string")
         if not actor or not actor.strip():
             raise ValueError("actor must be a non-empty string")
+        if created_at is not None and (
+            not isinstance(created_at, datetime) or created_at.tzinfo is None
+        ):
+            raise ValueError("created_at must be a timezone-aware datetime when provided")
 
         normalized_outcome = AuditOutcome(outcome)
         audit_event_id = uuid4()
@@ -75,31 +84,59 @@ class AuditService:
         if not isinstance(redacted_details, dict):
             redacted_details = {"value": redacted_details}
 
-        sql = """
-            INSERT INTO orbi_app.audit_events (
-                audit_event_id,
-                tenant_id,
-                correlation_id,
-                task_id,
-                interaction_id,
-                event_type,
-                actor,
-                outcome,
-                details
-            )
-            VALUES (
-                %(audit_event_id)s,
-                %(tenant_id)s,
-                %(correlation_id)s,
-                %(task_id)s,
-                %(interaction_id)s,
-                %(event_type)s,
-                %(actor)s,
-                %(outcome)s,
-                %(details)s
-            )
-        """
-        params = {
+        if created_at is not None:
+            sql = """
+                INSERT INTO orbi_app.audit_events (
+                    audit_event_id,
+                    tenant_id,
+                    correlation_id,
+                    task_id,
+                    interaction_id,
+                    event_type,
+                    actor,
+                    outcome,
+                    details,
+                    created_at
+                )
+                VALUES (
+                    %(audit_event_id)s,
+                    %(tenant_id)s,
+                    %(correlation_id)s,
+                    %(task_id)s,
+                    %(interaction_id)s,
+                    %(event_type)s,
+                    %(actor)s,
+                    %(outcome)s,
+                    %(details)s,
+                    %(created_at)s
+                )
+            """
+        else:
+            sql = """
+                INSERT INTO orbi_app.audit_events (
+                    audit_event_id,
+                    tenant_id,
+                    correlation_id,
+                    task_id,
+                    interaction_id,
+                    event_type,
+                    actor,
+                    outcome,
+                    details
+                )
+                VALUES (
+                    %(audit_event_id)s,
+                    %(tenant_id)s,
+                    %(correlation_id)s,
+                    %(task_id)s,
+                    %(interaction_id)s,
+                    %(event_type)s,
+                    %(actor)s,
+                    %(outcome)s,
+                    %(details)s
+                )
+            """
+        params: dict[str, Any] = {
             "audit_event_id": audit_event_id,
             "tenant_id": tenant_id,
             "correlation_id": correlation_id,
@@ -110,6 +147,8 @@ class AuditService:
             "outcome": normalized_outcome.value,
             "details": Jsonb(redacted_details),
         }
+        if created_at is not None:
+            params["created_at"] = created_at
 
         if conn is not None:
             conn.execute(sql, params)

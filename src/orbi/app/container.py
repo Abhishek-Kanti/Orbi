@@ -42,6 +42,7 @@ from orbi.modules.mod10_memory import (
     DerivedGraphProjectionSyncPort,
     EmbeddingPort,
     EntityResolver,
+    GraphProjectionDecommissionService,
     GraphProjectionSyncWorker,
     HybridMemoryRetriever,
     MemoryExtractionWorker,
@@ -93,6 +94,7 @@ class OrbiRuntimeContainer:
         self.embedding_adapter: EmbeddingPort | None = None
         self.memory_store: MemoryFoundationStore | None = None
         self.graph_projection_worker: GraphProjectionSyncWorker | None = None
+        self.graph_projection_decommission_service: GraphProjectionDecommissionService | None = None
         self.memory_resolution_engine: MemoryResolutionEngine | None = None
         self.memory_retriever: HybridMemoryRetriever | None = None
         self.entity_resolver: EntityResolver | None = None
@@ -226,7 +228,11 @@ class OrbiRuntimeContainer:
                     authz_service=self.authz_service,
                     audit_service=self.audit_service,
                     embedding_adapter=self.embedding_adapter,
+                    derived_projection_adapters=self._injected_graph_projection_adapters,
                     openfga_acl_write_timeout_seconds=self.settings.openfga_acl_write_timeout_seconds,
+                    projection_verify_timeout_seconds=self.settings.memory_graph_projection_adapter_timeout_seconds,
+                    deletion_propagation_sla_seconds=self.settings.memory_deletion_propagation_sla_seconds,
+                    deletion_projection_deferral_max_backoff_seconds=self.settings.memory_deletion_projection_deferral_max_backoff_seconds,
                     hygiene_batch_size=self.settings.memory_openfga_hygiene_batch_size,
                     hygiene_repair_quota=self.settings.memory_openfga_hygiene_repair_quota,
                     hygiene_fast_tier_hours=self.settings.memory_openfga_hygiene_fast_tier_hours,
@@ -241,6 +247,15 @@ class OrbiRuntimeContainer:
                         adapters=self._injected_graph_projection_adapters,
                         audit_service=self.audit_service,
                         lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                        adapter_timeout_seconds=self.settings.memory_graph_projection_adapter_timeout_seconds,
+                    )
+                if self.settings.projection_global_operator_hmac_secret is not None:
+                    self.graph_projection_decommission_service = GraphProjectionDecommissionService(
+                        self.pools,
+                        authz_service=self.authz_service,
+                        audit_service=self.audit_service,
+                        adapters=self._injected_graph_projection_adapters,
+                        hmac_secret=self.settings.projection_global_operator_hmac_secret.get_secret_value(),
                         adapter_timeout_seconds=self.settings.memory_graph_projection_adapter_timeout_seconds,
                     )
                 self.memory_resolution_engine = MemoryResolutionEngine(
@@ -361,6 +376,11 @@ class OrbiRuntimeContainer:
                 if self.settings.telegram_webhook_secret
                 else None
             )
+            global_op_secret = (
+                self.settings.projection_global_operator_hmac_secret.get_secret_value()
+                if self.settings.projection_global_operator_hmac_secret
+                else None
+            )
             extra_secrets = tuple(
                 dict.fromkeys(
                     s
@@ -371,6 +391,7 @@ class OrbiRuntimeContainer:
                         gemini_key,
                         webhook_secret,
                         hmac_secret,
+                        global_op_secret,
                     )
                     if s
                 )
