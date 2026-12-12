@@ -57,3 +57,27 @@ class EmbeddingUnavailableError(EmbeddingError):
 
 class EmbeddingValidationError(EmbeddingError):
     """Raised when an embedding vector fails strict dimensionality, finiteness, or space validation."""
+
+
+class GraphProjectionError(MemoryError):
+    """Base error for derived graph projection synchronization and recovery."""
+
+
+class GraphProjectionAdapterError(GraphProjectionError):
+    """Base error raised by a ``DerivedGraphProjectionSyncPort`` implementation."""
+
+    def __init__(self, message: str, *, category: str | None = None) -> None:
+        super().__init__(message)
+        self.category = category
+
+
+class GraphProjectionAdapterUnavailableError(GraphProjectionAdapterError):
+    """Raised when a derived graph projection backend is unreachable, degraded, or times out."""
+
+
+class GraphProjectionAdapterConflictError(GraphProjectionAdapterError):
+    """Raised when a derived graph projection backend reports an invalid generation or conflict."""
+
+
+class MemoryProjectionRepairError(MemoryDeletionError):
+    """Raised fail-closed when a NULL-generation GRAPH_DELETE row cannot be deterministically repaired."""

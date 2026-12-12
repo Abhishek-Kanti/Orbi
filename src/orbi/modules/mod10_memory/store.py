@@ -105,6 +105,13 @@ _LIVE_TARGET_STATUSES: tuple[str, ...] = (
     "ACTIVE",
     "DRAINING",
 )
+# Stage 3 dual DRAINING policy: producers stop generating new GRAPH_UPSERT / GRAPH_RETIRE
+# events for DRAINING (and DISABLED) targets; GRAPH_DELETE still targets _LIVE_TARGET_STATUSES.
+_PRODUCER_WRITE_TARGET_STATUSES: tuple[str, ...] = (
+    "REBUILDING",
+    "SHADOW",
+    "ACTIVE",
+)
 _CATEGORY_1_PROJECTION_AUDIT_EVENTS: frozenset[str] = frozenset(
     {
         "memory.projection.rebuild_started",
@@ -901,13 +908,20 @@ class MemoryFoundationStore:
         actor: str,
         correlation_id: UUID,
         tenant_id: UUID | None = None,
+        target_projection_name: str | None = None,
+        generation_id: int | None = None,
     ) -> tuple[int, int]:
         """Two-TX canonical-order sweep enforcing strict P1 (CANCELLED) -> P2 (DEAD_LETTERED) precedence.
 
         Never holds an outbox lock while acquiring ``memory_units`` or ``memory_deletion_requests`` locks.
+        Supports optional ``(target_projection_name, generation_id)`` scoping for ``GRAPH_PROJECTION``.
         """
         consumer_pred = _consumer_sql_predicate("o", target_consumer, legacy_op_type)
         tenant_clause = "AND o.tenant_id = %s" if tenant_id is not None else ""
+        proj_clause = (
+            "AND o.target_projection_name = %s" if target_projection_name is not None else ""
+        )
+        gen_clause = "AND o.generation_id = %s" if generation_id is not None else ""
         swept_cancelled = 0
         swept_dead_lettered = 0
 
@@ -919,6 +933,10 @@ class MemoryFoundationStore:
             p1_params: list[Any] = []
             if tenant_id is not None:
                 p1_params.append(tenant_id)
+            if target_projection_name is not None:
+                p1_params.append(target_projection_name)
+            if generation_id is not None:
+                p1_params.append(int(generation_id))
             p1_params.append(int(batch_size))
             p1_candidates = conn.execute(
                 f"""
@@ -926,6 +944,8 @@ class MemoryFoundationStore:
                 FROM orbi_memory.memory_sync_outbox o
                 WHERE {consumer_pred}
                   {tenant_clause}
+                  {proj_clause}
+                  {gen_clause}
                   AND o.cancel_requested = TRUE
                   AND (
                       o.status = 'PENDING'
@@ -956,6 +976,10 @@ class MemoryFoundationStore:
             p2_params: list[Any] = []
             if tenant_id is not None:
                 p2_params.append(tenant_id)
+            if target_projection_name is not None:
+                p2_params.append(target_projection_name)
+            if generation_id is not None:
+                p2_params.append(int(generation_id))
             p2_params.extend([int(max_attempts), int(batch_size)])
             p2_candidates = conn.execute(
                 f"""
@@ -963,6 +987,8 @@ class MemoryFoundationStore:
                 FROM orbi_memory.memory_sync_outbox o
                 WHERE {consumer_pred}
                   {tenant_clause}
+                  {proj_clause}
+                  {gen_clause}
                   AND o.cancel_requested = FALSE
                   AND o.attempt_count >= %s
                   AND (
@@ -1053,6 +1079,10 @@ class MemoryFoundationStore:
                 """
                 SELECT event_id,
                        status,
+                       op_type,
+                       target_projection_name,
+                       generation_id,
+                       source_version,
                        attempt_count,
                        lease_token,
                        cancel_requested,
@@ -1143,7 +1173,24 @@ class MemoryFoundationStore:
                 )
                 return "cancelled"
 
-            dlq_error = str(locked_outbox["last_error"] or "LEASE_EXPIRED_MAX_ATTEMPTS")[:400]
+            if target_consumer == "GRAPH_PROJECTION":
+                from orbi.modules.mod10_memory.projection_diagnostics import (
+                    MAX_LAST_ERROR_LEN,
+                    parse_and_resanitize_stored_error,
+                )
+
+                raw_prior = locked_outbox["last_error"]
+                if raw_prior:
+                    err_cat, resan = parse_and_resanitize_stored_error(
+                        str(raw_prior), max_length=MAX_LAST_ERROR_LEN
+                    )
+                    dlq_error = resan or f"[{err_cat}] LEASE_EXPIRED_MAX_ATTEMPTS"
+                else:
+                    err_cat = "INTERNAL_ERROR"
+                    dlq_error = "[INTERNAL_ERROR] LEASE_EXPIRED_MAX_ATTEMPTS"
+            else:
+                err_cat = "INTERNAL_ERROR"
+                dlq_error = str(locked_outbox["last_error"] or "LEASE_EXPIRED_MAX_ATTEMPTS")[:400]
             conn.execute(
                 """
                 UPDATE orbi_memory.memory_sync_outbox
@@ -1158,7 +1205,27 @@ class MemoryFoundationStore:
                 (dlq_error, tenant_id, event_id),
             )
 
-            if target_consumer == "ACL":
+            if target_consumer == "GRAPH_PROJECTION":
+                self._audit_service.record_event(
+                    correlation_id=correlation_id,
+                    tenant_id=tenant_id,
+                    event_type="memory.dlq.graph_projection_dead_lettered",
+                    actor=actor,
+                    outcome=AuditOutcome.FAILURE,
+                    details={
+                        "event_id": str(event_id),
+                        "memory_unit_id": str(memory_unit_id),
+                        "op_type": str(locked_outbox["op_type"]),
+                        "projection_name": locked_outbox["target_projection_name"],
+                        "generation_id": locked_outbox["generation_id"],
+                        "source_version": int(locked_outbox["source_version"]),
+                        "attempt_count": current_attempts,
+                        "error_category": err_cat,
+                        "error_summary": dlq_error[:200],
+                    },
+                    conn=conn,
+                )
+            elif target_consumer == "ACL":
                 conn.execute(
                     """
                     UPDATE orbi_memory.memory_units
@@ -1368,22 +1435,49 @@ class MemoryFoundationStore:
         worker_id: str,
         lease_ttl_seconds: float,
         max_attempts: int,
+        target_projection_name: str | None = None,
+        generation_id: int | None = None,
     ) -> dict[str, Any] | None:
         """PostgreSQL-safe single-event claim TX under ``READ COMMITTED``.
 
         Acquires a non-blocking transaction-scoped advisory lock on
-        ``(tenant_id, memory_unit_id, target_consumer)`` in Statement 1, then evaluates
-        ``NOT EXISTS`` peer checks and claims the row in Statement 2's fresh snapshot.
+        ``(tenant_id, memory_unit_id, target_consumer[, projection_name, generation_id])``
+        in Statement 1, then evaluates ``NOT EXISTS`` peer checks and claims the row in
+        Statement 2's fresh snapshot.
         """
         consumer_pred = _consumer_sql_predicate("o", target_consumer, legacy_op_type)
         peer_pred = _consumer_sql_predicate("p", target_consumer, legacy_op_type)
+        is_graph = target_consumer == "GRAPH_PROJECTION"
+        if is_graph:
+            advisory_expr = (
+                "o.tenant_id::text || ':' || o.memory_unit_id::text || ':' || %s || ':' || "
+                "COALESCE(o.target_projection_name, '') || ':' || COALESCE(o.generation_id::text, 'NULL')"
+            )
+            peer_scope_sql = (
+                "AND p.target_projection_name = o.target_projection_name "
+                "AND p.generation_id IS NOT DISTINCT FROM o.generation_id"
+            )
+        else:
+            advisory_expr = "o.tenant_id::text || ':' || o.memory_unit_id::text || ':' || %s"
+            peer_scope_sql = ""
+
+        scope_clauses: list[str] = []
+        scope_params: list[Any] = []
+        if target_projection_name is not None:
+            scope_clauses.append("AND o.target_projection_name = %s")
+            scope_params.append(target_projection_name)
+        if generation_id is not None:
+            scope_clauses.append("AND o.generation_id = %s")
+            scope_params.append(int(generation_id))
+        scope_sql = "\n                  ".join(scope_clauses)
+
         with self._pools.memory_connection() as conn:
             lock_row = conn.execute(
                 f"""
                 SELECT o.event_id,
                        pg_try_advisory_xact_lock(
                            hashtextextended(
-                               o.tenant_id::text || ':' || o.memory_unit_id::text || ':' || %s,
+                               {advisory_expr},
                                1067
                            )
                        ) AS acquired
@@ -1391,8 +1485,9 @@ class MemoryFoundationStore:
                 WHERE o.tenant_id = %s
                   AND o.event_id = %s
                   AND {consumer_pred}
+                  {scope_sql}
                 """,
-                (target_consumer, tenant_id, event_id),
+                (target_consumer, tenant_id, event_id, *scope_params),
             ).fetchone()
             if lock_row is None or not bool(lock_row["acquired"]):
                 return None
@@ -1412,6 +1507,7 @@ class MemoryFoundationStore:
                 WHERE o.tenant_id = %s
                   AND o.event_id = %s
                   AND {consumer_pred}
+                  {scope_sql}
                   AND o.cancel_requested = FALSE
                   AND o.attempt_count < %s
                   AND (
@@ -1424,13 +1520,31 @@ class MemoryFoundationStore:
                       WHERE p.tenant_id = o.tenant_id
                         AND p.memory_unit_id = o.memory_unit_id
                         AND {peer_pred}
+                        {peer_scope_sql}
                         AND p.status = 'PROCESSING'
                         AND p.locked_until > now()
                         AND p.event_id <> o.event_id
                   )
-                RETURNING o.event_id, o.tenant_id, o.memory_unit_id, o.payload, o.attempt_count, o.lease_token
+                RETURNING o.event_id,
+                          o.tenant_id,
+                          o.memory_unit_id,
+                          o.op_type,
+                          o.target_projection_name,
+                          o.generation_id,
+                          o.source_version,
+                          o.payload,
+                          o.attempt_count,
+                          o.lease_token,
+                          o.locked_until
                 """,
-                (worker_id, float(lease_ttl_seconds), tenant_id, event_id, int(max_attempts)),
+                (
+                    worker_id,
+                    float(lease_ttl_seconds),
+                    tenant_id,
+                    event_id,
+                    *scope_params,
+                    int(max_attempts),
+                ),
             ).fetchone()
 
     def _claim_outbox_batch_tx(
@@ -1444,12 +1558,14 @@ class MemoryFoundationStore:
         max_attempts: int,
         ignore_backoff: bool,
         tenant_id: UUID | None,
+        target_projection_name: str | None = None,
+        generation_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        """PostgreSQL-safe P3/P4 batch claim TX enforcing at most 1 active lease per ``(tenant_id, memory_unit_id, consumer)``.
+        """PostgreSQL-safe P3/P4 batch claim TX enforcing at most 1 active lease per scoped unit.
 
-        1. Statement 1 deduplicates candidates per ``(tenant_id, memory_unit_id)`` (P3 expired
-           ``PROCESSING`` ahead of P4 due ``PENDING``) and acquires non-blocking transaction-scoped
-           advisory locks (``pg_try_advisory_xact_lock``) on up to ``batch_size`` units.
+        1. Statement 1 deduplicates candidates per ``(tenant_id, memory_unit_id[, projection, gen])``
+           (P3 expired ``PROCESSING`` ahead of P4 due ``PENDING``) and acquires non-blocking
+           transaction-scoped advisory locks (``pg_try_advisory_xact_lock``) on up to ``batch_size`` units.
         2. Statement 2 runs in a fresh ``READ COMMITTED`` snapshot AFTER all unit advisory locks
            are held, re-verifying ``NOT EXISTS`` active peer leases and locking rows in canonical
            ``ORDER BY o.event_id ASC FOR UPDATE SKIP LOCKED``.
@@ -1457,11 +1573,45 @@ class MemoryFoundationStore:
         consumer_pred = _consumer_sql_predicate("o", target_consumer, legacy_op_type)
         peer_pred = _consumer_sql_predicate("p", target_consumer, legacy_op_type)
         tenant_clause = "AND o.tenant_id = %s" if tenant_id is not None else ""
+        is_graph = target_consumer == "GRAPH_PROJECTION"
+
+        if is_graph:
+            if not target_projection_name or not target_projection_name.strip():
+                raise ValueError("target_projection_name is required for GRAPH_PROJECTION batch claim")
+            if generation_id is None or int(generation_id) < 1:
+                raise ValueError("generation_id >= 1 is required for GRAPH_PROJECTION batch claim")
+            distinct_cols = "o.tenant_id, o.memory_unit_id, o.target_projection_name, o.generation_id"
+            advisory_expr = (
+                "tenant_id::text || ':' || memory_unit_id::text || ':' || %s || ':' || "
+                "COALESCE(target_projection_name, '') || ':' || COALESCE(generation_id::text, 'NULL')"
+            )
+            peer_scope_sql = (
+                "AND p.target_projection_name = o.target_projection_name "
+                "AND p.generation_id IS NOT DISTINCT FROM o.generation_id"
+            )
+            proj_clause = "AND o.target_projection_name = %s"
+            gen_clause = "AND o.generation_id = %s"
+            extra_select_cols = ", o.target_projection_name, o.generation_id"
+            extra_ordered_cols = ", target_projection_name, generation_id"
+        else:
+            distinct_cols = "o.tenant_id, o.memory_unit_id"
+            advisory_expr = "tenant_id::text || ':' || memory_unit_id::text || ':' || %s"
+            peer_scope_sql = ""
+            proj_clause = (
+                "AND o.target_projection_name = %s" if target_projection_name is not None else ""
+            )
+            gen_clause = "AND o.generation_id = %s" if generation_id is not None else ""
+            extra_select_cols = ""
+            extra_ordered_cols = ""
 
         with self._pools.memory_connection() as conn:
             s1_params: list[Any] = []
             if tenant_id is not None:
                 s1_params.append(tenant_id)
+            if target_projection_name is not None:
+                s1_params.append(target_projection_name)
+            if generation_id is not None:
+                s1_params.append(int(generation_id))
             s1_params.extend(
                 [
                     int(max_attempts),
@@ -1473,15 +1623,18 @@ class MemoryFoundationStore:
             picked = conn.execute(
                 f"""
                 WITH per_unit AS (
-                    SELECT DISTINCT ON (o.tenant_id, o.memory_unit_id)
+                    SELECT DISTINCT ON ({distinct_cols})
                            o.event_id,
                            o.tenant_id,
                            o.memory_unit_id,
                            CASE WHEN o.status = 'PROCESSING' THEN 0 ELSE 1 END AS prio,
                            o.event_seq
+                           {extra_select_cols}
                     FROM orbi_memory.memory_sync_outbox o
                     WHERE {consumer_pred}
                       {tenant_clause}
+                      {proj_clause}
+                      {gen_clause}
                       AND o.cancel_requested = FALSE
                       AND o.attempt_count < %s
                       AND (
@@ -1494,17 +1647,17 @@ class MemoryFoundationStore:
                           WHERE p.tenant_id = o.tenant_id
                             AND p.memory_unit_id = o.memory_unit_id
                             AND {peer_pred}
+                            {peer_scope_sql}
                             AND p.status = 'PROCESSING'
                             AND p.locked_until > now()
                             AND p.event_id <> o.event_id
                       )
-                    ORDER BY o.tenant_id,
-                             o.memory_unit_id,
+                    ORDER BY {distinct_cols},
                              CASE WHEN o.status = 'PROCESSING' THEN 0 ELSE 1 END,
                              o.event_seq ASC
                 ),
                 ordered AS MATERIALIZED (
-                    SELECT event_id, tenant_id, memory_unit_id, prio, event_seq
+                    SELECT event_id, tenant_id, memory_unit_id, prio, event_seq{extra_ordered_cols}
                     FROM per_unit
                     ORDER BY prio ASC, event_seq ASC
                 )
@@ -1512,7 +1665,7 @@ class MemoryFoundationStore:
                 FROM ordered
                 WHERE pg_try_advisory_xact_lock(
                     hashtextextended(
-                        tenant_id::text || ':' || memory_unit_id::text || ':' || %s,
+                        {advisory_expr},
                         1067
                     )
                 )
@@ -1530,6 +1683,19 @@ class MemoryFoundationStore:
                 self._on_after_claim_advisory_lock()
 
             # Statement 2: fresh READ COMMITTED snapshot with all unit advisory locks held!
+            s2_params: list[Any] = [ordered_ids]
+            if target_projection_name is not None:
+                s2_params.append(target_projection_name)
+            if generation_id is not None:
+                s2_params.append(int(generation_id))
+            s2_params.extend(
+                [
+                    int(max_attempts),
+                    bool(ignore_backoff),
+                    worker_id,
+                    float(lease_ttl_seconds),
+                ]
+            )
             claimed = conn.execute(
                 f"""
                 WITH due AS (
@@ -1537,6 +1703,8 @@ class MemoryFoundationStore:
                     FROM orbi_memory.memory_sync_outbox o
                     WHERE o.event_id = ANY(%s)
                       AND {consumer_pred}
+                      {proj_clause}
+                      {gen_clause}
                       AND o.cancel_requested = FALSE
                       AND o.attempt_count < %s
                       AND (
@@ -1549,6 +1717,7 @@ class MemoryFoundationStore:
                           WHERE p.tenant_id = o.tenant_id
                             AND p.memory_unit_id = o.memory_unit_id
                             AND {peer_pred}
+                            {peer_scope_sql}
                             AND p.status = 'PROCESSING'
                             AND p.locked_until > now()
                             AND p.event_id <> o.event_id
@@ -1565,15 +1734,19 @@ class MemoryFoundationStore:
                     updated_at = now()
                 FROM due
                 WHERE o.event_id = due.event_id
-                RETURNING o.event_id, o.tenant_id, o.memory_unit_id, o.payload, o.attempt_count, o.lease_token
+                RETURNING o.event_id,
+                          o.tenant_id,
+                          o.memory_unit_id,
+                          o.op_type,
+                          o.target_projection_name,
+                          o.generation_id,
+                          o.source_version,
+                          o.payload,
+                          o.attempt_count,
+                          o.lease_token,
+                          o.locked_until
                 """,
-                (
-                    ordered_ids,
-                    int(max_attempts),
-                    bool(ignore_backoff),
-                    worker_id,
-                    float(lease_ttl_seconds),
-                ),
+                tuple(s2_params),
             ).fetchall()
 
         claimed.sort(key=lambda r: rank_by_id.get(r["event_id"], 0))
@@ -6470,12 +6643,12 @@ class MemoryFoundationStore:
                 else None
             )
             gen_candidates: set[int] = set()
-            if status in _LIVE_TARGET_STATUSES:
+            if status in _PRODUCER_WRITE_TARGET_STATUSES:
                 if active_gen >= 1:
                     gen_candidates.add(active_gen)
                 if serving_gen is not None and serving_gen >= 1:
                     gen_candidates.add(serving_gen)
-            gen_candidates.update(builds_by_projection.get(pname, ()))
+                gen_candidates.update(builds_by_projection.get(pname, ()))
             for gen_id in sorted(gen_candidates):
                 pair = (pname, gen_id)
                 if pair not in seen_pairs:

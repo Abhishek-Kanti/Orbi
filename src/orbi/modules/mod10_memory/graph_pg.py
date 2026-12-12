@@ -22,6 +22,7 @@ Decision 2 (Option 2A):
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -36,12 +37,90 @@ from orbi.modules.mod10_memory.ports import (
     GraphPruneResult,
     GraphSeedCandidate,
     GraphTraversalQuery,
+    ProjectedEdgeSource,
+    ProjectedEntityAssertion,
+    ProjectedUnitSnapshot,
+    ProjectionDigest,
+    ProjectionUnitKeysetPage,
     RawEdgeRecord,
     RawEdgeSource,
     RawEntityAssertion,
     RawEntityProfileRecord,
     RawGraphSubgraph,
 )
+from orbi.security.canonical import sha256_canonical_json
+
+
+def _iso_or_none(dt: datetime | None) -> str | None:
+    return dt.isoformat() if isinstance(dt, datetime) else None
+
+
+def compute_canonical_projection_digest(
+    *,
+    tenant_id: UUID | None,
+    unit_versions: Mapping[tuple[UUID, UUID], int],
+    assertions: Sequence[tuple[UUID, ProjectedEntityAssertion]],
+    edge_sources: Sequence[tuple[UUID, ProjectedEdgeSource]],
+) -> ProjectionDigest:
+    """Compute a deterministic zero-plaintext SHA-256 digest over projected assertions & edge sources."""
+    norm_assertions: list[list[Any]] = []
+    units_with_facts: set[tuple[UUID, UUID]] = set()
+    for tid, a in assertions:
+        key = (tid, a.memory_unit_id)
+        units_with_facts.add(key)
+        ver = int(unit_versions.get(key, 1))
+        norm_assertions.append(
+            [
+                str(tid),
+                str(a.memory_unit_id),
+                ver,
+                a.entity_id,
+                a.entity_type,
+                a.canonical_key,
+                a.label,
+                dict(a.attributes),
+                a.asserted_entity_type,
+                a.asserted_canonical_key,
+            ]
+        )
+    norm_assertions.sort(key=lambda item: (item[0], item[1], item[3], item[4], item[5], item[6]))
+
+    norm_edges: list[list[Any]] = []
+    for tid, e in edge_sources:
+        key = (tid, e.memory_unit_id)
+        units_with_facts.add(key)
+        ver = int(unit_versions.get(key, 1))
+        norm_edges.append(
+            [
+                str(tid),
+                str(e.memory_unit_id),
+                ver,
+                str(e.edge_id),
+                e.from_entity_id,
+                e.predicate,
+                e.to_entity_id,
+                dict(e.attributes),
+                _iso_or_none(e.valid_from),
+                _iso_or_none(e.valid_to),
+            ]
+        )
+    norm_edges.sort(key=lambda item: (item[0], item[1], item[4], item[5], item[6], item[3]))
+
+    digest = sha256_canonical_json(
+        {
+            "tenant_id": str(tenant_id) if tenant_id is not None else None,
+            "assertions": norm_assertions,
+            "edge_sources": norm_edges,
+        },
+        allow_floats=True,
+    )
+    return ProjectionDigest(
+        tenant_id=tenant_id,
+        unit_count=len(units_with_facts),
+        assertion_count=len(norm_assertions),
+        edge_source_count=len(norm_edges),
+        digest_sha256=digest,
+    )
 
 
 def _escape_like(term: str) -> str:
@@ -554,6 +633,339 @@ class PostgresAuthoritativeGraphFactStore:
         return (
             int(rem_assertions["cnt"]) if rem_assertions is not None else 0,
             int(rem_edge_sources["cnt"]) if rem_edge_sources is not None else 0,
+        )
+
+    def load_unit_projection_snapshot(
+        self,
+        *,
+        tenant_id: UUID,
+        memory_unit_id: UUID,
+        conn: Any | None = None,
+    ) -> ProjectedUnitSnapshot | None:
+        """Load zero-plaintext authoritative graph facts & version state for one ``MemoryUnit``.
+
+        Deliberately excludes ``content``, ``summary``, and ``source_provenance``.
+        Retired (``recorded_to IS NOT NULL``) or non-``ACTIVE`` units return empty ``entities`` and
+        ``edges`` so derived projections never resurrect retired or deleted facts.
+        """
+        if conn is not None:
+            return self._load_unit_projection_snapshot_in_conn(
+                conn, tenant_id=tenant_id, memory_unit_id=memory_unit_id
+            )
+        with self._pools.memory_connection() as own_conn:
+            return self._load_unit_projection_snapshot_in_conn(
+                own_conn, tenant_id=tenant_id, memory_unit_id=memory_unit_id
+            )
+
+    def _load_unit_projection_snapshot_in_conn(
+        self,
+        conn: Any,
+        *,
+        tenant_id: UUID,
+        memory_unit_id: UUID,
+    ) -> ProjectedUnitSnapshot | None:
+        unit_row = conn.execute(
+            """
+            SELECT tenant_id,
+                   memory_unit_id,
+                   source_version,
+                   deletion_state,
+                   valid_from,
+                   valid_to,
+                   recorded_from,
+                   recorded_to
+            FROM orbi_memory.memory_units
+            WHERE tenant_id = %s AND memory_unit_id = %s
+            """,
+            (tenant_id, memory_unit_id),
+        ).fetchone()
+        if unit_row is None:
+            return None
+
+        deletion_state = str(unit_row["deletion_state"])
+        recorded_to = unit_row["recorded_to"]
+        is_retired = recorded_to is not None
+        source_version = int(unit_row["source_version"])
+
+        if deletion_state != "ACTIVE" or is_retired:
+            return ProjectedUnitSnapshot(
+                tenant_id=unit_row["tenant_id"],
+                memory_unit_id=unit_row["memory_unit_id"],
+                source_version=source_version,
+                deletion_state=deletion_state,
+                is_retired=is_retired,
+                valid_from=unit_row["valid_from"],
+                valid_to=unit_row["valid_to"],
+                recorded_from=unit_row["recorded_from"],
+                recorded_to=recorded_to,
+                entities=(),
+                edges=(),
+            )
+
+        assertion_rows = conn.execute(
+            """
+            SELECT e.entity_id,
+                   e.entity_type,
+                   e.canonical_key,
+                   a.memory_unit_id,
+                   a.label,
+                   a.attributes
+            FROM orbi_memory.memory_entity_assertions a
+            JOIN orbi_memory.memory_entities e
+              ON e.tenant_id = a.tenant_id AND e.entity_id = a.entity_id
+            WHERE a.tenant_id = %s AND a.memory_unit_id = %s
+            ORDER BY e.entity_id ASC
+            """,
+            (tenant_id, memory_unit_id),
+        ).fetchall()
+
+        entities: list[ProjectedEntityAssertion] = []
+        for arow in assertion_rows:
+            clean_attrs, asserted_type, asserted_key = _extract_assertion_meta_and_clean_attrs(
+                arow["attributes"]
+            )
+            entities.append(
+                ProjectedEntityAssertion(
+                    entity_id=str(arow["entity_id"]).strip(),
+                    entity_type=str(arow["entity_type"]).strip(),
+                    canonical_key=str(arow["canonical_key"]).strip(),
+                    memory_unit_id=arow["memory_unit_id"],
+                    label=str(arow["label"] or "").strip(),
+                    attributes=clean_attrs,
+                    asserted_entity_type=asserted_type,
+                    asserted_canonical_key=asserted_key,
+                )
+            )
+
+        edge_rows = conn.execute(
+            """
+            SELECT e.edge_id,
+                   e.from_entity_id,
+                   e.predicate,
+                   e.to_entity_id,
+                   s.memory_unit_id,
+                   s.attributes,
+                   s.valid_from,
+                   s.valid_to
+            FROM orbi_memory.memory_edge_sources s
+            JOIN orbi_memory.memory_edges e
+              ON e.tenant_id = s.tenant_id AND e.edge_id = s.edge_id
+            WHERE s.tenant_id = %s AND s.memory_unit_id = %s
+            ORDER BY e.from_entity_id ASC, e.predicate ASC, e.to_entity_id ASC, e.edge_id ASC
+            """,
+            (tenant_id, memory_unit_id),
+        ).fetchall()
+
+        edges: list[ProjectedEdgeSource] = []
+        for erow in edge_rows:
+            raw_attrs = erow["attributes"]
+            edges.append(
+                ProjectedEdgeSource(
+                    edge_id=erow["edge_id"],
+                    from_entity_id=str(erow["from_entity_id"]).strip(),
+                    predicate=str(erow["predicate"]).strip(),
+                    to_entity_id=str(erow["to_entity_id"]).strip(),
+                    memory_unit_id=erow["memory_unit_id"],
+                    attributes=dict(raw_attrs) if isinstance(raw_attrs, Mapping) else {},
+                    valid_from=erow["valid_from"],
+                    valid_to=erow["valid_to"],
+                )
+            )
+
+        return ProjectedUnitSnapshot(
+            tenant_id=unit_row["tenant_id"],
+            memory_unit_id=unit_row["memory_unit_id"],
+            source_version=source_version,
+            deletion_state=deletion_state,
+            is_retired=is_retired,
+            valid_from=unit_row["valid_from"],
+            valid_to=unit_row["valid_to"],
+            recorded_from=unit_row["recorded_from"],
+            recorded_to=recorded_to,
+            entities=tuple(entities),
+            edges=tuple(edges),
+        )
+
+    def load_projection_unit_keyset_page(
+        self,
+        *,
+        limit: int = 100,
+        tenant_id: UUID | None = None,
+        after_tenant_id: UUID | None = None,
+        after_memory_unit_id: UUID | None = None,
+        active_only: bool = True,
+    ) -> ProjectionUnitKeysetPage:
+        """Load one deterministic ``(tenant_id, memory_unit_id)`` keyset page of zero-plaintext snapshots."""
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        if (after_tenant_id is None) != (after_memory_unit_id is None):
+            raise ValueError("after_tenant_id and after_memory_unit_id must be provided together")
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if active_only:
+            clauses.append("deletion_state = 'ACTIVE'")
+            clauses.append("recorded_to IS NULL")
+        if tenant_id is not None:
+            clauses.append("tenant_id = %s")
+            params.append(tenant_id)
+        if after_tenant_id is not None and after_memory_unit_id is not None:
+            clauses.append("(tenant_id, memory_unit_id) > (%s, %s)")
+            params.extend([after_tenant_id, after_memory_unit_id])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        fetch_limit = int(limit) + 1
+        params.append(fetch_limit)
+
+        with self._pools.memory_connection() as conn:
+            unit_rows = conn.execute(
+                f"""
+                SELECT tenant_id, memory_unit_id
+                FROM orbi_memory.memory_units
+                {where_sql}
+                ORDER BY tenant_id ASC, memory_unit_id ASC
+                LIMIT %s
+                """,
+                tuple(params),
+            ).fetchall()
+
+            has_more = len(unit_rows) > limit
+            page_keys = unit_rows[:limit]
+            snapshots: list[ProjectedUnitSnapshot] = []
+            for row in page_keys:
+                snap = self._load_unit_projection_snapshot_in_conn(
+                    conn,
+                    tenant_id=row["tenant_id"],
+                    memory_unit_id=row["memory_unit_id"],
+                )
+                if snap is not None:
+                    snapshots.append(snap)
+
+        if snapshots:
+            last = snapshots[-1]
+            next_tid: UUID | None = last.tenant_id
+            next_uid: UUID | None = last.memory_unit_id
+        else:
+            next_tid = None
+            next_uid = None
+
+        return ProjectionUnitKeysetPage(
+            units=tuple(snapshots),
+            next_cursor_tenant_id=next_tid,
+            next_cursor_memory_unit_id=next_uid,
+            has_more=has_more,
+        )
+
+    def compute_authoritative_projection_digest(
+        self,
+        *,
+        tenant_id: UUID | None = None,
+    ) -> ProjectionDigest:
+        """Compute deterministic zero-plaintext digest over active unretired PostgreSQL graph facts."""
+        tenant_clause = "AND u.tenant_id = %s" if tenant_id is not None else ""
+        params: tuple[Any, ...] = (tenant_id,) if tenant_id is not None else ()
+
+        with self._pools.memory_connection() as conn:
+            assertion_rows = conn.execute(
+                f"""
+                SELECT u.tenant_id,
+                       u.memory_unit_id,
+                       u.source_version,
+                       e.entity_id,
+                       e.entity_type,
+                       e.canonical_key,
+                       a.label,
+                       a.attributes
+                FROM orbi_memory.memory_entity_assertions a
+                JOIN orbi_memory.memory_entities e
+                  ON e.tenant_id = a.tenant_id AND e.entity_id = a.entity_id
+                JOIN orbi_memory.memory_units u
+                  ON u.tenant_id = a.tenant_id AND u.memory_unit_id = a.memory_unit_id
+                WHERE u.deletion_state = 'ACTIVE'
+                  AND u.recorded_to IS NULL
+                  {tenant_clause}
+                ORDER BY u.tenant_id ASC, u.memory_unit_id ASC, e.entity_id ASC
+                """,
+                params,
+            ).fetchall()
+
+            edge_rows = conn.execute(
+                f"""
+                SELECT u.tenant_id,
+                       u.memory_unit_id,
+                       u.source_version,
+                       e.edge_id,
+                       e.from_entity_id,
+                       e.predicate,
+                       e.to_entity_id,
+                       s.attributes,
+                       s.valid_from,
+                       s.valid_to
+                FROM orbi_memory.memory_edge_sources s
+                JOIN orbi_memory.memory_edges e
+                  ON e.tenant_id = s.tenant_id AND e.edge_id = s.edge_id
+                JOIN orbi_memory.memory_units u
+                  ON u.tenant_id = s.tenant_id AND u.memory_unit_id = s.memory_unit_id
+                WHERE u.deletion_state = 'ACTIVE'
+                  AND u.recorded_to IS NULL
+                  {tenant_clause}
+                ORDER BY u.tenant_id ASC, u.memory_unit_id ASC, e.from_entity_id ASC, e.predicate ASC, e.to_entity_id ASC, e.edge_id ASC
+                """,
+                params,
+            ).fetchall()
+
+        unit_versions: dict[tuple[UUID, UUID], int] = {}
+        assertions: list[tuple[UUID, ProjectedEntityAssertion]] = []
+        for arow in assertion_rows:
+            tid: UUID = arow["tenant_id"]
+            uid: UUID = arow["memory_unit_id"]
+            unit_versions[(tid, uid)] = int(arow["source_version"])
+            clean_attrs, asserted_type, asserted_key = _extract_assertion_meta_and_clean_attrs(
+                arow["attributes"]
+            )
+            assertions.append(
+                (
+                    tid,
+                    ProjectedEntityAssertion(
+                        entity_id=str(arow["entity_id"]).strip(),
+                        entity_type=str(arow["entity_type"]).strip(),
+                        canonical_key=str(arow["canonical_key"]).strip(),
+                        memory_unit_id=uid,
+                        label=str(arow["label"] or "").strip(),
+                        attributes=clean_attrs,
+                        asserted_entity_type=asserted_type,
+                        asserted_canonical_key=asserted_key,
+                    ),
+                )
+            )
+
+        edge_sources: list[tuple[UUID, ProjectedEdgeSource]] = []
+        for erow in edge_rows:
+            tid = erow["tenant_id"]
+            uid = erow["memory_unit_id"]
+            unit_versions[(tid, uid)] = int(erow["source_version"])
+            raw_attrs = erow["attributes"]
+            edge_sources.append(
+                (
+                    tid,
+                    ProjectedEdgeSource(
+                        edge_id=erow["edge_id"],
+                        from_entity_id=str(erow["from_entity_id"]).strip(),
+                        predicate=str(erow["predicate"]).strip(),
+                        to_entity_id=str(erow["to_entity_id"]).strip(),
+                        memory_unit_id=uid,
+                        attributes=dict(raw_attrs) if isinstance(raw_attrs, Mapping) else {},
+                        valid_from=erow["valid_from"],
+                        valid_to=erow["valid_to"],
+                    ),
+                )
+            )
+
+        return compute_canonical_projection_digest(
+            tenant_id=tenant_id,
+            unit_versions=unit_versions,
+            assertions=assertions,
+            edge_sources=edge_sources,
         )
 
 

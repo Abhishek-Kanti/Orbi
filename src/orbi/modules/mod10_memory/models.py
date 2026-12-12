@@ -909,3 +909,40 @@ class ExtractionReconcileSummary:
     candidates_committed: int = 0
     candidates_clarification: int = 0
     candidates_skipped_sensitive: int = 0
+
+
+# ---------------------------------------------------------------------------
+# M6.7 Stage 3: Derived Graph Projection Worker & Receipt Reconciliation Summaries
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DeletionReceiptReconcileSummary:
+    """Bounded counters for one periodic deletion-receipt reconciliation pass."""
+
+    scanned: int = 0
+    verified_absent: int = 0
+    still_present: int = 0
+    pending_events: int = 0
+    blocked_dead_lettered: int = 0
+    already_terminal: int = 0
+    adapter_errors: int = 0
+    skipped_no_adapter: int = 0
+
+
+@dataclass(frozen=True)
+class GraphProjectionReconcileSummary:
+    """Bounded counters for one ``GraphProjectionSyncWorker`` pass."""
+
+    claimed: int = 0
+    processed: int = 0
+    stale_rejected: int = 0
+    cancelled_draining_or_deleted: int = 0
+    retried: int = 0
+    dead_lettered: int = 0
+    stale_lease: int = 0
+    swept_cancelled: int = 0
+    swept_dead_lettered: int = 0
+    receipts_verified_absent: int = 0
+    receipts_blocked_dead_lettered: int = 0
+    receipts_pending: int = 0

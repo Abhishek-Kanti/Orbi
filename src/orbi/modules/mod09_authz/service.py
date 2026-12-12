@@ -1440,6 +1440,123 @@ class AuthorizationService:
             failed_closed=False,
         )
 
+    def authorize_tenant_admin(
+        self,
+        *,
+        tenant_id: str | UUID,
+        user_id: str | UUID,
+        action: str,
+        projection_name: str | None = None,
+        correlation_id: UUID | None = None,
+    ) -> CheckResult:
+        """Verify OpenFGA ``tenant#admin`` permission fail-closed for privileged tenant operations."""
+        cleaned_action = action.strip() if isinstance(action, str) else ""
+        cleaned_proj = (
+            projection_name.strip()
+            if isinstance(projection_name, str) and projection_name.strip()
+            else None
+        )
+        if not cleaned_action:
+            return CheckResult(
+                allowed=False,
+                policy_version=None,
+                reason="INVALID_AUTHZ_INPUT",
+                failed_closed=True,
+            )
+        try:
+            tenant_ref = format_ref("tenant", tenant_id)
+            user_ref = format_ref("user", user_id)
+        except ValueError as exc:
+            self._audit(
+                correlation_id=correlation_id,
+                event_type="authz.projection_operator",
+                actor=str(user_id),
+                outcome=AuditOutcome.DENIED,
+                details={
+                    "reason": "INVALID_AUTHZ_INPUT",
+                    "action": cleaned_action,
+                    "projection_name": cleaned_proj,
+                    "error": str(exc),
+                },
+            )
+            return CheckResult(
+                allowed=False,
+                policy_version=None,
+                reason="INVALID_AUTHZ_INPUT",
+                failed_closed=True,
+            )
+
+        state = self.get_policy_state()
+        if state is None:
+            self._audit(
+                correlation_id=correlation_id,
+                event_type="authz.projection_operator",
+                actor=user_ref,
+                outcome=AuditOutcome.DENIED,
+                details={
+                    "reason": "AUTHZ_NOT_BOOTSTRAPPED",
+                    "tenant": tenant_ref,
+                    "action": cleaned_action,
+                    "projection_name": cleaned_proj,
+                },
+            )
+            return CheckResult(
+                allowed=False,
+                policy_version=None,
+                reason="AUTHZ_NOT_BOOTSTRAPPED",
+                failed_closed=True,
+            )
+
+        tuple_key = TupleKey(user=user_ref, relation="admin", object=tenant_ref)
+        try:
+            allowed = self._client.check(
+                state.openfga_store_id,
+                tuple_key,
+                authorization_model_id=state.openfga_model_id,
+            )
+        except OpenFGAError as exc:
+            self._audit(
+                correlation_id=correlation_id,
+                event_type="authz.projection_operator",
+                actor=user_ref,
+                outcome=AuditOutcome.FAILURE,
+                details={
+                    "reason": "AUTHZ_UNAVAILABLE",
+                    "policy_version": state.policy_version,
+                    "tenant": tenant_ref,
+                    "action": cleaned_action,
+                    "projection_name": cleaned_proj,
+                    "error": str(exc),
+                },
+            )
+            return CheckResult(
+                allowed=False,
+                policy_version=None,
+                reason="AUTHZ_UNAVAILABLE",
+                failed_closed=True,
+            )
+
+        reason = "ALLOW" if allowed else "AUTHZ_DENIED"
+        self._audit(
+            correlation_id=correlation_id,
+            event_type="authz.projection_operator",
+            actor=user_ref,
+            outcome=AuditOutcome.SUCCESS if allowed else AuditOutcome.DENIED,
+            details={
+                "reason": reason,
+                "policy_version": state.policy_version,
+                "tenant": tenant_ref,
+                "action": cleaned_action,
+                "projection_name": cleaned_proj,
+            },
+        )
+        return CheckResult(
+            allowed=allowed,
+            policy_version=state.policy_version,
+            reason=reason,
+            failed_closed=False,
+        )
+
     def healthcheck(self) -> bool:
         """Return ``True`` iff OpenFGA ``/healthz`` reports ``SERVING``."""
         try:

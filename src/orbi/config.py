@@ -121,6 +121,26 @@ class OrbiSettings(BaseSettings):
         description="Retention window in days before pruning eligible terminal PROCESSED/CANCELLED outbox rows.",
     )
 
+    # M6.7 Stage 3: Derived graph projection sync worker settings (no external graph DB wired by default)
+    memory_graph_projection_batch_size: int = Field(
+        default=20,
+        ge=1,
+        le=200,
+        description="Maximum number of GRAPH_PROJECTION outbox events claimed per projection generation pass.",
+    )
+    memory_graph_projection_adapter_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        le=30.0,
+        description="Maximum per-operation timeout in seconds for DerivedGraphProjectionSyncPort calls.",
+    )
+    memory_graph_projection_receipt_batch_size: int = Field(
+        default=25,
+        ge=1,
+        le=200,
+        description="Maximum number of non-terminal deletion receipts reconciled per periodic sweep.",
+    )
+
     model_provider: ModelProvider = Field(
         default="stub",
         description="Free-first model provider (`stub` default for tests; `ollama` for local).",

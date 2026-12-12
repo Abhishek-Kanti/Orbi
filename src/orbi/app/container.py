@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -38,8 +39,10 @@ from orbi.modules.mod08_gateway import ToolExecutionGateway
 from orbi.modules.mod09_authz import AuthorizationService, OpenFGAClient, ToolDiscoveryService
 from orbi.modules.mod10_memory import (
     BranchAuthzFilter,
+    DerivedGraphProjectionSyncPort,
     EmbeddingPort,
     EntityResolver,
+    GraphProjectionSyncWorker,
     HybridMemoryRetriever,
     MemoryExtractionWorker,
     MemoryExtractorPort,
@@ -65,12 +68,16 @@ class OrbiRuntimeContainer:
         channel_sender: ChannelSenderPort | None = None,
         embedding_adapter: EmbeddingPort | None = None,
         memory_extractor: MemoryExtractorPort | None = None,
+        graph_projection_adapters: Mapping[str, DerivedGraphProjectionSyncPort] | None = None,
     ) -> None:
         self.settings = settings
         self._injected_model_adapter = model_adapter
         self._injected_channel_sender = channel_sender
         self._injected_embedding_adapter = embedding_adapter
         self._injected_memory_extractor = memory_extractor
+        self._injected_graph_projection_adapters = (
+            dict(graph_projection_adapters) if graph_projection_adapters else None
+        )
 
         self.pools: DatabasePools | None = None
         self.checkpointer: OrbiPostgresCheckpointer | None = None
@@ -85,6 +92,7 @@ class OrbiRuntimeContainer:
         self.gateway: ToolExecutionGateway | None = None
         self.embedding_adapter: EmbeddingPort | None = None
         self.memory_store: MemoryFoundationStore | None = None
+        self.graph_projection_worker: GraphProjectionSyncWorker | None = None
         self.memory_resolution_engine: MemoryResolutionEngine | None = None
         self.memory_retriever: HybridMemoryRetriever | None = None
         self.entity_resolver: EntityResolver | None = None
@@ -226,6 +234,15 @@ class OrbiRuntimeContainer:
                     hygiene_steady_interval_hours=self.settings.memory_openfga_hygiene_steady_interval_hours,
                     outbox_terminal_retention_days=self.settings.memory_outbox_terminal_retention_days,
                 )
+                if self._injected_graph_projection_adapters:
+                    self.graph_projection_worker = GraphProjectionSyncWorker(
+                        self.pools,
+                        store=self.memory_store,
+                        adapters=self._injected_graph_projection_adapters,
+                        audit_service=self.audit_service,
+                        lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                        adapter_timeout_seconds=self.settings.memory_graph_projection_adapter_timeout_seconds,
+                    )
                 self.memory_resolution_engine = MemoryResolutionEngine(
                     self.pools,
                     store=self.memory_store,
@@ -636,6 +653,45 @@ class OrbiRuntimeContainer:
                         },
                     )
 
+            # 2b. Derived graph projection sync & deletion receipt reconciliation (independent failure boundary).
+            if self.graph_projection_worker is not None:
+                try:
+                    gp = self.graph_projection_worker.reconcile_once(
+                        worker_id=f"{self._worker_id}-gproj",
+                        batch_size=min(
+                            batch_size, self.settings.memory_graph_projection_batch_size
+                        ),
+                        lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                        receipt_batch_size=self.settings.memory_graph_projection_receipt_batch_size,
+                    )
+                    summary["graph_projections"] = {
+                        "claimed": gp.claimed,
+                        "processed": gp.processed,
+                        "stale_rejected": gp.stale_rejected,
+                        "cancelled_draining_or_deleted": gp.cancelled_draining_or_deleted,
+                        "retried": gp.retried,
+                        "dead_lettered": gp.dead_lettered,
+                        "stale_lease": gp.stale_lease,
+                        "swept_cancelled": gp.swept_cancelled,
+                        "swept_dead_lettered": gp.swept_dead_lettered,
+                        "receipts_verified_absent": gp.receipts_verified_absent,
+                        "receipts_blocked_dead_lettered": gp.receipts_blocked_dead_lettered,
+                        "receipts_pending": gp.receipts_pending,
+                    }
+                except Exception as exc:
+                    summary["errors"].append(f"graph_projections:{type(exc).__name__}")
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "memory.reconcile.graph_projections_failed",
+                        f"Derived graph projection reconciliation failed ({type(exc).__name__}); will retry",
+                        module="APP",
+                        metadata={
+                            "worker_id": self._worker_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+
             # 3. Pending memory deletion reconciliation (independent failure boundary).
             try:
                 dels = self.memory_store.reconcile_pending_deletions(
@@ -923,6 +979,12 @@ class OrbiRuntimeContainer:
                     self.settings.memory_tools_enabled and self.settings.memory_extraction_enabled
                 ),
                 "memory_extraction_worker_ready": self.memory_extraction_worker is not None,
+                "graph_projection_worker_ready": self.graph_projection_worker is not None,
+                "graph_projection_adapters": (
+                    list(self.graph_projection_worker.registered_projection_names)
+                    if self.graph_projection_worker is not None
+                    else []
+                ),
                 "openfga_hygiene_repair_pending_count": hygiene_repair_pending_count,
             },
         }

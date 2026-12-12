@@ -161,6 +161,111 @@ class GraphPruneResult:
     deleted_orphan_entities: int
 
 
+# ---------------------------------------------------------------------------
+# M6.7 Stage 3: Zero-Plaintext Derived Graph Projection Sync DTOs & Port
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProjectedEntityAssertion:
+    """Zero-plaintext entity assertion projected from PostgreSQL for a single ``memory_unit_id``."""
+
+    entity_id: str
+    entity_type: str
+    canonical_key: str
+    memory_unit_id: UUID
+    label: str = ""
+    attributes: dict[str, Any] = field(default_factory=dict)
+    asserted_entity_type: str | None = None
+    asserted_canonical_key: str | None = None
+
+
+@dataclass(frozen=True)
+class ProjectedEdgeSource:
+    """Zero-plaintext source-attributed directed edge projected from PostgreSQL."""
+
+    edge_id: UUID
+    from_entity_id: str
+    predicate: str
+    to_entity_id: str
+    memory_unit_id: UUID
+    attributes: dict[str, Any] = field(default_factory=dict)
+    valid_from: datetime | None = None
+    valid_to: datetime | None = None
+
+
+@dataclass(frozen=True)
+class ProjectedUnitSnapshot:
+    """Zero-plaintext authoritative snapshot of one ``MemoryUnit``'s graph facts and version state.
+
+    Deliberately excludes ``content``, ``summary``, ``source_provenance``, and embeddings so
+    derived graph projections never receive memory plaintext.
+    """
+
+    tenant_id: UUID
+    memory_unit_id: UUID
+    source_version: int
+    deletion_state: str
+    is_retired: bool
+    valid_from: datetime | None = None
+    valid_to: datetime | None = None
+    recorded_from: datetime | None = None
+    recorded_to: datetime | None = None
+    entities: tuple[ProjectedEntityAssertion, ...] = ()
+    edges: tuple[ProjectedEdgeSource, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.source_version < 1:
+            raise ValueError("ProjectedUnitSnapshot.source_version must be >= 1")
+
+
+@dataclass(frozen=True)
+class ProjectionUnitKeysetPage:
+    """Deterministic keyset-paginated batch of ``ProjectedUnitSnapshot`` rows."""
+
+    units: tuple[ProjectedUnitSnapshot, ...]
+    next_cursor_tenant_id: UUID | None = None
+    next_cursor_memory_unit_id: UUID | None = None
+    has_more: bool = False
+
+
+@dataclass(frozen=True)
+class ProjectionDigest:
+    """Deterministic zero-plaintext structural digest over projected graph facts."""
+
+    tenant_id: UUID | None
+    unit_count: int
+    assertion_count: int
+    edge_source_count: int
+    digest_sha256: str
+
+
+@dataclass(frozen=True)
+class ProjectionApplyResult:
+    """Result of applying a versioned mutation against a derived graph projection generation."""
+
+    applied: bool
+    applied_version: int
+    stale_rejected: bool = False
+    tombstoned_rejected: bool = False
+    assertion_count: int = 0
+    edge_source_count: int = 0
+
+
+@dataclass(frozen=True)
+class ProjectionAbsenceReport:
+    """Result of full-lineage source-absence verification against one projection generation."""
+
+    projection_name: str
+    generation_id: int
+    tenant_id: UUID
+    checked_memory_unit_ids: tuple[UUID, ...]
+    absent: bool
+    remaining_unit_ids: tuple[UUID, ...] = ()
+    remaining_assertion_count: int = 0
+    remaining_edge_source_count: int = 0
+
+
 @dataclass(frozen=True)
 class RetrievalBranchRequest:
     """Unified request envelope passed into ``RetrievalBranchPort.execute``."""
@@ -268,6 +373,91 @@ class KnowledgeGraphQueryPort(Protocol):
         query: GraphTraversalQuery,
     ) -> RawGraphSubgraph:
         """Expand a bounded raw subgraph within ``tenant_id`` without making authorization decisions."""
+
+
+@runtime_checkable
+class DerivedGraphProjectionSyncPort(Protocol):
+    """Backend-independent synchronization contract for derived graph projections (M6.7 Stage 3).
+
+    All implementations (in-memory test/reference adapters and future external backends) MUST
+    enforce these 6 normative atomicity invariants server-side/backend-side under concurrent
+    workers (never relying solely on caller serialization):
+
+    1. **Atomic monotonic ``source_version`` fencing** per ``(projection_name, generation_id, tenant_id, memory_unit_id)``:
+       stale writes with ``source_version < last_applied_version`` MUST be rejected idempotently
+       without mutating projected facts.
+    2. **Permanent per-unit deletion tombstone fencing**: ``delete_unit_sources`` at ``v_del``
+       atomically purges every assertion/edge-source for ``memory_unit_id`` and records a permanent
+       tombstone at ``v_del`` so no delayed/out-of-order ``upsert`` or ``retire`` can resurrect
+       the unit's facts in that generation.
+    3. **Atomic source-lineage replacement**: ``upsert_unit_projection`` replaces the full prior
+       assertion/edge-source set of ``memory_unit_id`` in one atomic operation and removes any
+       orphaned edges/entities left with zero surviving sources.
+    4. **Multi-source edge & entity preservation**: removing or replacing one unit's facts MUST
+       preserve other source units' assertions/edge-sources on shared entities and edges.
+    5. **Strict ``(projection_name, generation_id, tenant_id)`` isolation** across all operations.
+    6. **Read-only, idempotent, concurrent-safe ``verify_unit_sources_absent``** checking the
+       complete ``memory_unit_ids`` lineage (returning ``absent=True`` iff zero assertions and
+       zero edge-sources remain for every unit in the lineage).
+    """
+
+    def upsert_unit_projection(
+        self,
+        *,
+        projection_name: str,
+        generation_id: int,
+        snapshot: ProjectedUnitSnapshot,
+        timeout_seconds: float | None = None,
+    ) -> ProjectionApplyResult:
+        """Atomically project or replace one active unit's zero-plaintext graph facts."""
+
+    def retire_unit_projection(
+        self,
+        *,
+        projection_name: str,
+        generation_id: int,
+        tenant_id: UUID,
+        memory_unit_id: UUID,
+        source_version: int,
+        timeout_seconds: float | None = None,
+    ) -> ProjectionApplyResult:
+        """Atomically retire one unit's projected active beliefs at ``source_version``."""
+
+    def delete_unit_sources(
+        self,
+        *,
+        projection_name: str,
+        generation_id: int,
+        tenant_id: UUID,
+        memory_unit_id: UUID,
+        source_version: int,
+        timeout_seconds: float | None = None,
+    ) -> ProjectionApplyResult:
+        """Atomically purge all facts attributed to ``memory_unit_id`` and install a tombstone at ``source_version``."""
+
+    def verify_unit_sources_absent(
+        self,
+        *,
+        projection_name: str,
+        generation_id: int,
+        tenant_id: UUID,
+        memory_unit_ids: Sequence[UUID],
+        timeout_seconds: float | None = None,
+    ) -> ProjectionAbsenceReport:
+        """Read-only, idempotent check confirming zero facts remain for the complete lineage."""
+
+    def compute_generation_digest(
+        self,
+        *,
+        projection_name: str,
+        generation_id: int,
+        tenant_id: UUID | None = None,
+        timeout_seconds: float | None = None,
+    ) -> ProjectionDigest:
+        """Compute deterministic zero-plaintext structural digest for drift/conformance verification."""
+
+    def healthcheck(self, *, timeout_seconds: float | None = None) -> bool:
+        """Return ``True`` iff the projection backend is healthy and reachable."""
 
 
 @runtime_checkable
