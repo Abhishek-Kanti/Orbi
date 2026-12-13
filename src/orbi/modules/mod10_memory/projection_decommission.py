@@ -72,18 +72,43 @@ from orbi.security.canonical import canonicalize_json_bytes, normalize_utc_times
 
 _LOGGER = logging.getLogger("orbi.mod10_memory.projection_decommission")
 
-GlobalDecommissionAction = Literal[
+GlobalProjectionOperatorAction = Literal[
     "DECOMMISSION_VERIFIED_EMPTY",
     "RESUME_DECOMMISSION_VERIFIED_EMPTY",
     "DECOMMISSION_BREAK_GLASS_GENERATION",
     "DECOMMISSION_BREAK_GLASS_ENTIRE_PROJECTION",
+    "REGISTER_PROJECTION_TARGET",
+    "START_PROJECTION_REBUILD",
+    "CANCEL_PROJECTION_REBUILD",
+    "PROMOTE_PROJECTION_TARGET",
+    "DRAIN_PROJECTION_TARGET",
+    "ROLLBACK_PROJECTION_TARGET",
 ]
+GlobalDecommissionAction = GlobalProjectionOperatorAction
+_NO_GENERATION_GLOBAL_ACTIONS: frozenset[str] = frozenset(
+    {
+        "DECOMMISSION_BREAK_GLASS_ENTIRE_PROJECTION",
+        "REGISTER_PROJECTION_TARGET",
+        "START_PROJECTION_REBUILD",
+        "CANCEL_PROJECTION_REBUILD",
+        "DRAIN_PROJECTION_TARGET",
+    }
+)
+_OPTIONAL_GENERATION_GLOBAL_ACTIONS: frozenset[str] = frozenset(
+    {"ROLLBACK_PROJECTION_TARGET"}
+)
 _VALID_GLOBAL_ACTIONS: frozenset[str] = frozenset(
     {
         "DECOMMISSION_VERIFIED_EMPTY",
         "RESUME_DECOMMISSION_VERIFIED_EMPTY",
         "DECOMMISSION_BREAK_GLASS_GENERATION",
         "DECOMMISSION_BREAK_GLASS_ENTIRE_PROJECTION",
+        "REGISTER_PROJECTION_TARGET",
+        "START_PROJECTION_REBUILD",
+        "CANCEL_PROJECTION_REBUILD",
+        "PROMOTE_PROJECTION_TARGET",
+        "DRAIN_PROJECTION_TARGET",
+        "ROLLBACK_PROJECTION_TARGET",
     }
 )
 _GLOBAL_OPERATOR_KEY_DOMAIN = b"orbi:mod10:global_projection_operator:v1"
@@ -330,15 +355,20 @@ class GlobalProjectionOperatorCapabilityIssuer:
                 f"ttl_seconds must be an integer between 1 and {MAX_GLOBAL_CAPABILITY_TTL_SECONDS}"
             )
         pname = _validate_projection_name(projection_name)
-        if allowed_action == "DECOMMISSION_BREAK_GLASS_ENTIRE_PROJECTION":
+        if allowed_action in _NO_GENERATION_GLOBAL_ACTIONS:
             if generation_id is not None:
-                raise ValueError(
-                    "generation_id must be None for DECOMMISSION_BREAK_GLASS_ENTIRE_PROJECTION"
-                )
+                raise ValueError(f"generation_id must be None for {allowed_action}")
             if target_decommission_op_id is not None:
-                raise ValueError(
-                    "target_decommission_op_id must be None for DECOMMISSION_BREAK_GLASS_ENTIRE_PROJECTION"
-                )
+                raise ValueError(f"target_decommission_op_id must be None for {allowed_action}")
+        elif allowed_action in _OPTIONAL_GENERATION_GLOBAL_ACTIONS:
+            if generation_id is not None and (
+                not isinstance(generation_id, int)
+                or isinstance(generation_id, bool)
+                or generation_id < 1
+            ):
+                raise ValueError(f"generation_id must be None or >= 1 for {allowed_action}")
+            if target_decommission_op_id is not None:
+                raise ValueError(f"target_decommission_op_id must be None for {allowed_action}")
         else:
             if (
                 not isinstance(generation_id, int)
@@ -392,8 +422,14 @@ class GlobalProjectionOperatorCapabilityIssuer:
         )
 
 
-class GraphProjectionDecommissionService:
-    """Isolated global platform-operator service for crash-consistent projection decommissioning."""
+class GlobalProjectionOperatorAuthGuard:
+    """Shared global platform-operator capability verification, dual-clock L8 consumption, and audit guard.
+
+    Reused across Stage 4 decommissioning and Stage 5 projection lifecycle/rebuild services
+    so HMAC verification, OpenFGA ``platform:global#projection_operator`` checks, PostgreSQL
+    ``orbi_app.platform_operators`` checks, dual ``clock_timestamp()`` L8 replay protection,
+    durable denial auditing, and post-evidence ``audit_ts`` computation stay in one place.
+    """
 
     def __init__(
         self,
@@ -401,41 +437,20 @@ class GraphProjectionDecommissionService:
         *,
         authz_service: AuthorizationService,
         audit_service: AuditService,
-        adapters: Mapping[str, DerivedGraphProjectionSyncPort] | None = None,
         hmac_secret: str,
-        adapter_timeout_seconds: float = 5.0,
-        # Deterministic test hooks (strictly None in production):
-        on_after_tx1_requested: Callable[[UUID], None] | None = None,
-        on_after_tx2_sealing: Callable[[UUID], None] | None = None,
-        on_after_seal_before_verify: Callable[[UUID], None] | None = None,
-        on_after_tx3_sealed_verified: Callable[[UUID], None] | None = None,
-        on_before_l35_lock: Callable[[], None] | None = None,
+        denial_event_type: str = "memory.decommission.graph_projection_denied",
         on_before_l8_insert: Callable[[], None] | None = None,
         on_after_l8_insert: Callable[[], None] | None = None,
     ) -> None:
-        if adapter_timeout_seconds <= 0.0:
-            raise ValueError("adapter_timeout_seconds must be > 0")
         self._pools = pools
         self._authz_service = authz_service
         self._audit_service = audit_service
-        self._adapters: dict[str, DerivedGraphProjectionSyncPort] = (
-            dict(adapters) if adapters else {}
-        )
         self._hmac_key = _derive_global_operator_hmac_key(hmac_secret)
-        self._adapter_timeout_seconds = float(adapter_timeout_seconds)
-        self._on_after_tx1_requested = on_after_tx1_requested
-        self._on_after_tx2_sealing = on_after_tx2_sealing
-        self._on_after_seal_before_verify = on_after_seal_before_verify
-        self._on_after_tx3_sealed_verified = on_after_tx3_sealed_verified
-        self._on_before_l35_lock = on_before_l35_lock
+        self._denial_event_type = denial_event_type
         self._on_before_l8_insert = on_before_l8_insert
         self._on_after_l8_insert = on_after_l8_insert
 
-    # ------------------------------------------------------------------
-    # Internal capability, clock, authorization, and audit helpers
-    # ------------------------------------------------------------------
-
-    def _audit_denial(
+    def audit_denial(
         self,
         *,
         correlation_id: UUID,
@@ -447,11 +462,11 @@ class GraphProjectionDecommissionService:
         capability_id: UUID | None = None,
         decommission_op_id: UUID | None = None,
     ) -> None:
-        """Emit non-lifecycle denial audit under ``memory.decommission.*`` (never ``memory.projection.%``)."""
+        """Emit non-lifecycle denial audit (never under ``memory.projection.%``)."""
         self._audit_service.record_event(
             correlation_id=correlation_id,
             tenant_id=None,
-            event_type="memory.decommission.graph_projection_denied",
+            event_type=self._denial_event_type,
             actor=actor if _is_non_blank(actor) else "unknown:platform_operator",
             outcome=AuditOutcome.DENIED,
             details={
@@ -467,7 +482,7 @@ class GraphProjectionDecommissionService:
         )
 
     @staticmethod
-    def _validate_db_clock_window(
+    def validate_db_clock_window(
         capability: GlobalProjectionOperatorCapability,
         db_now: datetime,
     ) -> str | None:
@@ -484,16 +499,16 @@ class GraphProjectionDecommissionService:
             return "CAPABILITY_EXPIRED"
         return None
 
-    def _verify_capability_pre_tx(
+    def verify_capability_pre_tx(
         self,
         capability: GlobalProjectionOperatorCapability,
         *,
-        expected_action: GlobalDecommissionAction,
+        expected_action: GlobalProjectionOperatorAction,
         expected_projection_name: str,
         expected_generation_id: int | None,
         expected_op_id: UUID | None = None,
     ) -> str:
-        """Verify HMAC signature, scope binding, PG clock_timestamp(), and OpenFGA platform_operator."""
+        """Verify HMAC signature, scope binding, PG ``clock_timestamp()``, and OpenFGA ``platform_operator``."""
         if not isinstance(capability, GlobalProjectionOperatorCapability):
             raise MemoryAuthorizationError("Invalid global operator capability object")
 
@@ -502,7 +517,7 @@ class GraphProjectionDecommissionService:
         try:
             expected_principal = format_ref("user", capability.operator_user_id)
         except ValueError as exc:
-            self._audit_denial(
+            self.audit_denial(
                 correlation_id=corr_id,
                 actor=str(capability.operator_user_id),
                 action=expected_action,
@@ -515,7 +530,7 @@ class GraphProjectionDecommissionService:
             raise MemoryAuthorizationError("Invalid operator principal") from exc
 
         if actor != expected_principal:
-            self._audit_denial(
+            self.audit_denial(
                 correlation_id=corr_id,
                 actor=expected_principal,
                 action=expected_action,
@@ -525,10 +540,12 @@ class GraphProjectionDecommissionService:
                 capability_id=capability.capability_id,
                 decommission_op_id=expected_op_id,
             )
-            raise MemoryAuthorizationError("Capability operator_principal does not match operator_user_id")
+            raise MemoryAuthorizationError(
+                "Capability operator_principal does not match operator_user_id"
+            )
 
         if capability.allowed_action != expected_action:
-            self._audit_denial(
+            self.audit_denial(
                 correlation_id=corr_id,
                 actor=expected_principal,
                 action=expected_action,
@@ -544,7 +561,7 @@ class GraphProjectionDecommissionService:
 
         pname = _validate_projection_name(expected_projection_name)
         if capability.projection_name != pname:
-            self._audit_denial(
+            self.audit_denial(
                 correlation_id=corr_id,
                 actor=expected_principal,
                 action=expected_action,
@@ -557,7 +574,7 @@ class GraphProjectionDecommissionService:
             raise MemoryAuthorizationError("Capability projection_name scope mismatch")
 
         if capability.generation_id != expected_generation_id:
-            self._audit_denial(
+            self.audit_denial(
                 correlation_id=corr_id,
                 actor=expected_principal,
                 action=expected_action,
@@ -570,7 +587,7 @@ class GraphProjectionDecommissionService:
             raise MemoryAuthorizationError("Capability generation_id scope mismatch")
 
         if capability.target_decommission_op_id != expected_op_id:
-            self._audit_denial(
+            self.audit_denial(
                 correlation_id=corr_id,
                 actor=expected_principal,
                 action=expected_action,
@@ -582,7 +599,6 @@ class GraphProjectionDecommissionService:
             )
             raise MemoryAuthorizationError("Capability target_decommission_op_id scope mismatch")
 
-        # Constant-time HMAC-SHA256 verification.
         signing_bytes = _global_capability_signing_payload(
             capability_id=capability.capability_id,
             operator_user_id=capability.operator_user_id,
@@ -599,7 +615,7 @@ class GraphProjectionDecommissionService:
         if not isinstance(capability.signature, str) or not hmac.compare_digest(
             capability.signature, expected_sig
         ):
-            self._audit_denial(
+            self.audit_denial(
                 correlation_id=corr_id,
                 actor=expected_principal,
                 action=expected_action,
@@ -611,14 +627,39 @@ class GraphProjectionDecommissionService:
             )
             raise MemoryAuthorizationError("Invalid global operator capability signature")
 
-        # Authoritative PostgreSQL wall-clock pre-lookup gate (never application clock!).
         with self._pools.memory_connection() as conn:
-            clock_row = conn.execute("SELECT clock_timestamp() AS db_now").fetchone()
+            clock_row = conn.execute(
+                """
+                SELECT clock_timestamp() AS db_now,
+                       EXISTS (
+                           SELECT 1
+                           FROM orbi_memory.memory_global_operator_consumed_capabilities
+                           WHERE capability_id = %s
+                       ) AS already_consumed
+                """,
+                (capability.capability_id,),
+            ).fetchone()
             assert clock_row is not None
             db_now: datetime = clock_row["db_now"]
-        clock_err = self._validate_db_clock_window(capability, db_now)
+            already_consumed = bool(clock_row["already_consumed"])
+            pg_operator_active = self.require_pg_active_platform_operator(
+                conn, user_id=capability.operator_user_id
+            )
+        if already_consumed:
+            self.audit_denial(
+                correlation_id=corr_id,
+                actor=expected_principal,
+                action=expected_action,
+                projection_name=pname,
+                generation_id=expected_generation_id,
+                reason_code="CAPABILITY_ALREADY_CONSUMED",
+                capability_id=capability.capability_id,
+                decommission_op_id=expected_op_id,
+            )
+            raise MemoryAuthorizationError("Global operator capability has already been consumed")
+        clock_err = self.validate_db_clock_window(capability, db_now)
         if clock_err is not None:
-            self._audit_denial(
+            self.audit_denial(
                 correlation_id=corr_id,
                 actor=expected_principal,
                 action=expected_action,
@@ -630,7 +671,6 @@ class GraphProjectionDecommissionService:
             )
             raise MemoryAuthorizationError(f"Global operator capability rejected: {clock_err}")
 
-        # Fail-closed OpenFGA global platform:global#projection_operator check (zero DB locks held).
         authz_res = self._authz_service.authorize_platform_projection_operator(
             user_id=capability.operator_user_id,
             action=expected_action,
@@ -642,7 +682,7 @@ class GraphProjectionDecommissionService:
                 f"Cannot verify global platform-operator authorization fail-closed: {authz_res.reason}"
             )
         if not authz_res.allowed:
-            self._audit_denial(
+            self.audit_denial(
                 correlation_id=corr_id,
                 actor=expected_principal,
                 action=expected_action,
@@ -655,10 +695,24 @@ class GraphProjectionDecommissionService:
             raise MemoryAuthorizationError(
                 f"Principal {expected_principal} lacks platform:global#projection_operator permission"
             )
+        if not pg_operator_active:
+            self.audit_denial(
+                correlation_id=corr_id,
+                actor=expected_principal,
+                action=expected_action,
+                projection_name=pname,
+                generation_id=expected_generation_id,
+                reason_code="PG_PLATFORM_OPERATOR_DENIED",
+                capability_id=capability.capability_id,
+                decommission_op_id=expected_op_id,
+            )
+            raise MemoryAuthorizationError(
+                f"User {capability.operator_user_id} is not an active PostgreSQL platform operator"
+            )
         return pname
 
-    def _require_pg_active_platform_operator(
-        self,
+    @staticmethod
+    def require_pg_active_platform_operator(
         conn: psycopg.Connection[dict[str, Any]],
         *,
         user_id: UUID,
@@ -676,23 +730,25 @@ class GraphProjectionDecommissionService:
         ).fetchone()
         return row is not None
 
-    def _consume_global_capability_with_dual_clock_check(
+    def consume_global_capability_with_dual_clock_check(
         self,
         conn: psycopg.Connection[dict[str, Any]],
         *,
         capability: GlobalProjectionOperatorCapability,
+        on_before_l8_insert: Callable[[], None] | None = None,
+        on_after_l8_insert: Callable[[], None] | None = None,
     ) -> datetime:
         """Enforce dual ``SELECT clock_timestamp()`` bracketing L8 single-use INSERT.
 
-        Returns ``db_now_2`` (the authoritative post-L8 PostgreSQL wall-clock timestamp).
-        No blocking lock may be acquired by the caller after this returns.
+        Zero blocking locks may be acquired by the caller after this returns.
         """
-        if self._on_before_l8_insert is not None:
-            self._on_before_l8_insert()
+        before_hook = on_before_l8_insert or self._on_before_l8_insert
+        if before_hook is not None:
+            before_hook()
 
         row1 = conn.execute("SELECT clock_timestamp() AS db_now").fetchone()
         assert row1 is not None
-        err1 = self._validate_db_clock_window(capability, row1["db_now"])
+        err1 = self.validate_db_clock_window(capability, row1["db_now"])
         if err1 is not None:
             raise MemoryAuthorizationError(f"Global operator capability rejected pre-L8: {err1}")
 
@@ -725,19 +781,22 @@ class GraphProjectionDecommissionService:
         if inserted is None:
             raise MemoryAuthorizationError("Global operator capability has already been consumed")
 
-        if self._on_after_l8_insert is not None:
-            self._on_after_l8_insert()
+        after_hook = on_after_l8_insert or self._on_after_l8_insert
+        if after_hook is not None:
+            after_hook()
 
         row2 = conn.execute("SELECT clock_timestamp() AS db_now").fetchone()
         assert row2 is not None
         db_now_2: datetime = row2["db_now"]
-        err2 = self._validate_db_clock_window(capability, db_now_2)
+        err2 = self.validate_db_clock_window(capability, db_now_2)
         if err2 is not None:
-            raise MemoryAuthorizationError(f"Global operator capability expired during L8 wait: {err2}")
+            raise MemoryAuthorizationError(
+                f"Global operator capability expired during L8 wait: {err2}"
+            )
         return db_now_2
 
     @staticmethod
-    def _compute_strict_post_evidence_audit_ts(
+    def compute_strict_post_evidence_audit_ts(
         conn: psycopg.Connection[dict[str, Any]],
         *,
         projection_name: str,
@@ -745,7 +804,7 @@ class GraphProjectionDecommissionService:
         target_row: Mapping[str, Any] | None,
         extra_timestamps: tuple[datetime, ...] = (),
     ) -> datetime:
-        """Investigation B: compute ``GREATEST(clock_timestamp(), max_evidence_ts + 1us)`` under locks."""
+        """Compute ``GREATEST(clock_timestamp(), max_evidence_ts + 1us)`` under locks."""
         candidates: list[datetime] = list(extra_timestamps)
         if target_row is not None:
             for col in ("created_at", "updated_at", "decommissioned_at", "last_verified_at"):
@@ -841,6 +900,142 @@ class GraphProjectionDecommissionService:
         ).fetchone()
         assert ts_row is not None
         return ts_row["audit_ts"]
+
+
+class GraphProjectionDecommissionService:
+    """Isolated global platform-operator service for crash-consistent projection decommissioning."""
+
+    def __init__(
+        self,
+        pools: DatabasePools,
+        *,
+        authz_service: AuthorizationService,
+        audit_service: AuditService,
+        adapters: Mapping[str, DerivedGraphProjectionSyncPort] | None = None,
+        hmac_secret: str,
+        adapter_timeout_seconds: float = 5.0,
+        # Deterministic test hooks (strictly None in production):
+        on_after_tx1_requested: Callable[[UUID], None] | None = None,
+        on_after_tx2_sealing: Callable[[UUID], None] | None = None,
+        on_after_seal_before_verify: Callable[[UUID], None] | None = None,
+        on_after_tx3_sealed_verified: Callable[[UUID], None] | None = None,
+        on_before_l35_lock: Callable[[], None] | None = None,
+        on_before_l8_insert: Callable[[], None] | None = None,
+        on_after_l8_insert: Callable[[], None] | None = None,
+    ) -> None:
+        if adapter_timeout_seconds <= 0.0:
+            raise ValueError("adapter_timeout_seconds must be > 0")
+        self._pools = pools
+        self._authz_service = authz_service
+        self._audit_service = audit_service
+        self._adapters: dict[str, DerivedGraphProjectionSyncPort] = (
+            dict(adapters) if adapters else {}
+        )
+        self._auth_guard = GlobalProjectionOperatorAuthGuard(
+            pools,
+            authz_service=authz_service,
+            audit_service=audit_service,
+            hmac_secret=hmac_secret,
+            denial_event_type="memory.decommission.graph_projection_denied",
+        )
+        self._hmac_key = self._auth_guard._hmac_key
+        self._adapter_timeout_seconds = float(adapter_timeout_seconds)
+        self._on_after_tx1_requested = on_after_tx1_requested
+        self._on_after_tx2_sealing = on_after_tx2_sealing
+        self._on_after_seal_before_verify = on_after_seal_before_verify
+        self._on_after_tx3_sealed_verified = on_after_tx3_sealed_verified
+        self._on_before_l35_lock = on_before_l35_lock
+        self._on_before_l8_insert = on_before_l8_insert
+        self._on_after_l8_insert = on_after_l8_insert
+
+    # ------------------------------------------------------------------
+    # Internal capability, clock, authorization, and audit helpers (delegated)
+    # ------------------------------------------------------------------
+
+    def _audit_denial(
+        self,
+        *,
+        correlation_id: UUID,
+        actor: str,
+        action: str,
+        projection_name: str | None,
+        generation_id: int | None,
+        reason_code: str,
+        capability_id: UUID | None = None,
+        decommission_op_id: UUID | None = None,
+    ) -> None:
+        self._auth_guard.audit_denial(
+            correlation_id=correlation_id,
+            actor=actor,
+            action=action,
+            projection_name=projection_name,
+            generation_id=generation_id,
+            reason_code=reason_code,
+            capability_id=capability_id,
+            decommission_op_id=decommission_op_id,
+        )
+
+    @staticmethod
+    def _validate_db_clock_window(
+        capability: GlobalProjectionOperatorCapability,
+        db_now: datetime,
+    ) -> str | None:
+        return GlobalProjectionOperatorAuthGuard.validate_db_clock_window(capability, db_now)
+
+    def _verify_capability_pre_tx(
+        self,
+        capability: GlobalProjectionOperatorCapability,
+        *,
+        expected_action: GlobalProjectionOperatorAction,
+        expected_projection_name: str,
+        expected_generation_id: int | None,
+        expected_op_id: UUID | None = None,
+    ) -> str:
+        return self._auth_guard.verify_capability_pre_tx(
+            capability,
+            expected_action=expected_action,
+            expected_projection_name=expected_projection_name,
+            expected_generation_id=expected_generation_id,
+            expected_op_id=expected_op_id,
+        )
+
+    def _require_pg_active_platform_operator(
+        self,
+        conn: psycopg.Connection[dict[str, Any]],
+        *,
+        user_id: UUID,
+    ) -> bool:
+        return self._auth_guard.require_pg_active_platform_operator(conn, user_id=user_id)
+
+    def _consume_global_capability_with_dual_clock_check(
+        self,
+        conn: psycopg.Connection[dict[str, Any]],
+        *,
+        capability: GlobalProjectionOperatorCapability,
+    ) -> datetime:
+        return self._auth_guard.consume_global_capability_with_dual_clock_check(
+            conn,
+            capability=capability,
+            on_before_l8_insert=self._on_before_l8_insert,
+            on_after_l8_insert=self._on_after_l8_insert,
+        )
+
+    @staticmethod
+    def _compute_strict_post_evidence_audit_ts(
+        conn: psycopg.Connection[dict[str, Any]],
+        *,
+        projection_name: str,
+        generation_id: int | None,
+        target_row: Mapping[str, Any] | None,
+        extra_timestamps: tuple[datetime, ...] = (),
+    ) -> datetime:
+        return GlobalProjectionOperatorAuthGuard.compute_strict_post_evidence_audit_ts(
+            conn,
+            projection_name=projection_name,
+            generation_id=generation_id,
+            target_row=target_row,
+            extra_timestamps=extra_timestamps,
+        )
 
     @staticmethod
     def _lookup_unique_build_id(
@@ -1084,7 +1279,19 @@ class GraphProjectionDecommissionService:
             return "TARGET_NOT_FOUND"
         active_gen = int(target_row["active_generation_id"] or 0)
         if generation_id > active_gen:
-            return "GENERATION_ABOVE_ACTIVE"
+            terminal_build = conn.execute(
+                """
+                SELECT 1
+                FROM orbi_memory.memory_projection_builds
+                WHERE projection_name = %s
+                  AND generation_id = %s
+                  AND status IN ('CANCELLED', 'FAILED')
+                LIMIT 1
+                """,
+                (projection_name, generation_id),
+            ).fetchone()
+            if terminal_build is None:
+                return "GENERATION_ABOVE_ACTIVE"
         serving_gen = target_row.get("serving_generation_id")
         if serving_gen is not None and int(serving_gen) == generation_id:
             return "GENERATION_CURRENTLY_SERVING"
@@ -2170,11 +2377,23 @@ class GraphProjectionDecommissionService:
                     else:
                         assert generation_id is not None
                         if generation_id > active_gen:
-                            raise MemoryProjectionDecommissionError(
-                                "generation_id exceeds target active_generation_id",
-                                code="GENERATION_ABOVE_ACTIVE",
-                                retryable=False,
-                            )
+                            terminal_build = conn.execute(
+                                """
+                                SELECT 1
+                                FROM orbi_memory.memory_projection_builds
+                                WHERE projection_name = %s
+                                  AND generation_id = %s
+                                  AND status IN ('CANCELLED', 'FAILED')
+                                LIMIT 1
+                                """,
+                                (projection_name, generation_id),
+                            ).fetchone()
+                            if terminal_build is None:
+                                raise MemoryProjectionDecommissionError(
+                                    "generation_id exceeds target active_generation_id",
+                                    code="GENERATION_ABOVE_ACTIVE",
+                                    retryable=False,
+                                )
                         if serving_gen is not None and int(serving_gen) == generation_id:
                             raise MemoryProjectionDecommissionError(
                                 "Cannot decommission generation while it is serving_generation_id",

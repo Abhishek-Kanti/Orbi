@@ -102,3 +102,35 @@ class MemoryProjectionDecommissionError(GraphProjectionError):
 
 class MemoryProjectionLiveVerificationMismatchError(MemoryDeletionError):
     """Raised fail-closed when independent live adapter verification contradicts a VERIFIED_ABSENT receipt."""
+
+
+class MemoryProjectionLifecycleError(GraphProjectionError):
+    """Raised fail-closed when a projection target registration or lifecycle transition is invalid."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "PROJECTION_LIFECYCLE_ERROR",
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = bool(retryable)
+
+
+class MemoryProjectionRebuildError(GraphProjectionError):
+    """Raised fail-closed when a projection rebuild or cutover fails or is blocked."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "PROJECTION_REBUILD_ERROR",
+        retryable: bool = False,
+        build_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = bool(retryable)
+        self.build_id = build_id

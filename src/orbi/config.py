@@ -165,6 +165,56 @@ class OrbiSettings(BaseSettings):
         ),
     )
 
+    # M6.7 Stage 5: Resumable rebuild, bounded drift auditing, and opt-in shadow reads (default OFF)
+    memory_graph_rebuild_snapshot_batch_size: int = Field(
+        default=100,
+        ge=1,
+        le=1000,
+        description="Units per keyset snapshot chunk during derived graph projection rebuilds.",
+    )
+    memory_graph_rebuild_barrier_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=300.0,
+        description="Non-blocking PostgreSQL xid8 Barrier A / Barrier C wait timeout in seconds.",
+    )
+    memory_graph_drift_audit_enabled: bool = Field(
+        default=False,
+        description="Enable periodic bounded drift auditing for serving derived graph projections (default OFF).",
+    )
+    memory_graph_drift_tombstone_batch_size: int = Field(
+        default=50,
+        ge=1,
+        le=500,
+        description="Maximum COMPLETED tombstones scanned per bounded drift audit pass.",
+    )
+    memory_graph_drift_tenant_batch_size: int = Field(
+        default=50,
+        ge=1,
+        le=500,
+        description="Maximum tenants compared for structural digest parity per drift audit pass.",
+    )
+    memory_graph_shadow_read_enabled: bool = Field(
+        default=False,
+        description="Enable read-only timeout-bounded shadow graph queries alongside PostgreSQL primary (default OFF).",
+    )
+    memory_graph_shadow_read_projection_name: str | None = Field(
+        default=None,
+        description="Optional derived projection target name sampled when shadow graph reads are enabled.",
+    )
+    memory_graph_shadow_read_sample_rate: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Fraction [0.0, 1.0] of graph queries mirrored to the read-only shadow target.",
+    )
+    memory_graph_shadow_read_timeout_ms: float = Field(
+        default=250.0,
+        gt=0.0,
+        le=5000.0,
+        description="Hard timeout (ms) for read-only shadow graph queries; timeouts never affect primary results.",
+    )
+
     model_provider: ModelProvider = Field(
         default="stub",
         description="Free-first model provider (`stub` default for tests; `ollama` for local).",

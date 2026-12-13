@@ -29,7 +29,9 @@ from orbi.modules.mod10_memory.errors import (
     LeaseBudgetExceededError,
     MemoryDeletionError,
     MemoryProjectionDecommissionError,
+    MemoryProjectionLifecycleError,
     MemoryProjectionLiveVerificationMismatchError,
+    MemoryProjectionRebuildError,
     MemoryProjectionRepairError,
 )
 from orbi.modules.mod10_memory.ports import (
@@ -89,7 +91,9 @@ _ALLOWLISTED_DOMAIN_EXCEPTIONS: tuple[type[BaseException], ...] = (
     GraphProjectionAdapterError,
     LeaseBudgetExceededError,
     MemoryProjectionDecommissionError,
+    MemoryProjectionLifecycleError,
     MemoryProjectionLiveVerificationMismatchError,
+    MemoryProjectionRebuildError,
     MemoryProjectionRepairError,
     MemoryDeletionError,
     GraphProjectionError,
@@ -240,9 +244,10 @@ def validate_projection_absence_report(
     expected_generation_id: int,
     expected_tenant_id: UUID,
     expected_unit_ids: Sequence[UUID],
-    required_tombstone_versions: Mapping[UUID, int],
+    required_tombstone_versions: Mapping[UUID, int] | None = None,
+    require_resurrection_fence: bool = True,
 ) -> tuple[bool, str | None]:
-    """Fail-closed validation of ``ProjectionAbsenceReport`` identity, counts, lineage, and resurrection fence."""
+    """Fail-closed validation of ``ProjectionAbsenceReport`` identity, counts, lineage, and optional resurrection fence."""
     if not isinstance(report, ProjectionAbsenceReport):
         return False, "ADAPTER_INVALID_RESPONSE: report is not a ProjectionAbsenceReport"
     if not isinstance(report.projection_name, str) or report.projection_name != expected_projection_name:
@@ -257,7 +262,10 @@ def validate_projection_absence_report(
         return False, "ADAPTER_INVALID_RESPONSE: tenant_id mismatch"
 
     expected_set = set(expected_unit_ids)
-    checked_set = set(report.checked_memory_unit_ids or ())
+    try:
+        checked_set = set(report.checked_memory_unit_ids or ())
+    except TypeError:
+        return False, "ADAPTER_INVALID_RESPONSE: malformed checked_memory_unit_ids"
     if checked_set != expected_set:
         return False, "ADAPTER_INVALID_RESPONSE: checked_memory_unit_ids mismatch"
 
@@ -270,6 +278,12 @@ def validate_projection_absence_report(
         or report.remaining_edge_source_count < 0
     ):
         return False, "ADAPTER_INVALID_RESPONSE: negative or invalid remaining counts"
+
+    if not isinstance(report.remaining_unit_ids, (tuple, list, frozenset, set)):
+        return False, "ADAPTER_INVALID_RESPONSE: malformed remaining_unit_ids"
+    for rem_uid in report.remaining_unit_ids:
+        if not isinstance(rem_uid, UUID) or rem_uid not in expected_set:
+            return False, "ADAPTER_INVALID_RESPONSE: invalid or out-of-scope remaining_unit_ids entry"
 
     if report.absent is not True:
         return (
@@ -285,6 +299,9 @@ def validate_projection_absence_report(
         or len(report.remaining_unit_ids) != 0
     ):
         return False, "ADAPTER_INVALID_RESPONSE: absent=True contradicts non-zero remaining facts"
+
+    if not require_resurrection_fence:
+        return True, None
 
     if report.fenced_against_resurrection is not True:
         return (
@@ -310,8 +327,9 @@ def validate_projection_absence_report(
             return False, "ADAPTER_INVALID_RESPONSE: invalid tombstone version entry"
         verified_map[uid] = max(verified_map.get(uid, 0), ver)
 
+    req_map = required_tombstone_versions or {}
     for uid in expected_set:
-        req_ver = required_tombstone_versions.get(uid)
+        req_ver = req_map.get(uid)
         if req_ver is None or req_ver < 1:
             return False, "ADAPTER_INVALID_RESPONSE: missing required_tombstone_version for lineage unit"
         obs_ver = verified_map.get(uid)

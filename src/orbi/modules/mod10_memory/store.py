@@ -4148,10 +4148,11 @@ class MemoryFoundationStore:
             ):
                 return False
 
-        # Case B1: Current/latest generation on a DISABLED target row
+        # Case B1: Current/latest generation on a non-REBUILDING target row
         if (
             target_row is not None
             and int(target_row["active_generation_id"] or 0) == generation_id
+            and str(target_row["status"]) != "REBUILDING"
         ):
             if str(target_row["status"]) != "DISABLED":
                 return False
@@ -4259,9 +4260,39 @@ class MemoryFoundationStore:
                 return False
             return False
 
-        # Case B2: Historical / superseded (G < active_generation_id) OR target-deleted (target_row IS NULL)
-        if target_row is not None and generation_id > int(target_row["active_generation_id"] or 0):
-            return False
+        # Case B2: Historical / superseded (G < active_generation_id), cancelled/failed build (G > active_gen),
+        # non-serving active_gen during REBUILDING of a newer gen, OR target-deleted (target_row IS NULL).
+        if target_row is not None:
+            serving_gen = target_row.get("serving_generation_id")
+            if serving_gen is not None and int(serving_gen) == generation_id:
+                return False
+            gen_active_build = conn.execute(
+                """
+                SELECT 1
+                FROM orbi_memory.memory_projection_builds
+                WHERE projection_name = %s
+                  AND generation_id = %s
+                  AND status = ANY(%s)
+                LIMIT 1
+                """,
+                (projection_name, generation_id, list(_IN_PROGRESS_BUILD_STATUSES)),
+            ).fetchone()
+            if gen_active_build is not None:
+                return False
+            if generation_id > int(target_row["active_generation_id"] or 0):
+                has_terminal_build = conn.execute(
+                    """
+                    SELECT 1
+                    FROM orbi_memory.memory_projection_builds
+                    WHERE projection_name = %s
+                      AND generation_id = %s
+                      AND status IN ('CANCELLED', 'FAILED')
+                    LIMIT 1
+                    """,
+                    (projection_name, generation_id),
+                ).fetchone()
+                if has_terminal_build is None:
+                    return False
 
         proof_audits = conn.execute(
             """
@@ -4819,7 +4850,10 @@ class MemoryFoundationStore:
                         trow is not None
                         and target_status in _LIVE_TARGET_STATUSES
                         and (
-                            int(trow["active_generation_id"] or 0) == gen_id
+                            (
+                                target_status != "REBUILDING"
+                                and int(trow["active_generation_id"] or 0) == gen_id
+                            )
                             or (
                                 trow.get("serving_generation_id") is not None
                                 and int(trow["serving_generation_id"]) == gen_id
@@ -7227,7 +7261,11 @@ class MemoryFoundationStore:
                 else None
             )
             gen_candidates: set[int] = set()
-            if status in _PRODUCER_WRITE_TARGET_STATUSES:
+            if status == "REBUILDING":
+                if serving_gen is not None and serving_gen >= 1:
+                    gen_candidates.add(serving_gen)
+                gen_candidates.update(builds_by_projection.get(pname, ()))
+            elif status in _PRODUCER_WRITE_TARGET_STATUSES:
                 if active_gen >= 1:
                     gen_candidates.add(active_gen)
                 if serving_gen is not None and serving_gen >= 1:

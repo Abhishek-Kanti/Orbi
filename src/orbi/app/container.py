@@ -49,6 +49,10 @@ from orbi.modules.mod10_memory import (
     MemoryExtractorPort,
     MemoryFoundationStore,
     MemoryResolutionEngine,
+    ProjectionDriftAuditor,
+    ProjectionLifecycleService,
+    ProjectionRebuildCoordinator,
+    ShadowGraphQueryAdapter,
     build_embedding_adapter,
     build_memory_extractor,
 )
@@ -95,6 +99,10 @@ class OrbiRuntimeContainer:
         self.memory_store: MemoryFoundationStore | None = None
         self.graph_projection_worker: GraphProjectionSyncWorker | None = None
         self.graph_projection_decommission_service: GraphProjectionDecommissionService | None = None
+        self.projection_lifecycle_service: ProjectionLifecycleService | None = None
+        self.projection_rebuild_coordinator: ProjectionRebuildCoordinator | None = None
+        self.projection_drift_auditor: ProjectionDriftAuditor | None = None
+        self.shadow_graph_query_adapter: ShadowGraphQueryAdapter | None = None
         self.memory_resolution_engine: MemoryResolutionEngine | None = None
         self.memory_retriever: HybridMemoryRetriever | None = None
         self.entity_resolver: EntityResolver | None = None
@@ -250,14 +258,96 @@ class OrbiRuntimeContainer:
                         adapter_timeout_seconds=self.settings.memory_graph_projection_adapter_timeout_seconds,
                     )
                 if self.settings.projection_global_operator_hmac_secret is not None:
+                    global_secret_val = (
+                        self.settings.projection_global_operator_hmac_secret.get_secret_value()
+                    )
                     self.graph_projection_decommission_service = GraphProjectionDecommissionService(
                         self.pools,
                         authz_service=self.authz_service,
                         audit_service=self.audit_service,
                         adapters=self._injected_graph_projection_adapters,
-                        hmac_secret=self.settings.projection_global_operator_hmac_secret.get_secret_value(),
+                        hmac_secret=global_secret_val,
                         adapter_timeout_seconds=self.settings.memory_graph_projection_adapter_timeout_seconds,
                     )
+                    self.projection_lifecycle_service = ProjectionLifecycleService(
+                        self.pools,
+                        authz_service=self.authz_service,
+                        audit_service=self.audit_service,
+                        adapters=self._injected_graph_projection_adapters,
+                        hmac_secret=global_secret_val,
+                        adapter_timeout_seconds=self.settings.memory_graph_projection_adapter_timeout_seconds,
+                    )
+                    if self.graph_projection_worker is not None:
+                        self.projection_rebuild_coordinator = ProjectionRebuildCoordinator(
+                            self.pools,
+                            store=self.memory_store,
+                            worker=self.graph_projection_worker,
+                            authz_service=self.authz_service,
+                            audit_service=self.audit_service,
+                            adapters=self._injected_graph_projection_adapters,
+                            hmac_secret=global_secret_val,
+                            lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                            adapter_timeout_seconds=self.settings.memory_graph_projection_adapter_timeout_seconds,
+                            barrier_timeout_seconds=self.settings.memory_graph_rebuild_barrier_timeout_seconds,
+                            snapshot_batch_size=self.settings.memory_graph_rebuild_snapshot_batch_size,
+                        )
+                if self._injected_graph_projection_adapters:
+                    self.projection_drift_auditor = ProjectionDriftAuditor(
+                        self.pools,
+                        store=self.memory_store,
+                        audit_service=self.audit_service,
+                        adapters=self._injected_graph_projection_adapters,
+                        adapter_timeout_seconds=self.settings.memory_graph_projection_adapter_timeout_seconds,
+                        tombstone_batch_size=self.settings.memory_graph_drift_tombstone_batch_size,
+                        tenant_batch_size=self.settings.memory_graph_drift_tenant_batch_size,
+                    )
+
+                effective_graph_query_port = self.memory_store.graph_query_port
+                if (
+                    self.settings.memory_graph_shadow_read_enabled
+                    and self.settings.memory_graph_shadow_read_projection_name
+                    and self._injected_graph_projection_adapters
+                ):
+                    shadow_pname = self.settings.memory_graph_shadow_read_projection_name.strip()
+                    shadow_adapter = self._injected_graph_projection_adapters.get(shadow_pname)
+                    query_view_fn = getattr(shadow_adapter, "query_view", None)
+                    if shadow_adapter is not None and callable(query_view_fn):
+                        def _resolve_live_shadow_target() -> Any:
+                            if self.pools is None:
+                                return None
+                            with self.pools.memory_connection() as conn:
+                                trow = conn.execute(
+                                    """
+                                    SELECT status, serving_generation_id
+                                    FROM orbi_memory.memory_projection_targets
+                                    WHERE projection_name = %s
+                                    """,
+                                    (shadow_pname,),
+                                ).fetchone()
+                            if (
+                                trow is None
+                                or str(trow["status"]) not in ("SHADOW", "ACTIVE")
+                                or trow.get("serving_generation_id") is None
+                            ):
+                                return None
+                            sg = int(trow["serving_generation_id"])
+                            return (
+                                shadow_pname,
+                                sg,
+                                query_view_fn(projection_name=shadow_pname, generation_id=sg),
+                            )
+
+                        self.shadow_graph_query_adapter = ShadowGraphQueryAdapter(
+                            primary=self.memory_store.graph_query_port,
+                            shadow_resolver=_resolve_live_shadow_target,
+                            pools=self.pools,
+                            audit_service=self.audit_service,
+                            enabled=True,
+                            sample_rate=self.settings.memory_graph_shadow_read_sample_rate,
+                            timeout_ms=self.settings.memory_graph_shadow_read_timeout_ms,
+                        )
+                        effective_graph_query_port = self.shadow_graph_query_adapter
+
                 self.memory_resolution_engine = MemoryResolutionEngine(
                     self.pools,
                     store=self.memory_store,
@@ -268,7 +358,7 @@ class OrbiRuntimeContainer:
                     self.pools,
                     store=self.memory_store,
                     embedding_adapter=self.embedding_adapter,
-                    graph_query_port=self.memory_store.graph_query_port,
+                    graph_query_port=effective_graph_query_port,
                     vector_min_cosine_similarity=self.settings.memory_vector_min_cosine_similarity,
                 )
 
@@ -560,6 +650,16 @@ class OrbiRuntimeContainer:
         self.memory_extraction_worker = None
         self.entity_resolver = None
 
+        if self.shadow_graph_query_adapter is not None:
+            try:
+                self.shadow_graph_query_adapter.close()
+            except Exception:
+                _LOGGER.debug("Ignoring ShadowGraphQueryAdapter close error", exc_info=True)
+            self.shadow_graph_query_adapter = None
+        self.projection_lifecycle_service = None
+        self.projection_rebuild_coordinator = None
+        self.projection_drift_auditor = None
+
         if self.embedding_adapter is not None:
             close_fn = getattr(self.embedding_adapter, "close", None)
             if callable(close_fn):
@@ -706,6 +806,37 @@ class OrbiRuntimeContainer:
                         logging.WARNING,
                         "memory.reconcile.graph_projections_failed",
                         f"Derived graph projection reconciliation failed ({type(exc).__name__}); will retry",
+                        module="APP",
+                        metadata={
+                            "worker_id": self._worker_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+
+            # 2c. Optional bounded derived graph projection drift auditing (independent failure boundary).
+            if (
+                self.settings.memory_graph_drift_audit_enabled
+                and self.projection_drift_auditor is not None
+            ):
+                try:
+                    drift_reports = self.projection_drift_auditor.audit_all_serving_targets()
+                    summary["graph_projection_drift"] = [
+                        {
+                            "projection_name": r.projection_name,
+                            "generation_id": r.generation_id,
+                            "classification": r.classification,
+                            "total_drift_count": r.total_drift_count,
+                            "graph_delete_repairs_enqueued": r.graph_delete_repairs_enqueued,
+                        }
+                        for r in drift_reports
+                    ]
+                except Exception as exc:
+                    summary["errors"].append(f"graph_projection_drift:{type(exc).__name__}")
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "memory.reconcile.graph_projection_drift_failed",
+                        f"Derived graph projection drift audit failed ({type(exc).__name__}); will retry",
                         module="APP",
                         metadata={
                             "worker_id": self._worker_id,

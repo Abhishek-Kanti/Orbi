@@ -32,16 +32,38 @@ from orbi.modules.mod10_memory.graph_projection_inmemory import (
 from orbi.modules.mod10_memory.graph_projection_worker import (
     GraphProjectionSyncWorker,
 )
+from orbi.modules.mod10_memory.graph_shadow import (
+    ShadowComparisonSnapshot,
+    ShadowGraphQueryAdapter,
+    ShadowTargetResolver,
+)
 from orbi.modules.mod10_memory.projection_decommission import (
     MAX_GLOBAL_CAPABILITY_CLOCK_SKEW_SECONDS,
     MAX_GLOBAL_CAPABILITY_TTL_SECONDS,
     DecommissionRecoverySummary,
     GlobalDecommissionAction,
+    GlobalProjectionOperatorAction,
+    GlobalProjectionOperatorAuthGuard,
     GlobalProjectionOperatorCapability,
     GlobalProjectionOperatorCapabilityIssuer,
     GraphProjectionDecommissionService,
     ProjectionDecommissionOpRecord,
     ProjectionDecommissionResult,
+)
+from orbi.modules.mod10_memory.projection_drift import (
+    DriftClassification,
+    ProjectionDriftAuditReport,
+    ProjectionDriftAuditor,
+)
+from orbi.modules.mod10_memory.projection_lifecycle import (
+    ProjectionLifecycleService,
+    ProjectionTargetRecord,
+)
+from orbi.modules.mod10_memory.projection_rebuild import (
+    PostCutoverTargetStatus,
+    ProjectionBuildRecord,
+    ProjectionRebuildCoordinator,
+    RebuildStepResult,
 )
 from orbi.modules.mod10_memory.projection_diagnostics import (
     MAX_LAST_ERROR_LEN,
@@ -151,7 +173,9 @@ from orbi.modules.mod10_memory.errors import (
     MemoryError,
     MemoryNotFoundError,
     MemoryProjectionDecommissionError,
+    MemoryProjectionLifecycleError,
     MemoryProjectionLiveVerificationMismatchError,
+    MemoryProjectionRebuildError,
     MemoryProjectionRepairError,
     MemoryResolutionError,
     MemorySharingConfirmationRequiredError,
@@ -340,14 +364,30 @@ __all__ = [
     "MAX_GLOBAL_CAPABILITY_CLOCK_SKEW_SECONDS",
     "MAX_GLOBAL_CAPABILITY_TTL_SECONDS",
     "DecommissionRecoverySummary",
+    "DriftClassification",
     "GlobalDecommissionAction",
+    "GlobalProjectionOperatorAction",
+    "GlobalProjectionOperatorAuthGuard",
     "GlobalProjectionOperatorCapability",
     "GlobalProjectionOperatorCapabilityIssuer",
     "GraphProjectionDecommissionService",
     "MemoryProjectionDecommissionError",
+    "MemoryProjectionLifecycleError",
     "MemoryProjectionLiveVerificationMismatchError",
+    "MemoryProjectionRebuildError",
+    "PostCutoverTargetStatus",
+    "ProjectionBuildRecord",
     "ProjectionDecommissionOpRecord",
     "ProjectionDecommissionResult",
+    "ProjectionDriftAuditReport",
+    "ProjectionDriftAuditor",
+    "ProjectionLifecycleService",
+    "ProjectionRebuildCoordinator",
+    "ProjectionTargetRecord",
+    "RebuildStepResult",
+    "ShadowComparisonSnapshot",
+    "ShadowGraphQueryAdapter",
+    "ShadowTargetResolver",
     "ProjectionEmptyReport",
     "ProjectionSealResult",
     "validate_projection_absence_report",
