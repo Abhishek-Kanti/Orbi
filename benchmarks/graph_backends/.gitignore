@@ -1,0 +1,6 @@
+# Generated benchmark datasets and raw run outputs (never committed)
+datasets/
+results/
+.tmp/
+__pycache__/
+*.pyc
