@@ -1,0 +1,6 @@
+# Isolated benchmark-only Python dependencies for Orbi M6.8 Increment 2.
+# Never added to pyproject.toml [project.dependencies].
+# Core PostgreSQL/HTTP/test dependencies (psycopg[binary,pool], httpx, pydantic, pytest)
+# are reused directly from the existing Orbi .venv.
+# Optional host telemetry helper (benchmark code degrades gracefully if absent):
+# psutil>=6.0.0

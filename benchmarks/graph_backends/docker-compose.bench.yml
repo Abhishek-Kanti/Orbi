@@ -1,0 +1,84 @@
+# Isolated M6.8 Increment 2 Docker Compose topology (PostgreSQL baselines + OpenFGA only).
+# Strictly separated from root docker-compose.yml (distinct ports, project name, network, named volumes).
+# IMPORTANT: Run bench-pg-current and bench-pg-tuned SEQUENTIALLY during timed measurements
+# (never simultaneously) so each profile receives the full 4 CPU / 4 GiB resource budget.
+
+name: orbi-m68-bench
+
+services:
+  bench-pg-current:
+    image: orbi-postgres:16-alpine-pgvector-0.8.0
+    container_name: orbi-bench-pg-current
+    profiles: ["pg_current"]
+    cpus: "4.0"
+    mem_limit: "4g"
+    memswap_limit: "4g"
+    shm_size: "1g"
+    environment:
+      POSTGRES_USER: ${BENCH_PG_USER:-orbi}
+      POSTGRES_PASSWORD: ${BENCH_PG_PASSWORD:-orbi_bench_pass}
+      POSTGRES_DB: ${BENCH_PG_DB:-orbi}
+    ports:
+      - "127.0.0.1:54331:5432"
+    volumes:
+      - bench_pg_current_data:/var/lib/postgresql/data
+      - ./configs/init-bench-databases.sql:/docker-entrypoint-initdb.d/01-init-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${BENCH_PG_USER:-orbi} -d ${BENCH_PG_DB:-orbi}"]
+      interval: 3s
+      timeout: 5s
+      retries: 15
+
+  bench-pg-tuned:
+    image: orbi-postgres:16-alpine-pgvector-0.8.0
+    container_name: orbi-bench-pg-tuned
+    profiles: ["pg_tuned"]
+    cpus: "4.0"
+    mem_limit: "4g"
+    memswap_limit: "4g"
+    shm_size: "1g"
+    command: ["postgres", "-c", "config_file=/etc/postgresql/pg_tuned.conf"]
+    environment:
+      POSTGRES_USER: ${BENCH_PG_USER:-orbi}
+      POSTGRES_PASSWORD: ${BENCH_PG_PASSWORD:-orbi_bench_pass}
+      POSTGRES_DB: ${BENCH_PG_DB:-orbi}
+    ports:
+      - "127.0.0.1:54332:5432"
+    volumes:
+      - bench_pg_tuned_data:/var/lib/postgresql/data
+      - ./configs/init-bench-databases.sql:/docker-entrypoint-initdb.d/01-init-databases.sql:ro
+      - ./configs/pg_tuned.conf:/etc/postgresql/pg_tuned.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${BENCH_PG_USER:-orbi} -d ${BENCH_PG_DB:-orbi}"]
+      interval: 3s
+      timeout: 5s
+      retries: 15
+
+  bench-openfga:
+    image: openfga/openfga:v1.22.1
+    container_name: orbi-bench-openfga
+    profiles: ["openfga"]
+    cpus: "2.0"
+    mem_limit: "1g"
+    memswap_limit: "1g"
+    command: run
+    environment:
+      OPENFGA_DATASTORE_ENGINE: memory
+      OPENFGA_HTTP_ADDR: 0.0.0.0:8080
+      OPENFGA_GRPC_ADDR: 0.0.0.0:8081
+      OPENFGA_PLAYGROUND_ENABLED: "false"
+      OPENFGA_REQUEST_TIMEOUT: 10s
+      OPENFGA_HTTP_UPSTREAM_TIMEOUT: 10s
+      OPENFGA_MAX_CONCURRENT_CHECKS_PER_BATCH_CHECK: 15
+    ports:
+      - "127.0.0.1:8082:8080"
+      - "127.0.0.1:8083:8081"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/grpc_health_probe", "-addr=:8081"]
+      interval: 3s
+      timeout: 5s
+      retries: 15
+
+volumes:
+  bench_pg_current_data:
+  bench_pg_tuned_data:
