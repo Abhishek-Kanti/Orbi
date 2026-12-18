@@ -319,11 +319,14 @@ def test_explain_analyze_confirms_tuned_index_usage_and_sql_degree_cap(
 
     # Seed lookup plans on pg_tuned must use pg_trgm GIN indexes on selective entity/label lookups!
     assert any(
-        "idx_bench_entities_" in idx
+        ("idx_bench_entities_" in idx or "idx_memory_entities_" in idx)
         for idx in tun_plans["W-A2_seed_entities_selective"]["indexes_used"]
     ), f"pg_tuned selective entity lookup did not use trgm index: {tun_plans['W-A2_seed_entities_selective']}"
     assert any(
-        "idx_bench_assertions_label_trgm" in idx
+        (
+            "idx_bench_assertions_label_trgm" in idx
+            or "idx_memory_entity_assertions_label_trgm" in idx
+        )
         for idx in tun_plans["W-A2_seed_label"]["indexes_used"]
     ), f"pg_tuned W-A2_seed_label did not use label trgm index: {tun_plans['W-A2_seed_label']}"
     assert tun_plans["W-A2_seed_entities"]["seq_scans"] == []
@@ -331,9 +334,10 @@ def test_explain_analyze_confirms_tuned_index_usage_and_sql_degree_cap(
 
     # Hub hop-1 on pg_tuned must use covering indexes AND cap returned rows at <= 65 (not full 313 hub!)
     hub_lat = tun_plans["W-B6_hub_lateral_hop1"]
-    assert any("idx_bench_edges_" in idx for idx in hub_lat["indexes_used"]), (
-        f"pg_tuned W-B6 hub did not use covering edge index: {hub_lat}"
-    )
+    assert any(
+        ("idx_bench_edges_" in idx or "idx_memory_edges_" in idx)
+        for idx in hub_lat["indexes_used"]
+    ), f"pg_tuned W-B6 hub did not use covering edge index: {hub_lat}"
     assert hub_lat["root_actual_rows"] <= 65
     # Contrast with pg_current returning full unbounded hub degree (> 150 rows)
     assert cur_plans["W-B6_hub_hop1_unbounded"]["root_actual_rows"] >= 150

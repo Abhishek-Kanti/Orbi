@@ -984,6 +984,337 @@ class PostgresAuthoritativeGraphFactStore:
         )
 
 
+_RECURSIVE_HOP2_PARALLEL_EDGE_THRESHOLD = 18
+
+
+def _build_seed_entities_sql(
+    tenant_id: UUID,
+    clean_terms: Sequence[str],
+    limit: int,
+) -> tuple[str, list[Any]]:
+    """Build ``pg_trgm`` + ``btree_gin`` indexable SQL for ``memory_entities`` seed discovery."""
+    predicates: list[str] = []
+    params: list[Any] = [tenant_id]
+    for term in clean_terms:
+        norm_key = term.lower().replace(" ", "_")
+        pat = f"%{_escape_like(term)}%"
+        pat_key = f"%{_escape_like(norm_key)}%"
+        predicates.append(
+            "(entity_id ILIKE %s ESCAPE '\\' OR canonical_key ILIKE %s ESCAPE '\\')"
+        )
+        params.extend([pat, pat_key])
+    params.append(max(limit * 2, 50))
+    sql = f"""
+        SELECT entity_id, canonical_key
+        FROM orbi_memory.memory_entities
+        WHERE tenant_id = %s
+          AND ({" OR ".join(predicates)})
+        ORDER BY entity_id ASC
+        LIMIT %s
+    """
+    return sql, params
+
+
+def _build_seed_meta_sql(
+    tenant_id: UUID,
+    clean_terms: Sequence[str],
+    limit: int,
+) -> tuple[str, list[Any]]:
+    """Build ``pg_trgm`` + ``btree_gin`` indexable SQL for ``_orbi_meta.canonical_key`` matching."""
+    predicates: list[str] = []
+    params: list[Any] = [tenant_id]
+    expr = "COALESCE(attributes -> '_orbi_meta' ->> 'canonical_key', '')"
+    for term in clean_terms:
+        norm_key = term.lower().replace(" ", "_")
+        pat = f"%{_escape_like(term)}%"
+        pat_key = f"%{_escape_like(norm_key)}%"
+        if pat_key.lower() == pat.lower():
+            predicates.append(f"({expr} ILIKE %s ESCAPE '\\')")
+            params.append(pat)
+        else:
+            predicates.append(f"({expr} ILIKE %s ESCAPE '\\' OR {expr} ILIKE %s ESCAPE '\\')")
+            params.extend([pat_key, pat])
+    params.append(max(limit * 2, 50))
+    sql = f"""
+        SELECT DISTINCT entity_id
+        FROM orbi_memory.memory_entity_assertions
+        WHERE tenant_id = %s
+          AND ({" OR ".join(predicates)})
+        ORDER BY entity_id ASC
+        LIMIT %s
+    """
+    return sql, params
+
+
+def _build_seed_label_sql(
+    tenant_id: UUID,
+    clean_terms: Sequence[str],
+    limit: int,
+) -> tuple[str, list[Any]]:
+    """Build ``pg_trgm`` + ``btree_gin`` indexable SQL for ``memory_entity_assertions.label``."""
+    predicates: list[str] = []
+    params: list[Any] = [tenant_id]
+    for term in clean_terms:
+        pat = f"%{_escape_like(term)}%"
+        predicates.append("a.label ILIKE %s ESCAPE '\\'")
+        params.append(pat)
+    params.append(max(limit * 4, 100))
+    sql = f"""
+        SELECT a.entity_id, a.memory_unit_id
+        FROM orbi_memory.memory_entity_assertions a
+        WHERE a.tenant_id = %s
+          AND ({" OR ".join(predicates)})
+        ORDER BY a.entity_id ASC, a.memory_unit_id ASC
+        LIMIT %s
+    """
+    return sql, params
+
+
+def _build_recursive_lateral_traversal_sql(
+    *,
+    tenant_id: UUID,
+    seeds: Sequence[str],
+    max_hops: int,
+    max_degree_per_node: int,
+    max_edges: int,
+) -> tuple[str, list[Any]]:
+    """Single-query SQL ``WITH RECURSIVE`` + ``LATERAL`` Index-Only Scan traversal (1..2 hops).
+
+    Each frontier node expands at most ``per_node_cap`` incident edges via covering Index-Only
+    Scans on ``idx_memory_edges_from_eid_cover`` and ``idx_memory_edges_to_eid_cover`` in exact
+    ``edge_id ASC`` order, with self-loop deduplication and SQL-side degree capping.
+    """
+    hop1_cap = max_degree_per_node + 1
+    hop1_expand_limit = min(max_degree_per_node, max_edges)
+    # Extra buffer in hop 2 (17 canonical predicates + 1) prevents parallel-edge aliasing
+    # when a hop-1 neighbor has multiple parallel edges back to the hop-1 seed.
+    hop2_cap = max_degree_per_node + _RECURSIVE_HOP2_PARALLEL_EDGE_THRESHOLD
+
+    sql = """
+        WITH RECURSIVE bfs(
+            hop,
+            src_node,
+            edge_id,
+            tenant_id,
+            from_entity_id,
+            predicate,
+            to_entity_id,
+            next_node,
+            path_nodes,
+            is_overflow
+        ) AS (
+            SELECT
+                1 AS hop,
+                s.seed_id AS src_node,
+                lat.edge_id,
+                lat.tenant_id,
+                lat.from_entity_id,
+                lat.predicate,
+                lat.to_entity_id,
+                lat.other_node AS next_node,
+                ARRAY[s.seed_id, lat.other_node] AS path_nodes,
+                (lat.rn > %s) AS is_overflow
+            FROM unnest(%s::text[]) AS s(seed_id)
+            CROSS JOIN LATERAL (
+                SELECT
+                    u.edge_id,
+                    u.tenant_id,
+                    u.from_entity_id,
+                    u.predicate,
+                    u.to_entity_id,
+                    u.other_node,
+                    row_number() OVER (ORDER BY u.edge_id ASC) AS rn
+                FROM (
+                    (
+                        SELECT
+                            e.edge_id, e.tenant_id, e.from_entity_id, e.predicate, e.to_entity_id,
+                            e.to_entity_id AS other_node
+                        FROM orbi_memory.memory_edges e
+                        WHERE e.tenant_id = %s
+                          AND e.from_entity_id = s.seed_id
+                        ORDER BY e.edge_id ASC
+                        LIMIT %s
+                    )
+                    UNION ALL
+                    (
+                        SELECT
+                            e.edge_id, e.tenant_id, e.from_entity_id, e.predicate, e.to_entity_id,
+                            e.from_entity_id AS other_node
+                        FROM orbi_memory.memory_edges e
+                        WHERE e.tenant_id = %s
+                          AND e.to_entity_id = s.seed_id
+                          AND e.from_entity_id <> s.seed_id
+                        ORDER BY e.edge_id ASC
+                        LIMIT %s
+                    )
+                ) u
+                ORDER BY u.edge_id ASC
+                LIMIT %s
+            ) lat
+            UNION ALL
+            SELECT
+                b.hop + 1,
+                b.next_node,
+                lat.edge_id,
+                lat.tenant_id,
+                lat.from_entity_id,
+                lat.predicate,
+                lat.to_entity_id,
+                lat.other_node,
+                b.path_nodes || lat.other_node,
+                (lat.rn > %s) AS is_overflow
+            FROM bfs b
+            CROSS JOIN LATERAL (
+                SELECT
+                    u.edge_id,
+                    u.tenant_id,
+                    u.from_entity_id,
+                    u.predicate,
+                    u.to_entity_id,
+                    u.other_node,
+                    row_number() OVER (ORDER BY u.edge_id ASC) AS rn
+                FROM (
+                    (
+                        SELECT
+                            e.edge_id, e.tenant_id, e.from_entity_id, e.predicate, e.to_entity_id,
+                            e.to_entity_id AS other_node
+                        FROM orbi_memory.memory_edges e
+                        WHERE e.tenant_id = %s
+                          AND e.from_entity_id = b.next_node
+                          AND e.edge_id <> b.edge_id
+                        ORDER BY e.edge_id ASC
+                        LIMIT %s
+                    )
+                    UNION ALL
+                    (
+                        SELECT
+                            e.edge_id, e.tenant_id, e.from_entity_id, e.predicate, e.to_entity_id,
+                            e.from_entity_id AS other_node
+                        FROM orbi_memory.memory_edges e
+                        WHERE e.tenant_id = %s
+                          AND e.to_entity_id = b.next_node
+                          AND e.from_entity_id <> b.next_node
+                          AND e.edge_id <> b.edge_id
+                        ORDER BY e.edge_id ASC
+                        LIMIT %s
+                    )
+                ) u
+                ORDER BY u.edge_id ASC
+                LIMIT %s
+            ) lat
+            WHERE b.hop < %s
+              AND NOT b.is_overflow
+              AND NOT (b.next_node = b.src_node)
+        )
+        SELECT DISTINCT ON (hop, edge_id)
+            hop,
+            edge_id,
+            tenant_id,
+            from_entity_id,
+            predicate,
+            to_entity_id
+        FROM bfs
+        ORDER BY hop ASC, edge_id ASC
+    """
+    params: list[Any] = [
+        hop1_expand_limit,
+        list(seeds),
+        tenant_id,
+        hop1_cap,
+        tenant_id,
+        hop1_cap,
+        hop1_cap,
+        max_degree_per_node,
+        tenant_id,
+        hop2_cap,
+        tenant_id,
+        hop2_cap,
+        hop2_cap,
+        max_hops,
+    ]
+    return sql, params
+
+
+def _build_lateral_hop_sql(
+    *,
+    tenant_id: UUID,
+    frontier: Sequence[str],
+    seen_edge_ids: Sequence[UUID],
+    max_degree_per_node: int,
+) -> tuple[str, list[Any]]:
+    """Build SQL ``LATERAL`` Index-Only Scan for one BFS frontier hop with SQL-side degree cap."""
+    per_node_cap = max_degree_per_node + 1
+    if seen_edge_ids:
+        seen_clause = "AND NOT (e.edge_id = ANY(%s::uuid[]))"
+        params: list[Any] = [
+            list(frontier),
+            tenant_id,
+            list(seen_edge_ids),
+            per_node_cap,
+            tenant_id,
+            list(seen_edge_ids),
+            per_node_cap,
+            per_node_cap,
+        ]
+    else:
+        seen_clause = ""
+        params = [
+            list(frontier),
+            tenant_id,
+            per_node_cap,
+            tenant_id,
+            per_node_cap,
+            per_node_cap,
+        ]
+
+    sql = f"""
+        WITH frontier(node_id) AS (
+            SELECT DISTINCT unnest(%s::text[])
+        )
+        SELECT DISTINCT
+            lat.edge_id,
+            lat.tenant_id,
+            lat.from_entity_id,
+            lat.predicate,
+            lat.to_entity_id
+        FROM frontier f
+        CROSS JOIN LATERAL (
+            SELECT
+                u.edge_id,
+                u.tenant_id,
+                u.from_entity_id,
+                u.predicate,
+                u.to_entity_id
+            FROM (
+                (
+                    SELECT e.edge_id, e.tenant_id, e.from_entity_id, e.predicate, e.to_entity_id
+                    FROM orbi_memory.memory_edges e
+                    WHERE e.tenant_id = %s
+                      AND e.from_entity_id = f.node_id
+                      {seen_clause}
+                    ORDER BY e.edge_id ASC
+                    LIMIT %s
+                )
+                UNION ALL
+                (
+                    SELECT e.edge_id, e.tenant_id, e.from_entity_id, e.predicate, e.to_entity_id
+                    FROM orbi_memory.memory_edges e
+                    WHERE e.tenant_id = %s
+                      AND e.to_entity_id = f.node_id
+                      AND e.from_entity_id <> f.node_id
+                      {seen_clause}
+                    ORDER BY e.edge_id ASC
+                    LIMIT %s
+                )
+            ) u
+            ORDER BY u.edge_id ASC
+            LIMIT %s
+        ) lat
+        ORDER BY lat.edge_id ASC
+    """
+    return sql, params
+
+
 class PostgresKnowledgeGraphQueryAdapter:
     """Query-only PostgreSQL adapter implementing ``KnowledgeGraphQueryPort`` (ADR-011, ADR-013).
 
@@ -1034,55 +1365,16 @@ class PostgresKnowledgeGraphQueryAdapter:
         if not clean_terms:
             return tuple(candidates[:limit])
 
+        ent_sql, ent_params = _build_seed_entities_sql(tenant_id, clean_terms, limit)
+        meta_sql, meta_params = _build_seed_meta_sql(tenant_id, clean_terms, limit)
+        lbl_sql, lbl_params = _build_seed_label_sql(tenant_id, clean_terms, limit)
+
         with self._pools.memory_connection() as conn:
             # 1. Structural matches on memory_entities (entity_id / canonical_key) AND per-assertion
             #    _orbi_meta.canonical_key. Every structural match is verified against UNFILTERED
             #    memory_entity_assertions so we never rely on incident edges or partial subsets.
-            ent_predicates: list[str] = []
-            ent_params: list[Any] = [tenant_id]
-            meta_predicates: list[str] = []
-            meta_params: list[Any] = [tenant_id]
-            for term in clean_terms:
-                norm_key = term.lower().replace(" ", "_")
-                pat = f"%{_escape_like(term)}%"
-                pat_key = f"%{_escape_like(norm_key)}%"
-                ent_predicates.append(
-                    "(lower(entity_id) = lower(%s) OR lower(canonical_key) = lower(%s) "
-                    "OR canonical_key ILIKE %s ESCAPE '\\' OR entity_id ILIKE %s ESCAPE '\\')"
-                )
-                ent_params.extend([term, norm_key, pat_key, pat])
-
-                meta_predicates.append(
-                    "(lower(COALESCE(attributes -> '_orbi_meta' ->> 'canonical_key', '')) = lower(%s) "
-                    "OR lower(COALESCE(attributes -> '_orbi_meta' ->> 'canonical_key', '')) = lower(%s) "
-                    "OR COALESCE(attributes -> '_orbi_meta' ->> 'canonical_key', '') ILIKE %s ESCAPE '\\' "
-                    "OR COALESCE(attributes -> '_orbi_meta' ->> 'canonical_key', '') ILIKE %s ESCAPE '\\')"
-                )
-                meta_params.extend([term, norm_key, pat_key, pat])
-
-            ent_rows = conn.execute(
-                f"""
-                SELECT entity_id, canonical_key
-                FROM orbi_memory.memory_entities
-                WHERE tenant_id = %s
-                  AND ({" OR ".join(ent_predicates)})
-                ORDER BY entity_id ASC
-                LIMIT %s
-                """,
-                (*ent_params, max(limit * 2, 50)),
-            ).fetchall()
-
-            meta_rows = conn.execute(
-                f"""
-                SELECT DISTINCT entity_id
-                FROM orbi_memory.memory_entity_assertions
-                WHERE tenant_id = %s
-                  AND ({" OR ".join(meta_predicates)})
-                ORDER BY entity_id ASC
-                LIMIT %s
-                """,
-                (*meta_params, max(limit * 2, 50)),
-            ).fetchall()
+            ent_rows = conn.execute(ent_sql, ent_params).fetchall()
+            meta_rows = conn.execute(meta_sql, meta_params).fetchall()
 
             structural_entity_map: dict[str, str] = {
                 str(r["entity_id"]): str(r["canonical_key"]) for r in ent_rows
@@ -1101,7 +1393,7 @@ class PostgresKnowledgeGraphQueryAdapter:
                       AND entity_id = ANY(%s)
                     ORDER BY entity_id ASC, created_at ASC, memory_unit_id ASC
                     """,
-                    (tenant_id, list(structural_entity_map.keys())),
+                    (tenant_id, sorted(structural_entity_map.keys())),
                 ).fetchall()
 
                 assertions_by_eid: dict[str, list[tuple[UUID, str | None]]] = {}
@@ -1160,24 +1452,7 @@ class PostgresKnowledgeGraphQueryAdapter:
 
             # 2. Assertion-label matches: strictly match-specific memory_unit_ids from ONLY the
             #    exact assertion rows whose label matched a query term (never unioned across entity).
-            lbl_predicates: list[str] = []
-            lbl_params: list[Any] = [tenant_id]
-            for term in clean_terms:
-                pat = f"%{_escape_like(term)}%"
-                lbl_predicates.append("a.label ILIKE %s ESCAPE '\\'")
-                lbl_params.append(pat)
-
-            lbl_rows = conn.execute(
-                f"""
-                SELECT a.entity_id, a.memory_unit_id
-                FROM orbi_memory.memory_entity_assertions a
-                WHERE a.tenant_id = %s
-                  AND ({" OR ".join(lbl_predicates)})
-                ORDER BY a.entity_id ASC, a.memory_unit_id ASC
-                LIMIT %s
-                """,
-                (*lbl_params, max(limit * 4, 100)),
-            ).fetchall()
+            lbl_rows = conn.execute(lbl_sql, lbl_params).fetchall()
 
             lbl_mids_by_eid: dict[str, list[UUID]] = {}
             for r in lbl_rows:
@@ -1211,55 +1486,134 @@ class PostgresKnowledgeGraphQueryAdapter:
             visited_entities: set[str] = set(seeds)
             candidate_edge_rows: dict[UUID, Mapping[str, Any]] = {}
 
-            for _hop in range(query.max_hops):
-                if not frontier or len(candidate_edge_rows) >= query.max_edges:
-                    if frontier and len(candidate_edge_rows) >= query.max_edges:
-                        truncated = True
-                    break
+            # Single-query WITH RECURSIVE + LATERAL Index-Only Scan for 1..2 hop single-seed
+            # traversals; hop-by-hop LATERAL Index-Only Scan for deeper (3+ hop) or multi-seed
+            # traversals so max_edges cutoff immediately halts deeper hops without excess work.
+            if query.max_hops <= 2 and len(seeds) == 1:
+                sql, params = _build_recursive_lateral_traversal_sql(
+                    tenant_id=tenant_id,
+                    seeds=seeds,
+                    max_hops=query.max_hops,
+                    max_degree_per_node=query.max_degree_per_node,
+                    max_edges=query.max_edges,
+                )
+                all_rows = conn.execute(sql, params).fetchall()
+                rows_by_hop: dict[int, list[Mapping[str, Any]]] = {}
+                for row in all_rows:
+                    rows_by_hop.setdefault(int(row["hop"]), []).append(row)
 
-                frontier_list = sorted(frontier)
-                rows = conn.execute(
-                    """
-                    SELECT edge_id, tenant_id, from_entity_id, predicate, to_entity_id
-                    FROM orbi_memory.memory_edges
-                    WHERE tenant_id = %s
-                      AND (from_entity_id = ANY(%s) OR to_entity_id = ANY(%s))
-                    ORDER BY edge_id ASC
-                    """,
-                    (tenant_id, frontier_list, frontier_list),
-                ).fetchall()
-
-                degree_used: dict[str, int] = {}
-                next_frontier: set[str] = set()
-                for row in rows:
-                    edge_id = row["edge_id"]
-                    if edge_id in candidate_edge_rows:
-                        continue
-                    if len(candidate_edge_rows) >= query.max_edges:
-                        truncated = True
+                for hop_num in range(1, query.max_hops + 1):
+                    if not frontier or len(candidate_edge_rows) >= query.max_edges:
+                        if frontier and len(candidate_edge_rows) >= query.max_edges:
+                            truncated = True
                         break
 
-                    from_id = str(row["from_entity_id"])
-                    to_id = str(row["to_entity_id"])
-                    # Enforce deterministic per-node degree cap across frontier nodes.
-                    frontier_endpoints = [ep for ep in (from_id, to_id) if ep in frontier]
-                    if frontier_endpoints and all(
-                        degree_used.get(ep, 0) >= query.max_degree_per_node
-                        for ep in frontier_endpoints
-                    ):
-                        truncated = True
-                        continue
+                    # Safety guard: if any hop-1 neighbor shares >= 18 parallel edges with the seed,
+                    # fall back to hop-by-hop LATERAL with explicit seen_edge_ids exclusion so
+                    # hop2_cap can never be saturated by previously seen parallel edges.
+                    if hop_num == 2:
+                        hop1_parallel_counts: dict[str, int] = {}
+                        for er in candidate_edge_rows.values():
+                            f_ep = str(er["from_entity_id"])
+                            t_ep = str(er["to_entity_id"])
+                            other = t_ep if f_ep == seeds[0] else f_ep
+                            hop1_parallel_counts[other] = hop1_parallel_counts.get(other, 0) + 1
+                        if any(
+                            cnt >= _RECURSIVE_HOP2_PARALLEL_EDGE_THRESHOLD
+                            for cnt in hop1_parallel_counts.values()
+                        ):
+                            h2_sql, h2_params = _build_lateral_hop_sql(
+                                tenant_id=tenant_id,
+                                frontier=sorted(frontier),
+                                seen_edge_ids=list(candidate_edge_rows.keys()),
+                                max_degree_per_node=query.max_degree_per_node,
+                            )
+                            hop_rows: Sequence[Mapping[str, Any]] = conn.execute(
+                                h2_sql, h2_params
+                            ).fetchall()
+                        else:
+                            hop_rows = rows_by_hop.get(hop_num, ())
+                    else:
+                        hop_rows = rows_by_hop.get(hop_num, ())
 
-                    for ep in frontier_endpoints:
-                        degree_used[ep] = degree_used.get(ep, 0) + 1
+                    degree_used: dict[str, int] = {}
+                    next_frontier: set[str] = set()
+                    for row in hop_rows:
+                        edge_id = row["edge_id"]
+                        if edge_id in candidate_edge_rows:
+                            continue
+                        from_id = str(row["from_entity_id"])
+                        to_id = str(row["to_entity_id"])
+                        frontier_endpoints = [ep for ep in (from_id, to_id) if ep in frontier]
+                        if not frontier_endpoints:
+                            continue
+                        if len(candidate_edge_rows) >= query.max_edges:
+                            truncated = True
+                            break
+                        if all(
+                            degree_used.get(ep, 0) >= query.max_degree_per_node
+                            for ep in frontier_endpoints
+                        ):
+                            truncated = True
+                            continue
 
-                    candidate_edge_rows[edge_id] = row
-                    for endpoint in (from_id, to_id):
-                        if endpoint not in visited_entities:
-                            visited_entities.add(endpoint)
-                            next_frontier.add(endpoint)
+                        for ep in frontier_endpoints:
+                            degree_used[ep] = degree_used.get(ep, 0) + 1
 
-                frontier = next_frontier
+                        candidate_edge_rows[edge_id] = row
+                        for endpoint in (from_id, to_id):
+                            if endpoint not in visited_entities:
+                                visited_entities.add(endpoint)
+                                next_frontier.add(endpoint)
+
+                    frontier = next_frontier
+            else:
+                for _hop in range(query.max_hops):
+                    if not frontier or len(candidate_edge_rows) >= query.max_edges:
+                        if frontier and len(candidate_edge_rows) >= query.max_edges:
+                            truncated = True
+                        break
+
+                    sql, params = _build_lateral_hop_sql(
+                        tenant_id=tenant_id,
+                        frontier=sorted(frontier),
+                        seen_edge_ids=list(candidate_edge_rows.keys()),
+                        max_degree_per_node=query.max_degree_per_node,
+                    )
+                    rows = conn.execute(sql, params).fetchall()
+
+                    degree_used = {}
+                    next_frontier = set()
+                    for row in rows:
+                        edge_id = row["edge_id"]
+                        if edge_id in candidate_edge_rows:
+                            continue
+                        from_id = str(row["from_entity_id"])
+                        to_id = str(row["to_entity_id"])
+                        frontier_endpoints = [ep for ep in (from_id, to_id) if ep in frontier]
+                        if not frontier_endpoints:
+                            continue
+                        if len(candidate_edge_rows) >= query.max_edges:
+                            truncated = True
+                            break
+                        # Enforce deterministic per-node degree cap across frontier nodes.
+                        if all(
+                            degree_used.get(ep, 0) >= query.max_degree_per_node
+                            for ep in frontier_endpoints
+                        ):
+                            truncated = True
+                            continue
+
+                        for ep in frontier_endpoints:
+                            degree_used[ep] = degree_used.get(ep, 0) + 1
+
+                        candidate_edge_rows[edge_id] = row
+                        for endpoint in (from_id, to_id):
+                            if endpoint not in visited_entities:
+                                visited_entities.add(endpoint)
+                                next_frontier.add(endpoint)
+
+                    frontier = next_frontier
 
             # Fetch complete unfiltered edge sources for discovered edges.
             edge_sources_by_id: dict[UUID, list[RawEdgeSource]] = {}
@@ -1270,7 +1624,7 @@ class PostgresKnowledgeGraphQueryAdapter:
                     FROM orbi_memory.memory_edge_sources
                     WHERE tenant_id = %s
                       AND edge_id = ANY(%s)
-                    ORDER BY created_at ASC, memory_unit_id ASC
+                    ORDER BY edge_id ASC, created_at ASC, memory_unit_id ASC
                     """,
                     (tenant_id, list(candidate_edge_rows.keys())),
                 ).fetchall()
@@ -1287,6 +1641,7 @@ class PostgresKnowledgeGraphQueryAdapter:
 
             # Fetch complete unfiltered entity rows and ALL assertions for visited entities
             # (establishing completeness for Option 1A legacy structural metadata checks).
+            sorted_visited = sorted(visited_entities)
             entity_rows = conn.execute(
                 """
                 SELECT tenant_id, entity_id, entity_type, canonical_key
@@ -1295,7 +1650,7 @@ class PostgresKnowledgeGraphQueryAdapter:
                   AND entity_id = ANY(%s)
                 ORDER BY entity_id ASC
                 """,
-                (tenant_id, list(visited_entities)),
+                (tenant_id, sorted_visited),
             ).fetchall()
 
             assertion_rows = conn.execute(
@@ -1304,9 +1659,9 @@ class PostgresKnowledgeGraphQueryAdapter:
                 FROM orbi_memory.memory_entity_assertions
                 WHERE tenant_id = %s
                   AND entity_id = ANY(%s)
-                ORDER BY created_at ASC, memory_unit_id ASC
+                ORDER BY entity_id ASC, created_at ASC, memory_unit_id ASC
                 """,
-                (tenant_id, list(visited_entities)),
+                (tenant_id, sorted_visited),
             ).fetchall()
 
         assertions_by_entity: dict[str, list[RawEntityAssertion]] = {}
