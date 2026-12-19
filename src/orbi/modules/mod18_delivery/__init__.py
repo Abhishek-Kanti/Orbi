@@ -1,5 +1,6 @@
 """MOD-18: Result & Delivery Manager."""
 
+from orbi.modules.mod18_delivery.local_sender import LocalChannelSender
 from orbi.modules.mod18_delivery.models import (
     ChannelDeliveryError,
     ChannelSenderPort,
@@ -21,5 +22,6 @@ __all__ = [
     "DeliveryStatus",
     "InteractionButton",
     "InteractionPresentation",
+    "LocalChannelSender",
     "PaginationControls",
 ]

@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 from aiogram import Bot, Dispatcher
 
+from orbi.app.local_chat import LocalChatService
 from orbi.config import OrbiSettings
 from orbi.db.pool import DatabasePools
 from orbi.logging_config import log_event, register_log_secrets
@@ -24,7 +25,7 @@ from orbi.modules.mod01_telegram import (
     resolve_telegram_bot_token,
     validate_telegram_bot,
 )
-from orbi.modules.mod03_tasks import PostgresTaskStateStore, TaskManager
+from orbi.modules.mod03_tasks import PostgresTaskStateStore, StaleWorkerClaimError, TaskManager
 from orbi.modules.mod04_runtime import (
     AgentRuntime,
     ModelAdapterPort,
@@ -35,7 +36,7 @@ from orbi.modules.mod04_runtime import (
 )
 from orbi.modules.mod06_agent_registry import AgentRegistry
 from orbi.modules.mod07_tool_registry import ToolRegistry
-from orbi.modules.mod08_gateway import ToolExecutionGateway
+from orbi.modules.mod08_gateway import StaleClaimEpochFencedError, ToolExecutionGateway
 from orbi.modules.mod09_authz import AuthorizationService, OpenFGAClient, ToolDiscoveryService
 from orbi.modules.mod10_memory import (
     BranchAuthzFilter,
@@ -57,7 +58,12 @@ from orbi.modules.mod10_memory import (
     build_memory_extractor,
 )
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
-from orbi.modules.mod18_delivery import ChannelSenderPort, DeliveryService, DeliveryStatus
+from orbi.modules.mod18_delivery import (
+    ChannelSenderPort,
+    DeliveryService,
+    DeliveryStatus,
+    LocalChannelSender,
+)
 
 _LOGGER = logging.getLogger("orbi.app")
 
@@ -114,6 +120,7 @@ class OrbiRuntimeContainer:
         self.model_adapter: ModelAdapterPort | None = None
         self.agent_runtime: AgentRuntime | None = None
         self.delivery_service: DeliveryService | None = None
+        self.local_chat_service: LocalChatService | None = None
         self.telegram_ingress: TelegramIngressService | None = None
         self.bot: Bot | None = None
         self.dispatcher: Dispatcher | None = None
@@ -471,6 +478,11 @@ class OrbiRuntimeContainer:
                 if self.settings.projection_global_operator_hmac_secret
                 else None
             )
+            local_api_token = (
+                self.settings.local_api_token.get_secret_value()
+                if self.settings.local_api_token
+                else None
+            )
             extra_secrets = tuple(
                 dict.fromkeys(
                     s
@@ -482,6 +494,7 @@ class OrbiRuntimeContainer:
                         webhook_secret,
                         hmac_secret,
                         global_op_secret,
+                        local_api_token,
                     )
                     if s
                 )
@@ -495,9 +508,25 @@ class OrbiRuntimeContainer:
                 max_attempts=self.settings.delivery_max_attempts,
                 extra_secrets=extra_secrets,
             )
+            self.delivery_service.register_sender(LocalChannelSender())
             active_channel_sender: ChannelSenderPort | None = self._injected_channel_sender
             if active_channel_sender is not None:
                 self.delivery_service.register_sender(active_channel_sender)
+
+            self.local_chat_service = LocalChatService(
+                self.pools,
+                owner=self.owner_bootstrap,
+                authz_service=self.authz_service,
+                task_manager=self.task_manager,
+                delivery_service=self.delivery_service,
+                audit_service=self.audit_service,
+                instance_id=self.settings.instance_id,
+                memory_tools_enabled=self.settings.memory_tools_enabled,
+                memory_curation_enabled=bool(
+                    self.settings.memory_tools_enabled and self.settings.memory_curation_enabled
+                ),
+                conversation_memory_enabled=self.settings.conversation_memory_enabled,
+            )
 
             self.telegram_ingress = TelegramIngressService(
                 self.pools,
@@ -668,6 +697,7 @@ class OrbiRuntimeContainer:
                 except Exception:
                     _LOGGER.debug("Ignoring EmbeddingAdapter close error", exc_info=True)
             self.embedding_adapter = None
+        self.local_chat_service = None
         self.memory_retriever = None
         self.memory_resolution_engine = None
         self.memory_store = None
@@ -1124,6 +1154,9 @@ class OrbiRuntimeContainer:
                 "workers": workers_ok,
                 "telegram_enabled": self.settings.telegram_enabled,
                 "telegram_polling": polling_ok,
+                "local_chat_ready": self.local_chat_service is not None,
+                "local_memory_profile": self.settings.local_memory_profile,
+                "conversation_memory_enabled": self.settings.conversation_memory_enabled,
                 "memory_tools_enabled": self.settings.memory_tools_enabled,
                 "memory_curation_enabled": self.settings.memory_curation_enabled,
                 "memory_retriever_ready": self.memory_retriever is not None,
@@ -1139,6 +1172,67 @@ class OrbiRuntimeContainer:
                 ),
                 "openfga_hygiene_repair_pending_count": hygiene_repair_pending_count,
             },
+        }
+
+    def get_status_report(self) -> dict[str, Any]:
+        """Return a safe, non-secret status summary for ``GET /api/v1/status`` and ``orbi status``."""
+        readiness = self.check_readiness()
+        pending_interactions_count: int | None = None
+        if self.local_chat_service is not None and readiness["components"].get("postgres"):
+            try:
+                pending_interactions_count = len(
+                    self.local_chat_service.list_pending_interactions(limit=50)
+                )
+            except Exception:
+                pending_interactions_count = None
+
+        return {
+            "service": "orbi",
+            "version": "0.1.0",
+            "ready": readiness["ready"],
+            "instance_id": self.settings.instance_id,
+            "agent_id": self.settings.default_agent_id,
+            "owner": {
+                "tenant_slug": self.settings.owner_tenant_slug,
+                "user_handle": self.settings.owner_user_handle,
+                "bootstrapped": self.owner_bootstrap is not None,
+            },
+            "model": {
+                "provider": self.settings.model_provider,
+                "name": self.settings.model_name,
+            },
+            "memory": {
+                "local_profile": self.settings.local_memory_profile,
+                "conversation_memory_enabled": self.settings.conversation_memory_enabled,
+                "memory_tools_enabled": self.settings.memory_tools_enabled,
+                "memory_curation_enabled": bool(
+                    self.settings.memory_tools_enabled and self.settings.memory_curation_enabled
+                ),
+                "memory_extraction_enabled": bool(
+                    self.settings.memory_tools_enabled and self.settings.memory_extraction_enabled
+                ),
+                "memory_extraction_mode": (
+                    self.settings.memory_extraction_mode
+                    if (
+                        self.settings.memory_tools_enabled
+                        and self.settings.memory_extraction_enabled
+                    )
+                    else None
+                ),
+                "embedding_provider": (
+                    self.settings.embedding_provider if self.settings.memory_tools_enabled else None
+                ),
+                "embedding_model": (
+                    self.settings.embedding_model if self.settings.memory_tools_enabled else None
+                ),
+            },
+            "runtime": {
+                "background_workers": self.settings.enable_background_workers,
+                "worker_lease_ttl_seconds": self.settings.worker_lease_ttl_seconds,
+                "pending_interactions_count": pending_interactions_count,
+                "local_api_token_configured": self.settings.local_api_token is not None,
+            },
+            "components": readiness["components"],
         }
 
     async def _run_telegram_polling(self) -> None:
@@ -1199,6 +1293,15 @@ class OrbiRuntimeContainer:
                     continue
             except asyncio.CancelledError:
                 raise
+            except (StaleWorkerClaimError, StaleClaimEpochFencedError) as exc:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "worker.turn.lease_lost",
+                    f"Background worker stopped turn after losing lease ({type(exc).__name__})",
+                    module="APP",
+                    metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
+                )
             except Exception as exc:
                 log_event(
                     _LOGGER,

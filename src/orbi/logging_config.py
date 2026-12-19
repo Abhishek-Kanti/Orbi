@@ -130,6 +130,7 @@ def extract_secrets_from_settings(settings: OrbiSettings) -> tuple[str, ...]:
         settings.model_api_key,
         settings.cohere_api_key,
         settings.approval_hmac_secret,
+        settings.local_api_token,
     ):
         if secret_field is not None:
             raw = (

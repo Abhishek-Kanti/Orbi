@@ -619,6 +619,21 @@ class OrbiSettings(BaseSettings):
     )
     api_host: str = Field(default="127.0.0.1")
     api_port: int = Field(default=8000, ge=1, le=65535)
+    local_api_token: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Optional bearer token required on owner-scoped /api/v1/* local endpoints "
+            "(mandatory if api_host is bound to a non-loopback address)."
+        ),
+    )
+    local_memory_profile: bool = Field(
+        default=False,
+        description=(
+            "Convenience local v0.1 profile flag (ORBI_LOCAL_MEMORY_PROFILE=true). "
+            "When enabled, activates conversation memory, memory search, memory curation, "
+            "and post-turn memory extraction unless individually overridden."
+        ),
+    )
 
     # Operational JSON Logging (separate from MOD-15 security audit log)
     log_level: LogLevel = Field(
@@ -679,6 +694,16 @@ class OrbiSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> OrbiSettings:
+        if self.local_memory_profile:
+            fields_set = self.model_fields_set
+            if "conversation_memory_enabled" not in fields_set:
+                object.__setattr__(self, "conversation_memory_enabled", True)
+            if "memory_tools_enabled" not in fields_set:
+                object.__setattr__(self, "memory_tools_enabled", True)
+            if "memory_curation_enabled" not in fields_set and self.memory_tools_enabled:
+                object.__setattr__(self, "memory_curation_enabled", True)
+            if "memory_extraction_enabled" not in fields_set and self.memory_tools_enabled:
+                object.__setattr__(self, "memory_extraction_enabled", True)
         if not self.model_name.strip():
             raise ValueError("model_name must not be empty")
         if not self.embedding_model.strip():

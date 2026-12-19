@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -18,7 +19,10 @@ from orbi.logging_config import log_context, log_event
 from orbi.modules.mod03_tasks import (
     TERMINAL_TASK_STATUSES,
     ClaimedTaskWork,
+    InvalidTaskStateTransitionError,
+    StaleWorkerClaimError,
     TaskManager,
+    TaskNotFoundError,
     TaskRecord,
     TaskStatePort,
     TaskStatus,
@@ -47,11 +51,192 @@ from orbi.modules.mod04_runtime.models import (
 from orbi.modules.mod04_runtime.prompts import LoadedPrompt, PromptLoader
 from orbi.modules.mod06_agent_registry import AgentDefinition, AgentRegistry
 from orbi.modules.mod07_tool_registry import ToolRegistry
-from orbi.modules.mod08_gateway import ToolExecutionGateway
+from orbi.modules.mod08_gateway import StaleClaimEpochFencedError, ToolExecutionGateway
 from orbi.modules.mod09_authz import ToolDiscoveryService
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 
 _LOGGER = logging.getLogger("orbi.mod04_runtime")
+
+
+class _ActiveLeaseHeartbeat:
+    """Fenced background lease renewer for a single active MOD-04 task turn.
+
+    Renews ``TaskManager.heartbeat_lease`` on a bounded interval while the turn is
+    executing. Stops immediately on turn exit, cancellation, or claim loss, and
+    exposes ``assert_lease_alive()`` so the turn halts before any further LLM call,
+    tool dispatch, suspension, or commit after losing its lease.
+    """
+
+    def __init__(
+        self,
+        *,
+        task_manager: TaskManager,
+        task_id: UUID,
+        worker_id: str,
+        claim_epoch: int,
+        lease_ttl_seconds: float,
+        heartbeat_interval_seconds: float | None = None,
+        correlation_id: UUID | None = None,
+        trace_id: UUID | None = None,
+    ) -> None:
+        self._task_manager = task_manager
+        self._task_id = task_id
+        self._worker_id = worker_id
+        self._claim_epoch = int(claim_epoch)
+        self._lease_ttl_seconds = max(0.1, float(lease_ttl_seconds))
+        default_interval = max(0.05, min(self._lease_ttl_seconds / 3.0, 10.0))
+        self._interval = (
+            max(0.02, float(heartbeat_interval_seconds))
+            if heartbeat_interval_seconds is not None
+            else default_interval
+        )
+        self._correlation_id = correlation_id
+        self._trace_id = trace_id
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._lease_lost_event = threading.Event()
+        self._loss_error: StaleWorkerClaimError | None = None
+        self._renewals = 0
+        self._last_known_deadline = time.monotonic() + self._lease_ttl_seconds
+        self._thread: threading.Thread | None = None
+
+    @property
+    def renewals(self) -> int:
+        """Number of successful lease renewals performed during this turn."""
+        with self._lock:
+            return self._renewals
+
+    @property
+    def lease_lost(self) -> bool:
+        """Return ``True`` once heartbeat detects loss of claim ownership."""
+        return self._lease_lost_event.is_set()
+
+    def start(self) -> None:
+        """Start the daemon heartbeat renewal thread."""
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"orbi-lease-hb-{str(self._task_id)[:8]}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Signal the heartbeat thread to stop and wait briefly for clean exit."""
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=max(1.0, min(self._interval * 2.0 + 0.5, 5.0)))
+
+    def assert_lease_alive(self) -> None:
+        """Raise ``StaleWorkerClaimError`` immediately if this worker lost its lease."""
+        if not self._lease_lost_event.is_set():
+            now = time.monotonic()
+            with self._lock:
+                past_deadline = now >= self._last_known_deadline
+            if past_deadline:
+                self._mark_lost(
+                    StaleWorkerClaimError(
+                        f"Worker {self._worker_id!r} (epoch={self._claim_epoch}) lease deadline "
+                        f"elapsed without renewal for task {self._task_id}"
+                    )
+                )
+        if not self._lease_lost_event.is_set():
+            return
+        with self._lock:
+            err = self._loss_error
+        raise err or StaleWorkerClaimError(
+            f"Worker {self._worker_id!r} (epoch={self._claim_epoch}) lost lease for task {self._task_id}"
+        )
+
+    def _mark_lost(self, exc: StaleWorkerClaimError) -> None:
+        with self._lock:
+            if self._loss_error is None:
+                self._loss_error = exc
+        self._lease_lost_event.set()
+        self._stop_event.set()
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "agent.lease.lost",
+            f"Active-turn lease heartbeat lost claim ownership ({type(exc).__name__})",
+            module="MOD-04",
+            task_id=self._task_id,
+            trace_id=self._trace_id,
+            correlation_id=self._correlation_id,
+            metadata={
+                "worker_id": self._worker_id,
+                "claim_epoch": self._claim_epoch,
+                "renewals": self.renewals,
+            },
+        )
+
+    def _run(self) -> None:
+        wait_seconds = self._interval
+        while not self._stop_event.wait(timeout=wait_seconds):
+            if self._stop_event.is_set():
+                break
+            call_started = time.monotonic()
+            try:
+                updated = self._task_manager.heartbeat_lease(
+                    self._task_id,
+                    worker_id=self._worker_id,
+                    claim_epoch=self._claim_epoch,
+                    lease_ttl_seconds=self._lease_ttl_seconds,
+                )
+            except StaleWorkerClaimError as exc:
+                self._mark_lost(exc)
+                return
+            except (TaskNotFoundError, InvalidTaskStateTransitionError) as exc:
+                self._mark_lost(StaleWorkerClaimError(str(exc)))
+                return
+            except Exception as exc:
+                now = time.monotonic()
+                with self._lock:
+                    remaining = self._last_known_deadline - now
+                if remaining <= 0.0:
+                    self._mark_lost(
+                        StaleWorkerClaimError(
+                            f"Lease heartbeat failed past lease deadline for task {self._task_id}: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                    )
+                    return
+                wait_seconds = min(self._interval, max(0.05, remaining / 2.0))
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "agent.lease.heartbeat_transient_error",
+                    f"Transient lease heartbeat error ({type(exc).__name__}); will retry before expiry",
+                    module="MOD-04",
+                    task_id=self._task_id,
+                    trace_id=self._trace_id,
+                    correlation_id=self._correlation_id,
+                    metadata={
+                        "worker_id": self._worker_id,
+                        "claim_epoch": self._claim_epoch,
+                        "error_type": type(exc).__name__,
+                        "retry_in_seconds": round(wait_seconds, 3),
+                    },
+                )
+                continue
+
+            with self._lock:
+                self._renewals += 1
+                self._last_known_deadline = call_started + self._lease_ttl_seconds
+            wait_seconds = self._interval
+            if updated.cancellation_requested or updated.status in TERMINAL_TASK_STATUSES:
+                self._stop_event.set()
+                return
+
+    def __enter__(self) -> _ActiveLeaseHeartbeat:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
 
 
 def _extract_usage(state: Mapping[str, Any], elapsed_seconds: float) -> BudgetUsage:
@@ -178,14 +363,32 @@ class AgentRuntime:
             return None
         return self.run_claimed_task(
             claimed,
+            lease_ttl_seconds=lease_ttl_seconds,
             budget_override=budget_override,
             correlation_id=correlation_id,
         )
+
+    def _resolve_effective_lease_ttl(
+        self,
+        claimed: ClaimedTaskWork,
+        lease_ttl_seconds: float | None,
+    ) -> float:
+        """Determine the lease TTL to use for active-turn heartbeats without inflating short leases."""
+        if lease_ttl_seconds is not None:
+            return max(0.1, float(lease_ttl_seconds))
+        task = claimed.task
+        if task.lease_expires_at is not None and task.updated_at is not None:
+            inferred = (task.lease_expires_at - task.updated_at).total_seconds()
+            if inferred > 0.05:
+                return min(float(inferred), float(self._settings.worker_lease_ttl_seconds))
+        return float(self._settings.worker_lease_ttl_seconds)
 
     def run_claimed_task(
         self,
         claimed: ClaimedTaskWork,
         *,
+        lease_ttl_seconds: float | None = None,
+        heartbeat_interval_seconds: float | None = None,
         budget_override: TaskBudget | None = None,
         correlation_id: UUID | None = None,
         before_commit_hook: Callable[[], None] | None = None,
@@ -195,6 +398,7 @@ class AgentRuntime:
         corr_id = correlation_id or uuid4()
         task = claimed.task
         wall_started = time.monotonic()
+        effective_lease_ttl = self._resolve_effective_lease_ttl(claimed, lease_ttl_seconds)
         with log_context(
             correlation_id=corr_id,
             task_id=task.task_id,
@@ -204,6 +408,7 @@ class AgentRuntime:
                 "agent_id": task.agent_id,
                 "worker_id": claimed.worker_id,
                 "claim_epoch": claimed.claim_epoch,
+                "lease_ttl_seconds": effective_lease_ttl,
                 "is_recovery": claimed.is_recovery,
                 "is_resume": claimed.is_resume,
                 "prompt_version": self._core_prompt.version,
@@ -226,6 +431,8 @@ class AgentRuntime:
                 outcome = self._run_claimed_task_core(
                     claimed=claimed,
                     corr_id=corr_id,
+                    lease_ttl_seconds=effective_lease_ttl,
+                    heartbeat_interval_seconds=heartbeat_interval_seconds,
                     budget_override=budget_override,
                     before_commit_hook=before_commit_hook,
                 )
@@ -234,6 +441,38 @@ class AgentRuntime:
                     trace_id=task.trace_id,
                     correlation_id=corr_id,
                 )
+            except (StaleWorkerClaimError, StaleClaimEpochFencedError) as exc:
+                self._audit_service.record_event(
+                    correlation_id=corr_id,
+                    tenant_id=task.tenant_id,
+                    task_id=task.task_id,
+                    event_type="agent.turn.lease_lost",
+                    actor=claimed.worker_id,
+                    outcome=AuditOutcome.FAILURE,
+                    details={
+                        "worker_id": claimed.worker_id,
+                        "claim_epoch": claimed.claim_epoch,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "agent.turn.lease_lost",
+                    f"Aborted MOD-04 turn cleanly after losing worker claim ({type(exc).__name__})",
+                    module="MOD-04",
+                    task_id=task.task_id,
+                    trace_id=task.trace_id,
+                    correlation_id=corr_id,
+                    duration_ms=(time.monotonic() - wall_started) * 1000.0,
+                    metadata={
+                        "agent_id": task.agent_id,
+                        "worker_id": claimed.worker_id,
+                        "claim_epoch": claimed.claim_epoch,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                raise
             except BaseException as exc:
                 log_event(
                     _LOGGER,
@@ -302,6 +541,8 @@ class AgentRuntime:
         *,
         claimed: ClaimedTaskWork,
         corr_id: UUID,
+        lease_ttl_seconds: float,
+        heartbeat_interval_seconds: float | None = None,
         budget_override: TaskBudget | None = None,
         before_commit_hook: Callable[[], None] | None = None,
     ) -> TurnOutcome:
@@ -343,6 +584,17 @@ class AgentRuntime:
             chan_vals = latest_tuple.checkpoint.get("channel_values") or {}
             prior_elapsed = float(chan_vals.get("elapsed_execution_seconds") or 0.0)
 
+        heartbeat = _ActiveLeaseHeartbeat(
+            task_manager=self._task_manager,
+            task_id=task.task_id,
+            worker_id=claimed.worker_id,
+            claim_epoch=claimed.claim_epoch,
+            lease_ttl_seconds=lease_ttl_seconds,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+            correlation_id=corr_id,
+            trace_id=task.trace_id,
+        )
+
         base_configurable: dict[str, Any] = {
             "thread_id": task.thread_id,
             "worker_id": claimed.worker_id,
@@ -360,91 +612,104 @@ class AgentRuntime:
             "user_preferred_model_id": task.input_payload.get("user_preferred_model_id"),
             "turn_started_at": turn_started_at,
             "prior_elapsed_seconds": prior_elapsed,
+            "lease_guard": heartbeat.assert_lease_alive,
         }
 
         resumed_from_ckpt = False
-        if claimed.is_resume:
-            verified_ckpt_id = task.current_checkpoint_id
-            if not verified_ckpt_id or not self._checkpointer.verify_checkpoint(
-                task.thread_id, verified_ckpt_id, require_interrupt=True
-            ):
-                failed = self._task_manager.fail_task_turn(
-                    task_id=task.task_id,
-                    worker_id=claimed.worker_id,
-                    claim_epoch=claimed.claim_epoch,
-                    error_code="TASK_NOT_RESUMABLE",
-                    error_message=(
-                        f"Verified __interrupt__ checkpoint missing for thread {task.thread_id}"
-                    ),
-                    correlation_id=corr_id,
+        with heartbeat:
+            if claimed.is_resume:
+                verified_ckpt_id = task.current_checkpoint_id
+                if not verified_ckpt_id or not self._checkpointer.verify_checkpoint(
+                    task.thread_id, verified_ckpt_id, require_interrupt=True
+                ):
+                    heartbeat.stop()
+                    failed = self._task_manager.fail_task_turn(
+                        task_id=task.task_id,
+                        worker_id=claimed.worker_id,
+                        claim_epoch=claimed.claim_epoch,
+                        error_code="TASK_NOT_RESUMABLE",
+                        error_message=(
+                            f"Verified __interrupt__ checkpoint missing for thread {task.thread_id}"
+                        ),
+                        correlation_id=corr_id,
+                    )
+                    return TurnOutcome(
+                        task_id=task.task_id,
+                        execution_id=task.execution_id,
+                        worker_id=claimed.worker_id,
+                        claim_epoch=claimed.claim_epoch,
+                        status=failed.status,
+                        error_code="TASK_NOT_RESUMABLE",
+                        error_message=failed.error_message,
+                    )
+                resumed_from_ckpt = True
+                if (
+                    claimed.is_recovery
+                    and latest_checkpoint_id is not None
+                    and latest_checkpoint_id != verified_ckpt_id
+                ):
+                    # Resumed turn already moved past interrupt() before worker crashed: resume from latest.
+                    output = self._graph.invoke(None, config={"configurable": base_configurable})
+                else:
+                    resume_cfg: RunnableConfig = {
+                        "configurable": {
+                            **base_configurable,
+                            "checkpoint_ns": "",
+                            "checkpoint_id": verified_ckpt_id,
+                        }
+                    }
+                    output = self._graph.invoke(
+                        Command(resume=dict(claimed.interaction_response or {})),
+                        config=resume_cfg,
+                    )
+            elif claimed.is_recovery and latest_tuple is not None:
+                interrupt_ckpt = self._checkpointer.get_latest_interrupt_checkpoint_id(
+                    task.thread_id
                 )
-                return TurnOutcome(
-                    task_id=task.task_id,
-                    execution_id=task.execution_id,
-                    worker_id=claimed.worker_id,
-                    claim_epoch=claimed.claim_epoch,
-                    status=failed.status,
-                    error_code="TASK_NOT_RESUMABLE",
-                    error_message=failed.error_message,
-                )
-            resumed_from_ckpt = True
-            if (
-                claimed.is_recovery
-                and latest_checkpoint_id is not None
-                and latest_checkpoint_id != verified_ckpt_id
-            ):
-                # Resumed turn already moved past interrupt() before worker crashed: resume from latest.
+                if (
+                    task.status == TaskStatus.SUSPENDING_FOR_USER
+                    and task.active_interaction_id is not None
+                    and interrupt_ckpt is not None
+                    and self._checkpointer.verify_checkpoint(
+                        task.thread_id, interrupt_ckpt, require_interrupt=True
+                    )
+                ):
+                    heartbeat.assert_lease_alive()
+                    heartbeat.stop()
+                    waiting_task = self._task_manager.commit_suspension_waiting(
+                        task_id=task.task_id,
+                        interaction_id=task.active_interaction_id,
+                        worker_id=claimed.worker_id,
+                        claim_epoch=claimed.claim_epoch,
+                        checkpoint_id=interrupt_ckpt,
+                        correlation_id=corr_id,
+                    )
+                    return TurnOutcome(
+                        task_id=task.task_id,
+                        execution_id=task.execution_id,
+                        worker_id=claimed.worker_id,
+                        claim_epoch=claimed.claim_epoch,
+                        status=waiting_task.status,
+                        checkpoint_id=interrupt_ckpt,
+                        interaction_id=task.active_interaction_id,
+                        usage=BudgetUsage(elapsed_seconds=prior_elapsed),
+                    )
                 output = self._graph.invoke(None, config={"configurable": base_configurable})
             else:
-                resume_cfg: RunnableConfig = {
-                    "configurable": {
-                        **base_configurable,
-                        "checkpoint_ns": "",
-                        "checkpoint_id": verified_ckpt_id,
-                    }
-                }
+                initial_state = self._build_initial_state(agent=agent, task=task, budget=budget)
                 output = self._graph.invoke(
-                    Command(resume=dict(claimed.interaction_response or {})),
-                    config=resume_cfg,
+                    initial_state, config={"configurable": base_configurable}
                 )
-        elif claimed.is_recovery and latest_tuple is not None:
-            interrupt_ckpt = self._checkpointer.get_latest_interrupt_checkpoint_id(task.thread_id)
-            if (
-                task.status == TaskStatus.SUSPENDING_FOR_USER
-                and task.active_interaction_id is not None
-                and interrupt_ckpt is not None
-                and self._checkpointer.verify_checkpoint(
-                    task.thread_id, interrupt_ckpt, require_interrupt=True
-                )
-            ):
-                waiting_task = self._task_manager.commit_suspension_waiting(
-                    task_id=task.task_id,
-                    interaction_id=task.active_interaction_id,
-                    worker_id=claimed.worker_id,
-                    claim_epoch=claimed.claim_epoch,
-                    checkpoint_id=interrupt_ckpt,
-                    correlation_id=corr_id,
-                )
-                return TurnOutcome(
-                    task_id=task.task_id,
-                    execution_id=task.execution_id,
-                    worker_id=claimed.worker_id,
-                    claim_epoch=claimed.claim_epoch,
-                    status=waiting_task.status,
-                    checkpoint_id=interrupt_ckpt,
-                    interaction_id=task.active_interaction_id,
-                    usage=BudgetUsage(elapsed_seconds=prior_elapsed),
-                )
-            output = self._graph.invoke(None, config={"configurable": base_configurable})
-        else:
-            initial_state = self._build_initial_state(agent=agent, task=task, budget=budget)
-            output = self._graph.invoke(initial_state, config={"configurable": base_configurable})
 
-        elapsed_total = prior_elapsed + max(0.0, self._clock() - turn_started_at)
-        usage = _extract_usage(output, elapsed_total)
+            heartbeat.assert_lease_alive()
+            elapsed_total = prior_elapsed + max(0.0, self._clock() - turn_started_at)
+            usage = _extract_usage(output, elapsed_total)
 
-        if before_commit_hook is not None:
-            before_commit_hook()
+            if before_commit_hook is not None:
+                before_commit_hook()
+
+            heartbeat.assert_lease_alive()
+            heartbeat.stop()
 
         return self._finalize_turn(
             claimed=claimed,

@@ -20,6 +20,7 @@ from orbi.modules.mod03_tasks import (
     ApprovalSpec,
     InteractionType,
     PresentationKind,
+    StaleWorkerClaimError,
     TaskManager,
     TaskStatePort,
     TaskStatus,
@@ -393,6 +394,40 @@ def build_agent_state_graph(
     clarification_ttl_secs = max(1, int(default_clarification_ttl_seconds))
     max_interactions = max(1, int(max_user_interactions_per_task))
 
+    def _check_lease_alive(cfg: Mapping[str, Any]) -> None:
+        """Fail fast if the active-turn heartbeat detected lease/claim loss."""
+        guard = cfg.get("lease_guard")
+        if callable(guard):
+            guard()
+
+    def _assert_snapshot_claim_ownership(
+        snapshot: Any,
+        *,
+        task_id: UUID,
+        cfg: Mapping[str, Any],
+    ) -> None:
+        """Fence against a deposed worker even between background heartbeat ticks."""
+        if snapshot is None:
+            return
+        worker_id_cfg = str(cfg.get("worker_id") or "")
+        claim_epoch_cfg = cfg.get("claim_epoch")
+        if claim_epoch_cfg is None:
+            return
+        if snapshot.cancellation_requested or snapshot.status in (
+            TaskStatus.CANCELLED,
+            TaskStatus.CANCELLED_AFTER_EXTERNAL_COMMIT,
+        ):
+            return
+        if (
+            snapshot.claim_epoch != int(claim_epoch_cfg)
+            or snapshot.claimed_by_worker_id != worker_id_cfg
+        ):
+            raise StaleWorkerClaimError(
+                f"Worker {worker_id_cfg!r} (epoch={claim_epoch_cfg}) lost claim ownership of task "
+                f"{task_id} (current status={snapshot.status.value}, "
+                f"worker={snapshot.claimed_by_worker_id!r}, epoch={snapshot.claim_epoch})"
+            )
+
     def _compute_elapsed(state: AgentRuntimeState, cfg: Mapping[str, Any]) -> float:
         prior = max(
             float(state.get("prior_elapsed_seconds") or 0.0),
@@ -497,7 +532,9 @@ def build_agent_state_graph(
         steps_executed = list(state.get("steps_executed") or [])
         steps_executed.append("reason")
 
+        _check_lease_alive(cfg)
         snapshot = task_state.get_task_snapshot(task_id)
+        _assert_snapshot_claim_ownership(snapshot, task_id=task_id, cfg=cfg)
         if (
             snapshot is None
             or snapshot.cancellation_requested
@@ -712,6 +749,7 @@ def build_agent_state_graph(
                 "turn_history_start_index": int(state.get("turn_history_start_index") or 1),
             },
         )
+        _check_lease_alive(cfg)
         try:
             response = active_adapter.generate(request)
         except ModelAdapterError as exc:
@@ -724,6 +762,7 @@ def build_agent_state_graph(
                 "next_route": "stop",
                 "steps_executed": steps_executed,
             }
+        _check_lease_alive(cfg)
 
         new_steps = steps_used + 1
         new_prompt = prompt_used + response.usage.prompt_tokens
@@ -1098,6 +1137,7 @@ def build_agent_state_graph(
         prompt_payload = dict(clarif.get("prompt") or {"question": "Clarification needed"})
         expires_at = datetime.now(timezone.utc) + timedelta(seconds=clarification_ttl_secs)
 
+        _check_lease_alive(cfg)
         task_manager.prepare_suspension(
             task_id=task_id,
             worker_id=worker_id,
@@ -1111,6 +1151,7 @@ def build_agent_state_graph(
         )
 
         resume_payload = interrupt(prompt_payload)
+        _check_lease_alive(cfg)
         steps_executed = list(state.get("steps_executed") or [])
         steps_executed.append("clarification_interrupt")
         messages_out = list(state.get("messages") or [])
@@ -1188,6 +1229,7 @@ def build_agent_state_graph(
             "logical_step_id": logical_step_id,
             "arguments": arguments,
         }
+        _check_lease_alive(cfg)
         prep = task_manager.prepare_suspension(
             task_id=task_id,
             worker_id=worker_id,
@@ -1208,6 +1250,7 @@ def build_agent_state_graph(
         )
 
         resume_payload = interrupt(prompt_payload)
+        _check_lease_alive(cfg)
         steps_executed = list(state.get("steps_executed") or [])
         steps_executed.append("approval_interrupt")
 
@@ -1272,7 +1315,9 @@ def build_agent_state_graph(
         steps_executed = list(state.get("steps_executed") or [])
         steps_executed.append("execute_tool")
 
+        _check_lease_alive(cfg)
         snapshot = task_state.get_task_snapshot(task_id)
+        _assert_snapshot_claim_ownership(snapshot, task_id=task_id, cfg=cfg)
         if (
             snapshot is None
             or snapshot.cancellation_requested
@@ -1788,6 +1833,7 @@ def build_agent_state_graph(
         elapsed = _compute_elapsed(state, cfg)
         steps_executed = list(state.get("steps_executed") or [])
         steps_executed.append("verify_step")
+        _check_lease_alive(cfg)
 
         pending_verif = dict(state.get("pending_step_verification") or {})
         call_id = str(pending_verif["call_id"])
@@ -1945,6 +1991,7 @@ def build_agent_state_graph(
                 delays = spec.retry_delays_ms or (0,)
 
                 for attempt_idx, delay_ms in enumerate(delays, start=1):
+                    _check_lease_alive(cfg)
                     if attempt_idx > 1 and delay_ms > 0:
                         usage_check = gateway.get_task_verification_probe_usage(
                             task_id,
@@ -2298,6 +2345,7 @@ def build_agent_state_graph(
         steps_used = int(state.get("steps_used") or 0)
         steps_executed = list(state.get("steps_executed") or [])
         steps_executed.append("verify_goal")
+        _check_lease_alive(cfg)
 
         step_verifications = [dict(item) for item in (state.get("step_verifications") or [])]
         if not step_verifications:

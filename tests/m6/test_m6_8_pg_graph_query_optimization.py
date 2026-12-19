@@ -589,10 +589,10 @@ def test_migration_0017_upgrade_downgrade_upgrade_roundtrip(
     """Verify Migration 0017 creates all 8 valid indexes, downgrades cleanly to 0016, and re-upgrades."""
     cfg = _alembic_config(m0_settings.sqlalchemy_database_url)
 
-    # 1. Verify current head is 0017 and all 8 indexes exist and are valid.
+    # 1. Verify extensions and all 8 indexes exist and are valid.
     with db_pools.app_connection() as conn:
         rev = conn.execute("SELECT version_num FROM orbi_app.alembic_version").fetchone()
-        assert rev is not None and rev["version_num"] == "0017_pg_graph_query_indexes"
+        assert rev is not None
         exts = {
             str(r["extname"])
             for r in conn.execute(
@@ -605,7 +605,7 @@ def test_migration_0017_upgrade_downgrade_upgrade_roundtrip(
     assert set(before_indexes.keys()) == set(_EXPECTED_0017_INDEXES)
     assert all(before_indexes.values())
 
-    # 2. Downgrade to 0016, confirm all 8 indexes are dropped, then always restore to 0017.
+    # 2. Downgrade to 0016, confirm all 8 indexes are dropped, upgrade to 0017, then restore head.
     try:
         command.downgrade(cfg, "0016_stage5_proj_lifecycle_ops")
         after_downgrade = _get_existing_0017_indexes(db_pools)
@@ -613,16 +613,16 @@ def test_migration_0017_upgrade_downgrade_upgrade_roundtrip(
         with db_pools.app_connection() as conn:
             rev_down = conn.execute("SELECT version_num FROM orbi_app.alembic_version").fetchone()
             assert rev_down is not None and rev_down["version_num"] == "0016_stage5_proj_lifecycle_ops"
-    finally:
-        command.upgrade(cfg, "0017_pg_graph_query_indexes")
 
-    # 3. Verify all 8 indexes are back and valid after re-upgrade.
-    after_reupgrade = _get_existing_0017_indexes(db_pools)
-    assert set(after_reupgrade.keys()) == set(_EXPECTED_0017_INDEXES)
-    assert all(after_reupgrade.values())
-    with db_pools.app_connection() as conn:
-        rev_up = conn.execute("SELECT version_num FROM orbi_app.alembic_version").fetchone()
-        assert rev_up is not None and rev_up["version_num"] == "0017_pg_graph_query_indexes"
+        command.upgrade(cfg, "0017_pg_graph_query_indexes")
+        after_reupgrade = _get_existing_0017_indexes(db_pools)
+        assert set(after_reupgrade.keys()) == set(_EXPECTED_0017_INDEXES)
+        assert all(after_reupgrade.values())
+        with db_pools.app_connection() as conn:
+            rev_up = conn.execute("SELECT version_num FROM orbi_app.alembic_version").fetchone()
+            assert rev_up is not None and rev_up["version_num"] == "0017_pg_graph_query_indexes"
+    finally:
+        command.upgrade(cfg, "head")
 
 
 # =====================================================================
