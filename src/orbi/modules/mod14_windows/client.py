@@ -424,6 +424,49 @@ class WindowsCompanionClient:
             payload=payload,
         )
 
+    def inspect_visual_target(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        target_description: str,
+        hwnd: int | None = None,
+        min_confidence: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"target_description": str(target_description)}
+        if hwnd is not None:
+            payload["hwnd"] = int(hwnd)
+        if min_confidence is not None:
+            payload["min_confidence"] = float(min_confidence)
+        return self._request(
+            method="POST",
+            path="/v1/vision/inspect",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def click_visual_target(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        hwnd: int,
+        snapshot_id: str,
+        target_id: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/vision/click",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={
+                "hwnd": int(hwnd),
+                "snapshot_id": str(snapshot_id),
+                "target_id": str(target_id),
+            },
+        )
+
     def engage_kill_switch(
         self,
         *,

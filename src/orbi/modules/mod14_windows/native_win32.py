@@ -20,7 +20,10 @@ from orbi.modules.mod14_windows.security import (
 )
 
 _WM_CLOSE = 0x0010
+_SW_SHOW = 5
 _SW_RESTORE = 9
+_VK_MENU = 0x12
+_KEYEVENTF_KEYUP = 0x0002
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
@@ -352,14 +355,42 @@ class NativeWindowsController:
         user_id: UUID,
         hwnd: int,
     ) -> dict[str, Any]:
-        """Restore and bring an authorized window to the foreground."""
+        """Restore and reliably bring an authorized window to the foreground on Windows 10/11."""
         info = self.resolve_authorized_window(tenant_id=tenant_id, user_id=user_id, hwnd=hwnd)
         user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
         if user32.IsIconic(info.hwnd):
             user32.ShowWindow(info.hwnd, _SW_RESTORE)
-        user32.BringWindowToTop(info.hwnd)
-        user32.SetForegroundWindow(info.hwnd)
-        time.sleep(0.08)
+        fg_hwnd = int(user32.GetForegroundWindow())
+        fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
+        target_tid = int(user32.GetWindowThreadProcessId(info.hwnd, None))
+        cur_tid = int(kernel32.GetCurrentThreadId())
+
+        attached_fg = False
+        attached_target = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            if target_tid and target_tid != cur_tid:
+                attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+            user32.ShowWindow(info.hwnd, _SW_SHOW)
+            user32.BringWindowToTop(info.hwnd)
+            user32.SetForegroundWindow(info.hwnd)
+        finally:
+            if attached_target:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+        time.sleep(0.06)
+        if int(user32.GetForegroundWindow()) != info.hwnd:
+            # Windows foreground-lock fallback: a momentary Alt key tap permits SetForegroundWindow.
+            user32.keybd_event(_VK_MENU, 0, 0, 0)
+            user32.keybd_event(_VK_MENU, 0, _KEYEVENTF_KEYUP, 0)
+            user32.BringWindowToTop(info.hwnd)
+            user32.SetForegroundWindow(info.hwnd)
+            time.sleep(0.08)
+
         updated = _read_window_info(info.hwnd) or info
         return {
             "tier": "NATIVE",

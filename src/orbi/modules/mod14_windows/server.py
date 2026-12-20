@@ -31,6 +31,13 @@ from orbi.modules.mod14_windows.security import (
     validate_loopback_bind_host,
 )
 from orbi.modules.mod14_windows.uia_engine import WindowsUIAEngine
+from orbi.modules.mod14_windows.vision_engine import (
+    DEFAULT_VISION_MIN_CONFIDENCE,
+    DEFAULT_VISION_SNAPSHOT_TTL_SECONDS,
+    VisionPerceptionBackend,
+    WindowsVisionEngine,
+    build_vision_backend,
+)
 
 _LOGGER = logging.getLogger("orbi.mod14_windows")
 
@@ -90,8 +97,22 @@ class _KillSwitchReq(BaseModel):
     reason: str = Field(default="Emergency kill-switch engaged", min_length=1, max_length=300)
 
 
+class _InspectVisualTargetReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_description: str = Field(..., min_length=1, max_length=200)
+    hwnd: int | None = Field(default=None, ge=1)
+    min_confidence: float | None = Field(default=None, ge=0.5, le=0.99)
+
+
+class _ClickVisualTargetReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    hwnd: int = Field(..., ge=1)
+    snapshot_id: str = Field(..., min_length=1, max_length=64)
+    target_id: str = Field(..., min_length=1, max_length=64)
+
+
 class WindowsCompanionService:
-    """Container holding MOD-14 policy, kill-switch, native controller, and UIA engine."""
+    """Container holding MOD-14 policy, kill-switch, native controller, UIA engine, and Vision engine."""
 
     def __init__(
         self,
@@ -99,6 +120,10 @@ class WindowsCompanionService:
         secret: str | bytes,
         policy: CompanionPolicy,
         action_timeout_seconds: float = 10.0,
+        vision_backend: VisionPerceptionBackend | None = None,
+        vision_min_confidence: float = DEFAULT_VISION_MIN_CONFIDENCE,
+        vision_snapshot_ttl_seconds: float = DEFAULT_VISION_SNAPSHOT_TTL_SECONDS,
+        vision_retention_dir: str | None = None,
     ) -> None:
         validate_companion_secret(secret)
         self.authenticator = CompanionRequestAuthenticator(secret)
@@ -110,9 +135,19 @@ class WindowsCompanionService:
             kill_switch=self.kill_switch,
             action_timeout_seconds=action_timeout_seconds,
         )
+        self.vision = WindowsVisionEngine(
+            native=self.native,
+            kill_switch=self.kill_switch,
+            backend=vision_backend,
+            min_confidence=vision_min_confidence,
+            snapshot_ttl_seconds=vision_snapshot_ttl_seconds,
+            provider_timeout_seconds=action_timeout_seconds,
+            screenshot_retention_dir=vision_retention_dir,
+        )
         self.action_timeout_seconds = max(1.0, float(action_timeout_seconds))
 
     def close(self) -> None:
+        self.vision.close()
         self.uia.close()
 
 
@@ -314,14 +349,18 @@ def create_companion_app(service: WindowsCompanionService) -> FastAPI:
     @app.get("/v1/status")
     async def status(request: Request) -> dict[str, Any]:
         await _authenticate(request)
+        tiers = ["NATIVE", "UIA"]
+        if service.vision.is_enabled:
+            tiers.append("VISION")
         return {
             "status": "ok",
             "service": "orbi-companion",
-            "tiers_enabled": ["NATIVE", "UIA"],
+            "tiers_enabled": tiers,
             "kill_switch": service.kill_switch.snapshot(),
             "allowed_apps": list(service.policy.allowed_app_names),
             "allowed_folder_count": len(service.policy.allowed_folders),
             "owned_window_count": service.native.owned_window_count(),
+            "vision": service.vision.status_summary(),
         }
 
     @app.post("/v1/windows/list")
@@ -501,6 +540,36 @@ def create_companion_app(service: WindowsCompanionService) -> FastAPI:
             ),
         )
 
+    @app.post("/v1/vision/inspect")
+    async def inspect_visual_target(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "inspect_visual_target",
+            _InspectVisualTargetReq,
+            lambda c, p: service.vision.inspect_visual_target(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                target_description=p.target_description,
+                hwnd=p.hwnd,
+                min_confidence=p.min_confidence,
+            ),
+        )
+
+    @app.post("/v1/vision/click")
+    async def click_visual_target(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "click_visual_target",
+            _ClickVisualTargetReq,
+            lambda c, p: service.vision.click_visual_target(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                hwnd=p.hwnd,
+                snapshot_id=p.snapshot_id,
+                target_id=p.target_id,
+            ),
+        )
+
     @app.post("/v1/kill-switch")
     async def engage_kill_switch(request: Request) -> JSONResponse:
         return await _execute_action(
@@ -528,6 +597,14 @@ def run_companion_server(
     allowed_folders: str | None = None,
     action_timeout_seconds: float = 10.0,
     allow_python_test_harness_scripts: bool = False,
+    vision_provider: str = "disabled",
+    vision_model: str | None = None,
+    vision_base_url: str | None = None,
+    vision_api_key: str | None = None,
+    vision_allow_external: bool = False,
+    vision_min_confidence: float = DEFAULT_VISION_MIN_CONFIDENCE,
+    vision_snapshot_ttl_seconds: float = DEFAULT_VISION_SNAPSHOT_TTL_SECONDS,
+    vision_retention_dir: str | None = None,
 ) -> None:
     """Validate localhost bind and launch the standalone uvicorn companion server."""
     import uvicorn
@@ -539,10 +616,21 @@ def run_companion_server(
         allowed_folders=allowed_folders,
         allow_python_test_harness_scripts=allow_python_test_harness_scripts,
     )
+    vision_backend = build_vision_backend(
+        provider=vision_provider,
+        model=vision_model,
+        base_url=vision_base_url,
+        api_key=vision_api_key,
+        allow_external=vision_allow_external,
+    )
     service = WindowsCompanionService(
         secret=secret,
         policy=policy,
         action_timeout_seconds=action_timeout_seconds,
+        vision_backend=vision_backend,
+        vision_min_confidence=vision_min_confidence,
+        vision_snapshot_ttl_seconds=vision_snapshot_ttl_seconds,
+        vision_retention_dir=vision_retention_dir,
     )
     app = create_companion_app(service)
     uvicorn.run(app, host=bind_host, port=int(port), log_level="warning")
@@ -584,7 +672,46 @@ def main(argv: list[str] | None = None) -> int:
         "--action-timeout",
         type=float,
         default=float(os.environ.get("ORBI_WINDOWS_ACTION_TIMEOUT_SECONDS", "10.0")),
-        help="Per-action UIA timeout in seconds (default: 10.0).",
+        help="Per-action UIA/Vision timeout in seconds (default: 10.0).",
+    )
+    parser.add_argument(
+        "--vision-provider",
+        default=os.environ.get("ORBI_WINDOWS_VISION_PROVIDER", "disabled"),
+        help="Tier-3 vision backend ('disabled', 'ollama', 'openai_compatible', 'google_genai', 'local_color_region').",
+    )
+    parser.add_argument(
+        "--vision-model",
+        default=os.environ.get("ORBI_WINDOWS_VISION_MODEL"),
+        help="Model name for the configured Tier-3 vision provider.",
+    )
+    parser.add_argument(
+        "--vision-base-url",
+        default=os.environ.get("ORBI_WINDOWS_VISION_BASE_URL"),
+        help="Base URL for Ollama or OpenAI-compatible vision provider.",
+    )
+    parser.add_argument(
+        "--vision-min-confidence",
+        type=float,
+        default=float(os.environ.get("ORBI_WINDOWS_VISION_MIN_CONFIDENCE", "0.85")),
+        help="Minimum confidence floor for Vision clicks (default: 0.85).",
+    )
+    parser.add_argument(
+        "--vision-snapshot-ttl",
+        type=float,
+        default=float(os.environ.get("ORBI_WINDOWS_VISION_SNAPSHOT_TTL_SECONDS", "30.0")),
+        help="Maximum screenshot freshness lifetime in seconds (default: 30.0).",
+    )
+    parser.add_argument(
+        "--vision-retention-dir",
+        default=os.environ.get("ORBI_WINDOWS_VISION_RETENTION_DIR"),
+        help="Optional bounded directory for temporary vision screenshots (default: memory-only).",
+    )
+    parser.add_argument(
+        "--vision-allow-external",
+        action="store_true",
+        default=os.environ.get("ORBI_WINDOWS_VISION_ALLOW_EXTERNAL", "").strip().lower()
+        in ("1", "true", "yes"),
+        help="Explicit opt-in permitting screenshots to be sent to a configured remote vision provider.",
     )
     parser.add_argument(
         "--allow-test-harness-scripts",
@@ -593,12 +720,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    vision_api_key = os.environ.get("ORBI_WINDOWS_VISION_API_KEY", "").strip() or None
+    secrets_to_mask = tuple(s for s in (args.secret, vision_api_key) if s)
     configure_logging(
         OrbiSettings(_env_file=None, log_to_file=False, log_to_console=True),
-        extra_secrets=(args.secret,) if args.secret else (),
+        extra_secrets=secrets_to_mask,
     )
-    if args.secret:
-        register_log_secrets((args.secret,))
+    if secrets_to_mask:
+        register_log_secrets(secrets_to_mask)
     try:
         run_companion_server(
             host=args.host,
@@ -608,6 +737,14 @@ def main(argv: list[str] | None = None) -> int:
             allowed_folders=args.allowed_folders,
             action_timeout_seconds=args.action_timeout,
             allow_python_test_harness_scripts=bool(args.allow_test_harness_scripts),
+            vision_provider=args.vision_provider,
+            vision_model=args.vision_model,
+            vision_base_url=args.vision_base_url,
+            vision_api_key=vision_api_key,
+            vision_allow_external=bool(args.vision_allow_external),
+            vision_min_confidence=args.vision_min_confidence,
+            vision_snapshot_ttl_seconds=args.vision_snapshot_ttl,
+            vision_retention_dir=args.vision_retention_dir,
         )
     except CompanionSecurityError as exc:
         print(f"ERROR [{exc.error_code}]: {exc}", file=sys.stderr)

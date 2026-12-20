@@ -38,6 +38,8 @@ DESKTOP_FOCUS_CONTROL_ID = "desktop.focus_control"
 DESKTOP_READ_CONTROL_ID = "desktop.read_control"
 DESKTOP_SET_CONTROL_VALUE_ID = "desktop.set_control_value"
 DESKTOP_SELECT_ITEM_ID = "desktop.select_item"
+DESKTOP_INSPECT_VISUAL_TARGET_ID = "desktop.inspect_visual_target"
+DESKTOP_CLICK_VISUAL_TARGET_ID = "desktop.click_visual_target"
 DESKTOP_KILL_SWITCH_ID = "desktop.kill_switch"
 
 ALL_DESKTOP_TOOL_IDS: tuple[str, ...] = (
@@ -52,6 +54,8 @@ ALL_DESKTOP_TOOL_IDS: tuple[str, ...] = (
     DESKTOP_READ_CONTROL_ID,
     DESKTOP_SET_CONTROL_VALUE_ID,
     DESKTOP_SELECT_ITEM_ID,
+    DESKTOP_INSPECT_VISUAL_TARGET_ID,
+    DESKTOP_CLICK_VISUAL_TARGET_ID,
     DESKTOP_KILL_SWITCH_ID,
 )
 
@@ -502,6 +506,127 @@ def build_desktop_select_item_definition() -> ToolDefinition:
     )
 
 
+def build_desktop_inspect_visual_target_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=DESKTOP_INSPECT_VISUAL_TARGET_ID,
+        tool_version="1.0.0",
+        display_name="Desktop Inspect Visual Target (Vision Fallback)",
+        description=(
+            "Tier 3 Vision fallback ONLY when Native and UIA cannot locate a custom-rendered control. "
+            "Captures the active authorized application window and returns a validated visual target_id, "
+            "bounding box, and confidence score, or a structured safe-stop reason below threshold."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "target_description": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "Natural-language description of the custom-rendered control inside the active window.",
+                },
+                "hwnd": {"type": "integer", "minimum": 1},
+                "min_confidence": {"type": "number", "minimum": 0.5, "maximum": 0.99},
+            },
+            "required": ["target_description"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "provider": {"type": "string"},
+                "snapshot_id": {"type": "string"},
+                "captured_at": {"type": "string"},
+                "expires_at": {"type": "string"},
+                "target_description": {"type": "string"},
+                "threshold": {"type": "number"},
+                "matched": {"type": "boolean"},
+                "actionable": {"type": "boolean"},
+                "target_id": {"type": "string"},
+                "confidence": {"type": "number"},
+                "candidate_count": {"type": "integer"},
+                "safe_stop_code": {"type": "string"},
+                "safe_stop_reason": {"type": "string"},
+                "window": _WINDOW_SCHEMA,
+                "image": {"type": "object"},
+                "target": {"type": "object"},
+                "candidates": {"type": "array"},
+            },
+            "required": [
+                "tier",
+                "provider",
+                "snapshot_id",
+                "matched",
+                "actionable",
+                "threshold",
+                "window",
+                "image",
+            ],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_desktop_click_visual_target_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=DESKTOP_CLICK_VISUAL_TARGET_ID,
+        tool_version="1.0.0",
+        display_name="Desktop Click Visual Target (Vision Fallback)",
+        description=(
+            "Tier 3 Vision fallback: click a uniquely identified visual target returned by "
+            "desktop.inspect_visual_target (by hwnd, snapshot_id, and target_id — never raw coordinates) "
+            "and verify post-action visual state. Requires human approval under ADR-004."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.SENSITIVE_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=False,
+        external_idempotency_mode=ExternalIdempotencyMode.NON_IDEMPOTENT_NO_RECONCILE,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "hwnd": {"type": "integer", "minimum": 1},
+                "snapshot_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "target_id": {"type": "string", "minLength": 1, "maxLength": 64},
+            },
+            "required": ["hwnd", "snapshot_id", "target_id"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "clicked": {"type": "boolean"},
+                "hwnd": {"type": "integer"},
+                "process_name": {"type": "string"},
+                "snapshot_id": {"type": "string"},
+                "target_id": {"type": "string"},
+                "target_description": {"type": "string"},
+                "confidence": {"type": "number"},
+                "verification": {"type": "object"},
+            },
+            "required": [
+                "tier",
+                "clicked",
+                "hwnd",
+                "snapshot_id",
+                "target_id",
+                "confidence",
+                "verification",
+            ],
+            "additionalProperties": False,
+        },
+    )
+
+
 def build_desktop_kill_switch_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_KILL_SWITCH_ID,
@@ -583,6 +708,8 @@ def register_windows_companion_tools(
         build_desktop_read_control_definition(),
         build_desktop_set_control_value_definition(),
         build_desktop_select_item_definition(),
+        build_desktop_inspect_visual_target_definition(),
+        build_desktop_click_visual_target_definition(),
         build_desktop_kill_switch_definition(),
     )
     registered: dict[str, ToolDefinition] = {}
@@ -718,6 +845,34 @@ def register_windows_companion_tools(
                 user_id=ctx.actor_user_id,
                 item_name=str(args["item_name"]) if args.get("item_name") else None,
                 **_target_kwargs(args),
+            ),
+            allow_retry=False,
+        ),
+    )
+    gateway.register_adapter(
+        DESKTOP_INSPECT_VISUAL_TARGET_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.inspect_visual_target(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                target_description=str(args["target_description"]),
+                hwnd=int(args["hwnd"]) if args.get("hwnd") is not None else None,
+                min_confidence=(
+                    float(args["min_confidence"]) if args.get("min_confidence") is not None else None
+                ),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        DESKTOP_CLICK_VISUAL_TARGET_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.click_visual_target(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                hwnd=int(args["hwnd"]),
+                snapshot_id=str(args["snapshot_id"]),
+                target_id=str(args["target_id"]),
             ),
             allow_retry=False,
         ),
