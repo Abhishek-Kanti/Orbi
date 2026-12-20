@@ -20,13 +20,25 @@ from orbi.modules.mod14_windows.security import (
 
 
 class CompanionUnavailableError(CompanionOperationError):
-    """Raised when the standalone local Windows Companion process cannot be reached."""
+    """Raised when the standalone local Windows Companion could not be reached before dispatch."""
 
     def __init__(self, message: str) -> None:
         super().__init__(
             message,
             error_code="COMPANION_UNAVAILABLE",
             status_code=503,
+            retryable=True,
+        )
+
+
+class CompanionUncertainOutcomeError(CompanionOperationError):
+    """Raised when a companion request was transmitted but timed out or dropped mid-execution."""
+
+    def __init__(self, message: str, *, error_code: str = "DESKTOP_OUTCOME_UNCERTAIN") -> None:
+        super().__init__(
+            message,
+            error_code=error_code,
+            status_code=504,
             retryable=True,
         )
 
@@ -98,12 +110,19 @@ class WindowsCompanionClient:
         try:
             with self._new_http_client() as client:
                 resp = client.request(method, path, content=body, headers=headers)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise CompanionUnavailableError(
+                f"Windows Companion unreachable at {self._base_url}: {type(exc).__name__}"
+            ) from exc
         except httpx.TimeoutException as exc:
-            raise CompanionOperationError(
-                f"Windows Companion request timed out ({path})",
+            raise CompanionUncertainOutcomeError(
+                f"Windows Companion request timed out after dispatch ({path})",
                 error_code="DESKTOP_ACTION_TIMEOUT",
-                status_code=504,
-                retryable=True,
+            ) from exc
+        except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
+            raise CompanionUncertainOutcomeError(
+                f"Windows Companion connection dropped mid-request ({path}): {type(exc).__name__}",
+                error_code="COMPANION_MIDFLIGHT_DISCONNECT",
             ) from exc
         except httpx.HTTPError as exc:
             raise CompanionUnavailableError(
@@ -137,6 +156,8 @@ class WindowsCompanionClient:
                 error_code=err_code,
                 status_code=resp.status_code,
             )
+        if resp.status_code == 504 or err_code in ("DESKTOP_ACTION_TIMEOUT", "DESKTOP_UIA_TIMEOUT"):
+            raise CompanionUncertainOutcomeError(err_msg, error_code=err_code)
         raise CompanionOperationError(
             err_msg,
             error_code=err_code,

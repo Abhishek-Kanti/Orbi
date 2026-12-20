@@ -74,7 +74,13 @@ def format_status_report(data: dict[str, Any]) -> str:
     ]
     pending = runtime.get("pending_interactions_count")
     approvals_on = bool(runtime.get("sensitive_tool_approvals_enabled"))
+    browser_on = bool(components.get("browser_tools_enabled"))
+    companion_on = bool(components.get("windows_companion_enabled"))
     lines.append(f"  Approvals (ADR-004): {'enabled' if approvals_on else 'disabled'}")
+    lines.append(
+        f"  Automation: browser={'enabled' if browser_on else 'disabled'}, "
+        f"windows_companion={'enabled' if companion_on else 'disabled'}"
+    )
     if pending is not None:
         lines.append(f"  Pending interactions: {pending}")
     return "\n".join(lines)

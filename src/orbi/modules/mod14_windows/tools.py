@@ -21,7 +21,10 @@ from orbi.modules.mod08_gateway import (
     ToolExecutionContext,
     ToolExecutionGateway,
 )
-from orbi.modules.mod14_windows.client import WindowsCompanionClient
+from orbi.modules.mod14_windows.client import (
+    CompanionUncertainOutcomeError,
+    WindowsCompanionClient,
+)
 from orbi.modules.mod14_windows.security import (
     CompanionOperationError,
     CompanionSecurityError,
@@ -668,6 +671,12 @@ def _wrap_companion_call(
             return fn(ctx, arguments)
         except CompanionSecurityError as exc:
             raise TerminalToolError(str(exc), error_code=exc.error_code) from exc
+        except CompanionUncertainOutcomeError as exc:
+            if allow_retry:
+                raise SafeRetryableToolError(str(exc), error_code=exc.error_code) from exc
+            # For non-idempotent desktop writes, propagate to MOD-08 so the receipt is marked
+            # UNKNOWN_OUTCOME and escalates cleanly instead of falsely reporting terminal failure.
+            raise
         except CompanionOperationError as exc:
             if allow_retry and exc.retryable:
                 raise SafeRetryableToolError(str(exc), error_code=exc.error_code) from exc

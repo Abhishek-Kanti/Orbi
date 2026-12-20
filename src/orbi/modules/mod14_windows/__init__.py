@@ -1,6 +1,7 @@
 """MOD-14: Windows Companion (Zone 3 — Native + UI Automation)."""
 
 from orbi.modules.mod14_windows.client import (
+    CompanionUncertainOutcomeError,
     CompanionUnavailableError,
     WindowsCompanionClient,
 )
@@ -76,6 +77,7 @@ __all__ = [
     "CompanionPolicy",
     "CompanionRequestAuthenticator",
     "CompanionSecurityError",
+    "CompanionUncertainOutcomeError",
     "CompanionUnavailableError",
     "DEFAULT_ALLOWED_APPS",
     "DEFAULT_SENSITIVE_TITLE_PATTERNS",

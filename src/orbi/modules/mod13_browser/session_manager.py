@@ -36,10 +36,12 @@ class BrowserOperationError(RuntimeError):
         *,
         error_code: str = "BROWSER_OPERATION_FAILED",
         retryable: bool = False,
+        outcome_uncertain: bool = False,
     ) -> None:
         super().__init__(message)
         self.error_code = error_code
         self.retryable = retryable
+        self.outcome_uncertain = outcome_uncertain
 
 
 class BrowserSessionForbiddenError(BrowserOperationError):
@@ -871,8 +873,10 @@ class PlaywrightBrowserManager:
             )
             sess.last_security_block = None
             prev_url = str(sess.page.url or "")
+            dispatched = False
             try:
                 target.wait_for(state="visible", timeout=self._action_timeout_ms)
+                dispatched = True
                 target.click(timeout=self._action_timeout_ms)
                 try:
                     sess.page.wait_for_load_state("domcontentloaded", timeout=min(5000, self._navigation_timeout_ms))
@@ -886,7 +890,8 @@ class PlaywrightBrowserManager:
                     raise BrowserSecurityError(msg, error_code=code) from exc
                 raise BrowserOperationError(
                     f"Click failed on target ({desc}): {type(exc).__name__}: {exc}",
-                    error_code="BROWSER_CLICK_FAILED",
+                    error_code="BROWSER_CLICK_UNCERTAIN" if dispatched else "BROWSER_CLICK_FAILED",
+                    outcome_uncertain=dispatched,
                 ) from exc
 
             self._enforce_post_navigation_security_on_thread(sess, None)
@@ -994,8 +999,10 @@ class PlaywrightBrowserManager:
 
             sess.last_security_block = None
             prev_url = str(sess.page.url or "")
+            dispatched = False
             try:
                 target.wait_for(state="visible", timeout=self._action_timeout_ms)
+                dispatched = True
                 target.fill(value, timeout=self._action_timeout_ms)
                 if submit:
                     target.press("Enter", timeout=self._action_timeout_ms)
@@ -1014,7 +1021,8 @@ class PlaywrightBrowserManager:
                     raise BrowserSecurityError(msg, error_code=code) from exc
                 raise BrowserOperationError(
                     f"Fill failed on target ({desc}): {type(exc).__name__}: {exc}",
-                    error_code="BROWSER_FILL_FAILED",
+                    error_code="BROWSER_FILL_UNCERTAIN" if dispatched else "BROWSER_FILL_FAILED",
+                    outcome_uncertain=dispatched,
                 ) from exc
 
             self._enforce_post_navigation_security_on_thread(sess, None)

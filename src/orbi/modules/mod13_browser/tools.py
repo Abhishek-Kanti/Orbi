@@ -453,6 +453,8 @@ def build_browser_close_definition() -> ToolDefinition:
 
 def _wrap_browser_call(
     fn: Callable[[ToolExecutionContext, Mapping[str, Any]], dict[str, Any]],
+    *,
+    allow_uncertain_escalation: bool = False,
 ) -> Callable[[ToolExecutionContext, Mapping[str, Any]], dict[str, Any]]:
     def _adapter(ctx: ToolExecutionContext, arguments: Mapping[str, Any]) -> dict[str, Any]:
         try:
@@ -460,6 +462,9 @@ def _wrap_browser_call(
         except BrowserSecurityError as exc:
             raise TerminalToolError(str(exc), error_code=exc.error_code) from exc
         except BrowserOperationError as exc:
+            if allow_uncertain_escalation and exc.outcome_uncertain:
+                # Propagate to MOD-08 so the receipt is marked UNKNOWN_OUTCOME (no silent replay).
+                raise
             if exc.retryable:
                 raise SafeRetryableToolError(str(exc), error_code=exc.error_code) from exc
             raise TerminalToolError(str(exc), error_code=exc.error_code) from exc
@@ -534,7 +539,8 @@ def register_browser_tools(
                 selector=str(args["selector"]) if args.get("selector") else None,
                 exact=bool(args.get("exact", False)),
                 index=int(args["index"]) if args.get("index") is not None else None,
-            )
+            ),
+            allow_uncertain_escalation=True,
         ),
     )
     gateway.register_adapter(
@@ -555,7 +561,8 @@ def register_browser_tools(
                 exact=bool(args.get("exact", False)),
                 index=int(args["index"]) if args.get("index") is not None else None,
                 submit=bool(args.get("submit", False)),
-            )
+            ),
+            allow_uncertain_escalation=True,
         ),
     )
     gateway.register_adapter(
