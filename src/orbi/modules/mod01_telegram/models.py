@@ -77,3 +77,4 @@ class OwnerBootstrapResult:
     notes_resource_id: str
     memory_resource_id: str | None = None
     browser_resource_id: str | None = None
+    desktop_resource_id: str | None = None

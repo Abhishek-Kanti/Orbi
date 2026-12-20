@@ -687,6 +687,33 @@ class OrbiSettings(BaseSettings):
         description="Local directory where MOD-13 stores owner-scoped browser screenshots.",
     )
 
+    # I4 / MOD-14: Standalone Windows Companion (Zone 3: Native + UIA, opt-in)
+    windows_companion_enabled: bool = Field(
+        default=False,
+        description=(
+            "Opt-in flag (ORBI_WINDOWS_COMPANION_ENABLED) enabling MOD-14 Windows Companion "
+            "desktop tools over authenticated localhost RPC."
+        ),
+    )
+    windows_companion_url: str = Field(
+        default="http://127.0.0.1:8765",
+        min_length=1,
+        description="Localhost-only base URL of the standalone `orbi-companion` process.",
+    )
+    windows_companion_secret: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Shared HMAC secret (>=16 non-whitespace chars) authenticating requests to "
+            "`orbi-companion`. Required when windows_companion_enabled=True."
+        ),
+    )
+    windows_companion_timeout_seconds: float = Field(
+        default=15.0,
+        ge=1.0,
+        le=60.0,
+        description="HTTP request timeout in seconds for Zone-1 -> Zone-3 companion RPC calls.",
+    )
+
     # Operational JSON Logging (separate from MOD-15 security audit log)
     log_level: LogLevel = Field(
         default="INFO",
@@ -822,6 +849,19 @@ class OrbiSettings(BaseSettings):
             from orbi.modules.mod13_browser.security import normalize_domain_allowlist
 
             normalize_domain_allowlist(self.browser_allowed_domains)
+        if self.windows_companion_enabled:
+            from orbi.modules.mod14_windows.security import (
+                validate_companion_secret,
+                validate_loopback_base_url,
+            )
+
+            validate_loopback_base_url(self.windows_companion_url)
+            comp_secret = (
+                self.windows_companion_secret.get_secret_value()
+                if self.windows_companion_secret is not None
+                else ""
+            )
+            validate_companion_secret(comp_secret)
         if self.telegram_enabled:
             token = (
                 self.telegram_bot_token.get_secret_value().strip()

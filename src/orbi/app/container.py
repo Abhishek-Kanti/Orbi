@@ -58,6 +58,7 @@ from orbi.modules.mod10_memory import (
     build_memory_extractor,
 )
 from orbi.modules.mod13_browser import BrowserNetworkPolicy, PlaywrightBrowserManager
+from orbi.modules.mod14_windows import WindowsCompanionClient
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.modules.mod18_delivery import (
     ChannelSenderPort,
@@ -82,6 +83,7 @@ class OrbiRuntimeContainer:
         memory_extractor: MemoryExtractorPort | None = None,
         graph_projection_adapters: Mapping[str, DerivedGraphProjectionSyncPort] | None = None,
         browser_manager: PlaywrightBrowserManager | None = None,
+        windows_companion_client: WindowsCompanionClient | None = None,
     ) -> None:
         self.settings = settings
         self._injected_model_adapter = model_adapter
@@ -92,6 +94,7 @@ class OrbiRuntimeContainer:
             dict(graph_projection_adapters) if graph_projection_adapters else None
         )
         self._injected_browser_manager = browser_manager
+        self._injected_windows_companion_client = windows_companion_client
 
         self.pools: DatabasePools | None = None
         self.checkpointer: OrbiPostgresCheckpointer | None = None
@@ -118,6 +121,7 @@ class OrbiRuntimeContainer:
         self.memory_extractor: MemoryExtractorPort | None = None
         self.memory_extraction_worker: MemoryExtractionWorker | None = None
         self.browser_manager: PlaywrightBrowserManager | None = None
+        self.windows_companion_client: WindowsCompanionClient | None = None
         self.binding_repo: ChannelBindingRepository | None = None
         self.owner_bootstrap: OwnerBootstrapResult | None = None
         self.model_selector: ModelSelector | None = None
@@ -377,6 +381,21 @@ class OrbiRuntimeContainer:
                     screenshot_dir=self.settings.browser_screenshot_dir,
                 )
 
+            if self.settings.windows_companion_enabled:
+                if self._injected_windows_companion_client is not None:
+                    self.windows_companion_client = self._injected_windows_companion_client
+                else:
+                    comp_secret = (
+                        self.settings.windows_companion_secret.get_secret_value()
+                        if self.settings.windows_companion_secret is not None
+                        else ""
+                    )
+                    self.windows_companion_client = WindowsCompanionClient(
+                        base_url=self.settings.windows_companion_url,
+                        secret=comp_secret,
+                        timeout_seconds=self.settings.windows_companion_timeout_seconds,
+                    )
+
             self.binding_repo = ChannelBindingRepository(self.pools)
             self.owner_bootstrap = await asyncio.to_thread(
                 bootstrap_initial_owner,
@@ -391,6 +410,7 @@ class OrbiRuntimeContainer:
                 memory_retriever=self.memory_retriever,
                 memory_resolution_engine=self.memory_resolution_engine,
                 browser_manager=self.browser_manager,
+                windows_companion_client=self.windows_companion_client,
                 task_manager=self.task_manager,
             )
 
@@ -538,6 +558,10 @@ class OrbiRuntimeContainer:
                 browser_tools_enabled=bool(
                     self.settings.browser_tools_enabled and self.browser_manager is not None
                 ),
+                windows_companion_enabled=bool(
+                    self.settings.windows_companion_enabled
+                    and self.windows_companion_client is not None
+                ),
             )
 
             self.telegram_ingress = TelegramIngressService(
@@ -555,6 +579,10 @@ class OrbiRuntimeContainer:
                 conversation_memory_enabled=self.settings.conversation_memory_enabled,
                 browser_tools_enabled=bool(
                     self.settings.browser_tools_enabled and self.browser_manager is not None
+                ),
+                windows_companion_enabled=bool(
+                    self.settings.windows_companion_enabled
+                    and self.windows_companion_client is not None
                 ),
                 delivery_service=self.delivery_service,
                 channel_sender=active_channel_sender,
@@ -1180,6 +1208,8 @@ class OrbiRuntimeContainer:
                 "sensitive_tool_approvals_enabled": self.settings.allow_sensitive_tool_approvals,
                 "browser_tools_enabled": self.settings.browser_tools_enabled,
                 "browser_ready": self.browser_manager is not None,
+                "windows_companion_enabled": self.settings.windows_companion_enabled,
+                "windows_companion_ready": self.windows_companion_client is not None,
                 "local_memory_profile": self.settings.local_memory_profile,
                 "conversation_memory_enabled": self.settings.conversation_memory_enabled,
                 "memory_tools_enabled": self.settings.memory_tools_enabled,

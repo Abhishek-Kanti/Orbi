@@ -24,6 +24,7 @@ from orbi.modules.mod03_tasks import (
 )
 from orbi.modules.mod09_authz import AuthorizationService
 from orbi.modules.mod13_browser import ALL_BROWSER_TOOL_IDS, default_browser_resource_for_user
+from orbi.modules.mod14_windows import ALL_DESKTOP_TOOL_IDS, default_desktop_resource_for_user
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.modules.mod18_delivery import DeliveryReceipt, DeliveryService
 from orbi.tools import (
@@ -190,6 +191,7 @@ class LocalChatService:
         memory_curation_enabled: bool = False,
         conversation_memory_enabled: bool = False,
         browser_tools_enabled: bool = False,
+        windows_companion_enabled: bool = False,
     ) -> None:
         self._pools = pools
         self._owner = owner
@@ -202,6 +204,7 @@ class LocalChatService:
         self._memory_curation_enabled = bool(memory_tools_enabled and memory_curation_enabled)
         self._conversation_memory_enabled = bool(conversation_memory_enabled)
         self._browser_tools_enabled = bool(browser_tools_enabled)
+        self._windows_companion_enabled = bool(windows_companion_enabled)
 
     @property
     def owner(self) -> OwnerBootstrapResult:
@@ -282,6 +285,13 @@ class LocalChatService:
                 )
                 for b_tid in ALL_BROWSER_TOOL_IDS:
                     tool_target_resources[b_tid] = browser_res
+            if self._windows_companion_enabled:
+                desktop_res = (
+                    self._owner.desktop_resource_id
+                    or default_desktop_resource_for_user(self._owner.owner_user_id)
+                )
+                for d_tid in ALL_DESKTOP_TOOL_IDS:
+                    tool_target_resources[d_tid] = desktop_res
 
             with self._pools.app_connection() as conn:
                 resolved_conversation_id: UUID | None = None
@@ -387,15 +397,24 @@ class LocalChatService:
                 )
 
         reply_text: str | None = None
-        sent_local = [r for r in receipts if r.channel == "local" and r.status.value == "SENT"]
-        if sent_local:
-            reply_text = sent_local[-1].rendered_text
+        sent_local_replies = [
+            r
+            for r in receipts
+            if r.channel == "local" and r.status.value == "SENT" and r.interaction_id is None
+        ]
+        sent_local_any = [
+            r for r in receipts if r.channel == "local" and r.status.value == "SENT"
+        ]
+        if sent_local_replies:
+            reply_text = sent_local_replies[-1].rendered_text
         elif (
             task.status == TaskStatus.COMPLETED
             and isinstance(task.result_payload, Mapping)
             and task.result_payload.get("final_answer")
         ):
             reply_text = str(task.result_payload["final_answer"])
+        elif sent_local_any:
+            reply_text = sent_local_any[-1].rendered_text
 
         return {
             "task_id": str(task.task_id),

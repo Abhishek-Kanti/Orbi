@@ -29,6 +29,7 @@ from orbi.modules.mod03_tasks import (
 )
 from orbi.modules.mod09_authz import AuthorizationService
 from orbi.modules.mod13_browser import ALL_BROWSER_TOOL_IDS, default_browser_resource_for_user
+from orbi.modules.mod14_windows import ALL_DESKTOP_TOOL_IDS, default_desktop_resource_for_user
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.modules.mod18_delivery import ContentFormat, DeliveryService
 from orbi.tools import (
@@ -58,6 +59,7 @@ class TelegramIngressService:
         memory_curation_enabled: bool = False,
         conversation_memory_enabled: bool = False,
         browser_tools_enabled: bool = False,
+        windows_companion_enabled: bool = False,
         delivery_service: DeliveryService | None = None,
         channel_sender: Any | None = None,
         supports_interactive_choices: bool | None = None,
@@ -73,6 +75,7 @@ class TelegramIngressService:
         self._memory_curation_enabled = bool(memory_tools_enabled and memory_curation_enabled)
         self._conversation_memory_enabled = bool(conversation_memory_enabled)
         self._browser_tools_enabled = bool(browser_tools_enabled)
+        self._windows_companion_enabled = bool(windows_companion_enabled)
         self._delivery_service = delivery_service
         self._channel_sender = channel_sender
         self._supports_interactive_choices_override = (
@@ -439,6 +442,10 @@ class TelegramIngressService:
                 browser_res = default_browser_resource_for_user(binding.user_id)
                 for b_tid in ALL_BROWSER_TOOL_IDS:
                     tool_target_resources[b_tid] = browser_res
+            if self._windows_companion_enabled:
+                desktop_res = default_desktop_resource_for_user(binding.user_id)
+                for d_tid in ALL_DESKTOP_TOOL_IDS:
+                    tool_target_resources[d_tid] = desktop_res
 
             resolved_conversation_id: UUID | None = None
             if self._conversation_memory_enabled:

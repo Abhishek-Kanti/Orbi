@@ -91,6 +91,8 @@ _MODULE_PREFIX_MAP: tuple[tuple[str, str], ...] = (
     ("orbi.modules.mod10", "MOD-10"),
     ("orbi.mod13", "MOD-13"),
     ("orbi.modules.mod13", "MOD-13"),
+    ("orbi.mod14", "MOD-14"),
+    ("orbi.modules.mod14", "MOD-14"),
     ("orbi.mod15", "MOD-15"),
     ("orbi.modules.mod15", "MOD-15"),
     ("orbi.mod18", "MOD-18"),
@@ -133,6 +135,7 @@ def extract_secrets_from_settings(settings: OrbiSettings) -> tuple[str, ...]:
         settings.cohere_api_key,
         settings.approval_hmac_secret,
         settings.local_api_token,
+        settings.windows_companion_secret,
     ):
         if secret_field is not None:
             raw = (

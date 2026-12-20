@@ -33,6 +33,12 @@ from orbi.modules.mod13_browser import (
     default_browser_resource_for_user,
     register_browser_tools,
 )
+from orbi.modules.mod14_windows import (
+    ALL_DESKTOP_TOOL_IDS,
+    WindowsCompanionClient,
+    default_desktop_resource_for_user,
+    register_windows_companion_tools,
+)
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.tools import (
     MEMORY_FORGET_ID,
@@ -371,6 +377,50 @@ def provision_user_browser_access(
     return browser_res
 
 
+def provision_user_desktop_access(
+    authz_service: AuthorizationService,
+    *,
+    tenant_id: UUID,
+    user_id: UUID,
+    agent_id: str,
+    instance_id: str,
+    actor: str = "system:owner_bootstrap",
+    correlation_id: UUID | None = None,
+) -> str:
+    """Provision per-user desktop resource and OpenFGA tuples for all MOD-14 desktop tools."""
+    desktop_res = default_desktop_resource_for_user(user_id)
+    tuples: list[TupleKey] = [
+        TupleKey(
+            user=f"tenant:{tenant_id}",
+            relation="tenant",
+            object=f"resource:{desktop_res}",
+        ),
+        TupleKey(
+            user=f"user:{user_id}",
+            relation="owner",
+            object=f"resource:{desktop_res}",
+        ),
+    ]
+    for tid in ALL_DESKTOP_TOOL_IDS:
+        tuples.extend(
+            [
+                TupleKey(user=f"agent:{agent_id}", relation="allowed_agent", object=f"tool:{tid}"),
+                TupleKey(user=f"user:{user_id}", relation="allowed_user", object=f"tool:{tid}"),
+                TupleKey(
+                    user=f"instance:{instance_id}",
+                    relation="allowed_instance",
+                    object=f"tool:{tid}",
+                ),
+            ]
+        )
+    authz_service.register_entity_tuples(
+        writes=tuples,
+        actor=actor,
+        correlation_id=correlation_id,
+    )
+    return desktop_res
+
+
 def bootstrap_initial_owner(
     *,
     pools: DatabasePools,
@@ -384,6 +434,7 @@ def bootstrap_initial_owner(
     memory_retriever: MemoryRetrievalPort | None = None,
     memory_resolution_engine: MemoryResolutionEngine | None = None,
     browser_manager: PlaywrightBrowserManager | None = None,
+    windows_companion_client: WindowsCompanionClient | None = None,
     task_manager: TaskManager | None = None,
     telegram_owner_user_id: int | None = None,
     correlation_id: UUID | None = None,
@@ -509,6 +560,20 @@ def bootstrap_initial_owner(
         )
         configured_tool_ids.extend(ALL_BROWSER_TOOL_IDS)
 
+    desktop_enabled = bool(
+        settings.windows_companion_enabled and windows_companion_client is not None
+    )
+    if desktop_enabled:
+        assert windows_companion_client is not None
+        register_windows_companion_tools(
+            tool_registry,
+            gateway,
+            windows_companion_client,
+            actor="system:owner_bootstrap",
+            correlation_id=corr_id,
+        )
+        configured_tool_ids.extend(ALL_DESKTOP_TOOL_IDS)
+
     agent_registry.register_agent(
         AgentDefinition(
             agent_id=settings.default_agent_id,
@@ -525,6 +590,7 @@ def bootstrap_initial_owner(
     notes_res = default_notes_resource_for_user(owner_user_id)
     memory_res: str | None = None
     browser_res: str | None = None
+    desktop_res: str | None = None
 
     starter_tool_ids = (
         UTILITY_GET_CURRENT_TIME_ID,
@@ -614,6 +680,17 @@ def bootstrap_initial_owner(
             correlation_id=corr_id,
         )
 
+    if desktop_enabled:
+        desktop_res = provision_user_desktop_access(
+            authz_service,
+            tenant_id=tenant_id,
+            user_id=owner_user_id,
+            agent_id=settings.default_agent_id,
+            instance_id=settings.instance_id,
+            actor="system:owner_bootstrap",
+            correlation_id=corr_id,
+        )
+
     owner_binding_id: UUID | None = None
     if resolved_tg_owner_id is not None:
         ext_id = str(int(resolved_tg_owner_id))
@@ -654,4 +731,5 @@ def bootstrap_initial_owner(
         notes_resource_id=notes_res,
         memory_resource_id=memory_res,
         browser_resource_id=browser_res,
+        desktop_resource_id=desktop_res,
     )
