@@ -295,31 +295,63 @@ class NativeWindowsController:
             extra_args=extra_args or (),
         )
 
-        before_hwnds = {w.hwnd for w in enumerate_visible_top_level_windows()}
+        before_windows = enumerate_visible_top_level_windows()
+        before_hwnds = {w.hwnd for w in before_windows}
+        before_titles = {w.hwnd: w.title for w in before_windows}
         cwd = str(validated_file.parent) if validated_file is not None else None
+        launch_started = time.monotonic()
         proc = subprocess.Popen(argv, shell=False, cwd=cwd)
         with self._owner_lock:
             self._owned_pids[int(proc.pid)] = (tenant_id, user_id)
 
-        deadline = time.monotonic() + max(1.0, min(float(wait_timeout_seconds), 20.0))
+        deadline = launch_started + max(1.0, min(float(wait_timeout_seconds), 20.0))
         found: NativeWindowInfo | None = None
         while time.monotonic() < deadline:
             self._kill_switch.assert_not_engaged()
             current_windows = enumerate_visible_top_level_windows()
-            # Prefer exact PID match first.
+            # 1. Prefer exact PID match first.
             for win in current_windows:
                 if win.pid == proc.pid and win.title:
                     found = win
                     break
             if found is not None:
                 break
-            # Windows 11 Store-backed apps (e.g. modern Notepad.exe) may spawn a host process with a new PID.
+            # 2. Windows 11 Store-backed apps (e.g. modern Notepad.exe) may spawn a new host window/PID.
             for win in current_windows:
                 if win.hwnd not in before_hwnds and win.process_name == exe_key and win.title:
                     found = win
                     break
             if found is not None:
                 break
+            # 3. Single-instance tabbed apps (e.g. already-running Windows 11 Notepad):
+            # the launcher stub hands off a new tab to the existing host window and exits.
+            # Strictly enforce ownership + policy before ever reusing an existing window.
+            existing_candidates: list[NativeWindowInfo] = []
+            for win in current_windows:
+                if win.hwnd not in before_hwnds or win.process_name != exe_key or not win.title:
+                    continue
+                try:
+                    self.assert_window_ownership(info=win, tenant_id=tenant_id, user_id=user_id)
+                    self._policy.assert_window_authorized(
+                        process_name=win.process_name,
+                        title=win.title,
+                        executable_path=win.executable_path,
+                    )
+                except CompanionSecurityError:
+                    continue
+                existing_candidates.append(win)
+
+            if existing_candidates:
+                title_changed = [
+                    win for win in existing_candidates if before_titles.get(win.hwnd) != win.title
+                ]
+                if title_changed:
+                    found = title_changed[0]
+                    break
+                if proc.poll() is not None and (time.monotonic() - launch_started) >= 0.4:
+                    fg_matches = [win for win in existing_candidates if win.is_foreground]
+                    found = fg_matches[0] if fg_matches else existing_candidates[0]
+                    break
             time.sleep(0.15)
 
         if found is None:
@@ -330,6 +362,7 @@ class NativeWindowsController:
                 retryable=True,
             )
 
+        self.assert_window_ownership(info=found, tenant_id=tenant_id, user_id=user_id)
         self._policy.assert_window_authorized(
             process_name=found.process_name,
             title=found.title,

@@ -512,6 +512,11 @@ class OrbiRuntimeContainer:
                 if self.settings.local_api_token
                 else None
             )
+            windows_companion_secret = (
+                self.settings.windows_companion_secret.get_secret_value()
+                if self.settings.windows_companion_secret
+                else None
+            )
             extra_secrets = tuple(
                 dict.fromkeys(
                     s
@@ -524,6 +529,7 @@ class OrbiRuntimeContainer:
                         hmac_secret,
                         global_op_secret,
                         local_api_token,
+                        windows_companion_secret,
                     )
                     if s
                 )
@@ -623,6 +629,45 @@ class OrbiRuntimeContainer:
                         name="orbi-telegram-polling",
                     )
 
+            if (
+                self.settings.windows_companion_enabled
+                and self.windows_companion_client is not None
+            ):
+                if not self.settings.allow_sensitive_tool_approvals:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "windows_companion.approvals_disabled",
+                        (
+                            "Windows Companion is enabled but ORBI_ALLOW_SENSITIVE_TOOL_APPROVALS "
+                            "is false; sensitive desktop writes (launch_app, set_control_value, "
+                            "click_control, etc.) will be blocked until approvals are enabled"
+                        ),
+                        module="APP",
+                        metadata={
+                            "windows_companion_url": self.settings.windows_companion_url,
+                        },
+                    )
+                if self._injected_windows_companion_client is None:
+                    try:
+                        await asyncio.to_thread(self.windows_companion_client.healthz)
+                    except Exception as exc:
+                        log_event(
+                            _LOGGER,
+                            logging.WARNING,
+                            "windows_companion.unreachable_at_startup",
+                            (
+                                f"Windows Companion is enabled but unreachable at "
+                                f"{self.settings.windows_companion_url} ({type(exc).__name__}); "
+                                "start standalone `orbi-companion` before invoking desktop.* tools"
+                            ),
+                            module="APP",
+                            metadata={
+                                "windows_companion_url": self.settings.windows_companion_url,
+                                "error_type": type(exc).__name__,
+                            },
+                        )
+
             self._started = True
             start_corr_id = uuid4()
             await asyncio.to_thread(
@@ -637,6 +682,14 @@ class OrbiRuntimeContainer:
                     "telegram_enabled": self.settings.telegram_enabled,
                     "telegram_mode": self.settings.telegram_mode,
                     "model_provider": self.settings.model_provider,
+                    "allow_sensitive_tool_approvals": self.settings.allow_sensitive_tool_approvals,
+                    "browser_tools_enabled": bool(
+                        self.settings.browser_tools_enabled and self.browser_manager is not None
+                    ),
+                    "windows_companion_enabled": bool(
+                        self.settings.windows_companion_enabled
+                        and self.windows_companion_client is not None
+                    ),
                     "memory_tools_enabled": self.settings.memory_tools_enabled,
                     "memory_curation_enabled": bool(
                         self.settings.memory_tools_enabled and self.settings.memory_curation_enabled
@@ -658,6 +711,14 @@ class OrbiRuntimeContainer:
                     "telegram_mode": self.settings.telegram_mode,
                     "model_provider": self.settings.model_provider,
                     "model_name": self.settings.model_name,
+                    "allow_sensitive_tool_approvals": self.settings.allow_sensitive_tool_approvals,
+                    "browser_tools_enabled": bool(
+                        self.settings.browser_tools_enabled and self.browser_manager is not None
+                    ),
+                    "windows_companion_enabled": bool(
+                        self.settings.windows_companion_enabled
+                        and self.windows_companion_client is not None
+                    ),
                     "memory_tools_enabled": self.settings.memory_tools_enabled,
                     "memory_curation_enabled": bool(
                         self.settings.memory_tools_enabled and self.settings.memory_curation_enabled

@@ -46,6 +46,7 @@ from orbi.modules.mod04_runtime.prompts import (
     PromptLoader,
     PromptSection,
     build_conversation_context_guidance_section,
+    build_desktop_guidance_section,
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
 )
@@ -721,6 +722,15 @@ def build_agent_state_graph(
         )
         if choice_section is not None:
             dynamic_sections.append(choice_section)
+        desktop_section = build_desktop_guidance_section(
+            authorized_desktop_tool_ids=tuple(
+                tid for tid in authorized_by_id if tid.startswith("desktop.")
+            ),
+            has_notes_tools=has_notes_tools,
+            approvals_enabled=allow_approval_interrupts,
+        )
+        if desktop_section is not None:
+            dynamic_sections.append(desktop_section)
         if (
             dynamic_sections
             and raw_model_messages
@@ -1612,7 +1622,19 @@ def build_agent_state_graph(
             messages_out.append(
                 ModelMessage(
                     role=ModelRole.TOOL,
-                    content=json.dumps({"error": "APPROVAL_REQUIRED", "detail": str(exc)}),
+                    content=json.dumps(
+                        {
+                            "error": "APPROVAL_REQUIRED",
+                            "detail": str(exc),
+                            "guidance": (
+                                "Human approval is required for this sensitive action, but "
+                                "interactive sensitive-tool approvals are currently disabled "
+                                "(ORBI_ALLOW_SENSITIVE_TOOL_APPROVALS=false). Do NOT substitute "
+                                "another tool or claim the action succeeded; explain clearly to the "
+                                "user that sensitive tool approvals must be enabled."
+                            ),
+                        }
+                    ),
                     tool_call_id=call_id,
                     tool_name=tool_id,
                     provenance="internal_trusted",

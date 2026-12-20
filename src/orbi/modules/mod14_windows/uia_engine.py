@@ -116,6 +116,17 @@ def _safe_iface(wrapper: Any, attr_name: str) -> Any:
         return None
 
 
+def _escape_pywinauto_type_keys(text: str) -> str:
+    """Escape pywinauto ``type_keys`` special syntax characters so text is typed literally."""
+    out: list[str] = []
+    for ch in text:
+        if ch in ("{", "}", "+", "^", "%", "~", "(", ")"):
+            out.append("{" + ch + "}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _read_wrapper_text(wrapper: Any) -> str:
     """Safely extract accessible text/value from a UIA wrapper (never raw password)."""
     if _is_password_element(wrapper):
@@ -823,14 +834,24 @@ class WindowsUIAEngine:
                 else:
                     target.set_focus()
                     target.type_keys("^a{BACKSPACE}", pause=0.02)
-                    target.type_keys(text_val, with_spaces=True, with_newlines=True, pause=0.01)
+                    target.type_keys(
+                        _escape_pywinauto_type_keys(text_val),
+                        with_spaces=True,
+                        with_newlines=True,
+                        pause=0.01,
+                    )
                     method_used = "focused_type_keys"
             except Exception as exc:
                 # Fallback for Document controls (e.g. Windows 11 Notepad RichEdit) where ValuePattern is absent.
                 try:
                     target.set_focus()
                     target.type_keys("^a{BACKSPACE}", pause=0.02)
-                    target.type_keys(text_val, with_spaces=True, with_newlines=True, pause=0.01)
+                    target.type_keys(
+                        _escape_pywinauto_type_keys(text_val),
+                        with_spaces=True,
+                        with_newlines=True,
+                        pause=0.01,
+                    )
                     method_used = "focused_type_keys"
                 except Exception as exc2:
                     raise CompanionOperationError(

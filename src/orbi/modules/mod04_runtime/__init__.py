@@ -68,6 +68,7 @@ from orbi.modules.mod04_runtime.prompts import (
     PromptLoadError,
     PromptSection,
     build_conversation_context_guidance_section,
+    build_desktop_guidance_section,
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
 )
@@ -126,6 +127,7 @@ __all__ = [
     "VerificationArgumentMappingError",
     "build_agent_state_graph",
     "build_conversation_context_guidance_section",
+    "build_desktop_guidance_section",
     "build_interaction_request_choice_tool_spec",
     "build_interactive_choice_guidance_section",
     "build_memory_guidance_section",

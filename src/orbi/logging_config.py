@@ -345,6 +345,9 @@ def _format_pretty_event_summary(
         parts = [
             f"model={meta.get('model_provider')}/{meta.get('model_name')}",
             f"telegram={meta.get('telegram_mode') if meta.get('telegram_enabled') else 'off'}",
+            f"approvals={meta.get('allow_sensitive_tool_approvals')}",
+            f"windows_companion={meta.get('windows_companion_enabled')}",
+            f"browser={meta.get('browser_tools_enabled')}",
             f"conv_mem={meta.get('conversation_memory_enabled')}",
             f"memory_tools={meta.get('memory_tools_enabled')}",
             f"memory_curation={meta.get('memory_curation_enabled')}",
