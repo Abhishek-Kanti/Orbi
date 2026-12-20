@@ -468,6 +468,32 @@ def _build_cohere_v2_tools(authorized_tools: Sequence[ToolSchemaSpec]) -> list[A
     return cohere_tools
 
 
+def _is_cohere_thinking_required_error(exc: BaseException) -> bool:
+    """Return True when Cohere rejects ``thinking=disabled`` on a mandatory-thinking model."""
+    status = getattr(exc, "status_code", None)
+    if status is not None and int(status) != 400:
+        return False
+    detail = f"{_format_provider_error_detail(exc)} {exc}".lower()
+    return "thinking must be enabled" in detail
+
+
+def _build_cohere_extraction_thinking(
+    max_output_tokens: int | None,
+    *,
+    thinking_required: bool,
+) -> Any:
+    """Build Cohere V2 ``Thinking`` payload for ``memory_extraction``."""
+    from cohere.types import Thinking
+
+    if not thinking_required:
+        return Thinking(type="disabled")
+    if isinstance(max_output_tokens, int) and max_output_tokens > 0:
+        budget = min(256, max(64, max_output_tokens // 4))
+    else:
+        budget = 256
+    return Thinking(type="enabled", token_budget=budget)
+
+
 def _normalize_message_content(raw_content: Any) -> str:
     if raw_content is None:
         return ""
@@ -479,6 +505,8 @@ def _normalize_message_content(raw_content: Any) -> str:
             if isinstance(block, str):
                 parts.append(block)
             elif isinstance(block, Mapping):
+                if str(block.get("type") or "").lower() in ("reasoning", "thinking"):
+                    continue
                 text = block.get("text")
                 if isinstance(text, str):
                     parts.append(text)
@@ -915,6 +943,7 @@ class LangChainChatModelAdapter:
         )
         self._retry_in_adapter = bool(retry_in_adapter)
         self._sleep_fn = sleep_fn
+        self._cohere_requires_thinking = False
         if self._provider_name == "cohere" and _is_cohere_chat_model(self._chat_model):
             _configure_cohere_v2_compatibility(self._chat_model)
 
@@ -994,6 +1023,7 @@ class LangChainChatModelAdapter:
         started: float,
         task_id: Any,
         corr_id: Any,
+        allow_cohere_thinking_fallback: bool = False,
     ) -> tuple[Any, int]:
         effective_max_retries = self._max_retries if self._retry_in_adapter else 0
         attempt = 0
@@ -1001,6 +1031,8 @@ class LangChainChatModelAdapter:
             try:
                 return runnable.invoke(lc_messages), attempt
             except Exception as exc:
+                if allow_cohere_thinking_fallback and _is_cohere_thinking_required_error(exc):
+                    raise
                 duration_ms = (time.monotonic() - started) * 1000.0
                 (
                     api_code,
@@ -1087,18 +1119,21 @@ class LangChainChatModelAdapter:
         }
 
         runnable: Any = self._chat_model
+        cohere_extraction_disabled_attempted = False
+        cohere_bind_kwargs: dict[str, Any] = {}
+        raw_max_out = request.metadata.get("max_output_tokens")
         if self._provider_name == "cohere" and _is_cohere_chat_model(self._chat_model):
-            cohere_bind_kwargs: dict[str, Any] = {}
             if tool_decls:
                 cohere_bind_kwargs["tools"] = _build_cohere_v2_tools(request.authorized_tools)
             if request.model_profile == "memory_extraction":
-                # Disable native reasoning tokens for deterministic JSON memory extraction
-                # and forward the configured output ceiling so Cohere models do not burn
-                # the extraction budget on hidden thinking blocks.
-                from cohere.types import Thinking
-
-                cohere_bind_kwargs["thinking"] = Thinking(type="disabled")
-                raw_max_out = request.metadata.get("max_output_tokens")
+                # Prefer disabled thinking for deterministic JSON extraction on models that
+                # allow it, and fall back to bounded thinking (<=256 tokens) on mandatory-thinking
+                # models such as command-a-plus-05-2026.
+                cohere_extraction_disabled_attempted = not self._cohere_requires_thinking
+                cohere_bind_kwargs["thinking"] = _build_cohere_extraction_thinking(
+                    raw_max_out if isinstance(raw_max_out, int) else None,
+                    thinking_required=self._cohere_requires_thinking,
+                )
                 if isinstance(raw_max_out, int) and raw_max_out > 0:
                     cohere_bind_kwargs["max_tokens"] = raw_max_out
             if cohere_bind_kwargs:
@@ -1106,13 +1141,50 @@ class LangChainChatModelAdapter:
         elif tool_decls:
             runnable = self._chat_model.bind_tools(tool_decls)
 
-        ai_message, retries_used = self._invoke_with_retries(
-            runnable=runnable,
-            lc_messages=lc_messages,
-            started=started,
-            task_id=task_id,
-            corr_id=corr_id,
-        )
+        try:
+            ai_message, retries_used = self._invoke_with_retries(
+                runnable=runnable,
+                lc_messages=lc_messages,
+                started=started,
+                task_id=task_id,
+                corr_id=corr_id,
+                allow_cohere_thinking_fallback=cohere_extraction_disabled_attempted,
+            )
+        except Exception as exc:
+            if cohere_extraction_disabled_attempted and _is_cohere_thinking_required_error(exc):
+                self._cohere_requires_thinking = True
+                fallback_thinking = _build_cohere_extraction_thinking(
+                    raw_max_out if isinstance(raw_max_out, int) else None,
+                    thinking_required=True,
+                )
+                cohere_bind_kwargs["thinking"] = fallback_thinking
+                log_event(
+                    _LOGGER,
+                    logging.INFO,
+                    "model.cohere.thinking_required_fallback",
+                    (
+                        f"Cohere model {self._model_name!r} requires thinking enabled; "
+                        f"retrying extraction with token_budget={getattr(fallback_thinking, 'token_budget', None)}"
+                    ),
+                    module="MOD-04",
+                    task_id=task_id,
+                    correlation_id=corr_id,
+                    metadata={
+                        "provider": self._provider_name,
+                        "model_name": self._model_name,
+                        "token_budget": getattr(fallback_thinking, "token_budget", None),
+                    },
+                )
+                runnable = self._chat_model.bind(**cohere_bind_kwargs)
+                ai_message, retries_used = self._invoke_with_retries(
+                    runnable=runnable,
+                    lc_messages=lc_messages,
+                    started=started,
+                    task_id=task_id,
+                    corr_id=corr_id,
+                )
+            else:
+                raise
 
         if not isinstance(ai_message, AIMessage):
             content_text = _normalize_message_content(getattr(ai_message, "content", ""))

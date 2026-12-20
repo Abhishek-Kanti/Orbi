@@ -1260,6 +1260,61 @@ def test_extraction_output_budget_and_cohere_thinking_disabled_binding() -> None
     adapter.generate(normal_req)
     assert bind_calls == []
 
+    # Mandatory-thinking Cohere model (e.g. command-a-plus-05-2026) rejects thinking=disabled
+    # with HTTP 400 -> adapter automatically retries with bounded Thinking(type='enabled', token_budget=256),
+    # caches the capability so subsequent extraction calls do not hit 400, and strips reasoning blocks.
+    mandatory_binds: list[dict[str, Any]] = []
+
+    class _MandatoryThinkingError(Exception):
+        status_code = 400
+        body = {"message": "invalid request: thinking must be enabled for this model."}
+
+    class _MandatoryThinkingRunnable:
+        def __init__(self, kwargs: dict[str, Any]) -> None:
+            self._kwargs = kwargs
+
+        def invoke(self, _msgs: Any) -> AIMessage:
+            if getattr(self._kwargs.get("thinking"), "type", None) == "disabled":
+                raise _MandatoryThinkingError(
+                    "invalid request: thinking must be enabled for this model."
+                )
+            return AIMessage(
+                content=[
+                    {"type": "reasoning", "text": "hidden chain of thought"},
+                    {"type": "text", "text": '{"candidates": []}'},
+                ],
+                usage_metadata={"input_tokens": 50, "output_tokens": 80, "total_tokens": 130},
+                response_metadata={"finish_reason": "COMPLETE"},
+            )
+
+    class _MandatoryChatCohere:
+        def bind(self, **kwargs: Any) -> _MandatoryThinkingRunnable:
+            mandatory_binds.append(kwargs)
+            return _MandatoryThinkingRunnable(kwargs)
+
+    _MandatoryChatCohere.__name__ = "ChatCohere"
+    _MandatoryChatCohere.__module__ = "langchain_cohere.chat_models"
+
+    mandatory_adapter = LangChainChatModelAdapter(
+        _MandatoryChatCohere(),  # type: ignore[arg-type]
+        provider_name="cohere",
+        model_name="command-a-plus-05-2026",
+    )
+    resp1 = mandatory_adapter.generate(ext_req)
+    assert resp1.content == '{"candidates": []}'
+    assert len(mandatory_binds) == 2
+    assert getattr(mandatory_binds[0]["thinking"], "type", None) == "disabled"
+    assert getattr(mandatory_binds[1]["thinking"], "type", None) == "enabled"
+    assert getattr(mandatory_binds[1]["thinking"], "token_budget", None) == 256
+
+    # Second call uses cached thinking-required flag directly (1 bind, zero 400 errors).
+    mandatory_binds.clear()
+    resp2 = mandatory_adapter.generate(ext_req)
+    assert resp2.content == '{"candidates": []}'
+    assert len(mandatory_binds) == 1
+    assert getattr(mandatory_binds[0]["thinking"], "type", None) == "enabled"
+    assert getattr(mandatory_binds[0]["thinking"], "token_budget", None) == 256
+
     # ModelMemoryExtractor succeeds at 1,100 completion tokens under default 1,600 limit,
     # and still rejects 1,700 completion tokens with EXTRACTION_TOKEN_LIMIT_EXCEEDED
     utterance = "I prefer working on backend and AI systems rather than frontend."
