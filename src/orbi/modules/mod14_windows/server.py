@@ -9,8 +9,10 @@ import os
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
+from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -633,83 +635,127 @@ def run_companion_server(
         vision_retention_dir=vision_retention_dir,
     )
     app = create_companion_app(service)
+    log_event(
+        _LOGGER,
+        logging.INFO,
+        "companion.started",
+        f"Windows Companion listening on http://{bind_host}:{int(port)}",
+        module="MOD-14",
+        metadata={
+            "host": bind_host,
+            "port": int(port),
+            "allowed_apps": list(policy.allowed_app_names),
+            "vision_provider": vision_backend.provider_name,
+        },
+    )
     uvicorn.run(app, host=bind_host, port=int(port), log_level="warning")
+
+
+def _load_companion_env(env_file: str | None) -> dict[str, str]:
+    """Load non-empty key/value defaults from ``.env`` (``os.environ`` always takes precedence)."""
+    merged: dict[str, str] = {}
+    if env_file:
+        path = Path(env_file)
+        if path.is_file():
+            for k, v in dotenv_values(path).items():
+                if k and v is not None:
+                    merged[str(k)] = str(v)
+    for k, v in os.environ.items():
+        merged[k] = v
+    return merged
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for ``orbi-companion``."""
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--env-file", default=".env")
+    pre_parser.add_argument("--no-env-file", action="store_true", default=False)
+    pre_args, _ = pre_parser.parse_known_args(argv)
+    env = _load_companion_env(None if pre_args.no_env_file else pre_args.env_file)
+
     parser = argparse.ArgumentParser(
         prog="orbi-companion",
         description="Orbi MOD-14 standalone local Windows Companion (Zone 3: Native + UIA).",
     )
     parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env file for defaults (default: .env in working directory; os.environ overrides).",
+    )
+    parser.add_argument(
+        "--no-env-file",
+        action="store_true",
+        default=False,
+        help="Do not load defaults from .env; read only process environment and CLI flags.",
+    )
+    parser.add_argument(
         "--host",
-        default=os.environ.get("ORBI_WINDOWS_COMPANION_HOST", "127.0.0.1"),
+        default=env.get("ORBI_WINDOWS_COMPANION_HOST", "127.0.0.1"),
         help="Local loopback bind host (default: 127.0.0.1; non-loopback rejected).",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("ORBI_WINDOWS_COMPANION_PORT", "8765")),
+        default=int(env.get("ORBI_WINDOWS_COMPANION_PORT", "8765")),
         help="Local TCP port (default: 8765).",
     )
     parser.add_argument(
         "--secret",
-        default=os.environ.get("ORBI_WINDOWS_COMPANION_SECRET", ""),
+        default=env.get("ORBI_WINDOWS_COMPANION_SECRET", ""),
         help="Shared HMAC secret (>=16 chars; defaults to ORBI_WINDOWS_COMPANION_SECRET).",
     )
     parser.add_argument(
         "--allowed-apps",
-        default=os.environ.get("ORBI_WINDOWS_ALLOWED_APPS"),
+        default=env.get("ORBI_WINDOWS_ALLOWED_APPS"),
         help="Comma-separated allowlisted apps (e.g. 'notepad.exe,calc.exe').",
     )
     parser.add_argument(
         "--allowed-folders",
-        default=os.environ.get("ORBI_WINDOWS_ALLOWED_FOLDERS"),
+        default=env.get("ORBI_WINDOWS_ALLOWED_FOLDERS"),
         help="Semicolon-separated allowlisted folder roots.",
     )
     parser.add_argument(
         "--action-timeout",
         type=float,
-        default=float(os.environ.get("ORBI_WINDOWS_ACTION_TIMEOUT_SECONDS", "10.0")),
+        default=float(env.get("ORBI_WINDOWS_ACTION_TIMEOUT_SECONDS", "10.0")),
         help="Per-action UIA/Vision timeout in seconds (default: 10.0).",
     )
     parser.add_argument(
         "--vision-provider",
-        default=os.environ.get("ORBI_WINDOWS_VISION_PROVIDER", "disabled"),
+        default=env.get("ORBI_WINDOWS_VISION_PROVIDER", "disabled"),
         help="Tier-3 vision backend ('disabled', 'ollama', 'openai_compatible', 'google_genai', 'local_color_region').",
     )
     parser.add_argument(
         "--vision-model",
-        default=os.environ.get("ORBI_WINDOWS_VISION_MODEL"),
+        default=env.get("ORBI_WINDOWS_VISION_MODEL"),
         help="Model name for the configured Tier-3 vision provider.",
     )
     parser.add_argument(
         "--vision-base-url",
-        default=os.environ.get("ORBI_WINDOWS_VISION_BASE_URL"),
+        default=env.get("ORBI_WINDOWS_VISION_BASE_URL"),
         help="Base URL for Ollama or OpenAI-compatible vision provider.",
     )
     parser.add_argument(
         "--vision-min-confidence",
         type=float,
-        default=float(os.environ.get("ORBI_WINDOWS_VISION_MIN_CONFIDENCE", "0.85")),
+        default=float(env.get("ORBI_WINDOWS_VISION_MIN_CONFIDENCE", "0.85")),
         help="Minimum confidence floor for Vision clicks (default: 0.85).",
     )
     parser.add_argument(
         "--vision-snapshot-ttl",
         type=float,
-        default=float(os.environ.get("ORBI_WINDOWS_VISION_SNAPSHOT_TTL_SECONDS", "30.0")),
+        default=float(env.get("ORBI_WINDOWS_VISION_SNAPSHOT_TTL_SECONDS", "30.0")),
         help="Maximum screenshot freshness lifetime in seconds (default: 30.0).",
     )
     parser.add_argument(
         "--vision-retention-dir",
-        default=os.environ.get("ORBI_WINDOWS_VISION_RETENTION_DIR"),
+        default=env.get("ORBI_WINDOWS_VISION_RETENTION_DIR"),
         help="Optional bounded directory for temporary vision screenshots (default: memory-only).",
     )
     parser.add_argument(
         "--vision-allow-external",
         action="store_true",
-        default=os.environ.get("ORBI_WINDOWS_VISION_ALLOW_EXTERNAL", "").strip().lower()
+        default=env.get("ORBI_WINDOWS_VISION_ALLOW_EXTERNAL", "").strip().lower()
         in ("1", "true", "yes"),
         help="Explicit opt-in permitting screenshots to be sent to a configured remote vision provider.",
     )
@@ -720,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    vision_api_key = os.environ.get("ORBI_WINDOWS_VISION_API_KEY", "").strip() or None
+    vision_api_key = env.get("ORBI_WINDOWS_VISION_API_KEY", "").strip() or None
     secrets_to_mask = tuple(s for s in (args.secret, vision_api_key) if s)
     configure_logging(
         OrbiSettings(_env_file=None, log_to_file=False, log_to_console=True),

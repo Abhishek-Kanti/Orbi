@@ -887,3 +887,57 @@ def test_telegram_companion_offline_returns_meaningful_error_no_notes_substituti
             await container.stop()
 
     asyncio.run(_run())
+
+
+def test_orbi_companion_cli_loads_dotenv_file_defaults(tmp_path: Path) -> None:
+    """``orbi-companion`` reads ORBI_WINDOWS_* settings from .env while letting os.environ override."""
+    port = _find_free_loopback_port()
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                f"ORBI_WINDOWS_COMPANION_PORT={port}",
+                f"ORBI_WINDOWS_COMPANION_SECRET={_COMPANION_SECRET}",
+                "ORBI_WINDOWS_ALLOWED_APPS=notepad.exe,calc.exe",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    log_path = tmp_path / "dotenv_companion.log"
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("ORBI_WINDOWS_")
+    }
+    log_handle = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [*_companion_executable(), "--env-file", str(env_file)],
+        env=clean_env,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                resp = httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=1.0)
+                if resp.status_code == 200 and resp.json().get("status") == "ok":
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.15)
+        assert ready, f"orbi-companion failed to boot from .env: {log_path.read_text(errors='replace')[-800:]}"
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+        log_handle.close()
