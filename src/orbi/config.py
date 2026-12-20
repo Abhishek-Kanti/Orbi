@@ -615,7 +615,10 @@ class OrbiSettings(BaseSettings):
     )
     allow_sensitive_tool_approvals: bool = Field(
         default=False,
-        description="Keep False in v0.1 so SENSITIVE_WRITE and IRREVERSIBLE remain blocked in MOD-08.",
+        description=(
+            "Opt-in flag (ORBI_ALLOW_SENSITIVE_TOOL_APPROVALS) enabling ADR-004 human-in-the-loop "
+            "approvals for SENSITIVE_WRITE and IRREVERSIBLE tools (requires approval_hmac_secret >= 16 chars)."
+        ),
     )
     api_host: str = Field(default="127.0.0.1")
     api_port: int = Field(default=8000, ge=1, le=65535)
@@ -744,13 +747,13 @@ class OrbiSettings(BaseSettings):
             raise ValueError(
                 "memory_openfga_hygiene_repair_quota must be <= memory_openfga_hygiene_batch_size"
             )
-        if not self.approval_hmac_secret.get_secret_value().strip():
+        hmac_val = self.approval_hmac_secret.get_secret_value().strip()
+        if not hmac_val:
             raise ValueError("approval_hmac_secret must not be empty")
-        if self.allow_sensitive_tool_approvals:
+        if self.allow_sensitive_tool_approvals and len(hmac_val) < 16:
             raise ValueError(
-                "allow_sensitive_tool_approvals=True is not supported in Orbi v0.1: "
-                "SENSITIVE_WRITE and IRREVERSIBLE tools must remain hard-blocked until "
-                "the v0.2 Telegram approval UI is implemented"
+                "allow_sensitive_tool_approvals=True requires approval_hmac_secret "
+                "to be at least 16 non-whitespace characters"
             )
         if self.memory_extraction_auto_supersede:
             raise ValueError(

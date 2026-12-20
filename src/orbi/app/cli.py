@@ -73,6 +73,8 @@ def format_status_report(data: dict[str, Any]) -> str:
         ),
     ]
     pending = runtime.get("pending_interactions_count")
+    approvals_on = bool(runtime.get("sensitive_tool_approvals_enabled"))
+    lines.append(f"  Approvals (ADR-004): {'enabled' if approvals_on else 'disabled'}")
     if pending is not None:
         lines.append(f"  Pending interactions: {pending}")
     return "\n".join(lines)
@@ -138,6 +140,18 @@ def _prompt_interaction_response(
     title = interaction.get("title")
     if title:
         print(f"\n[{title}]", file=out)
+    approval = interaction.get("approval")
+    if isinstance(approval, dict):
+        print(
+            f"  Action: {approval.get('tool_id')}@{approval.get('tool_version')} "
+            f"({approval.get('sensitivity_tier') or 'SENSITIVE'})",
+            file=out,
+        )
+        print(f"  Target: {approval.get('target_resource')}", file=out)
+        print(
+            f"  Policy v{approval.get('policy_version')} | Expires: {approval.get('expires_at')}",
+            file=out,
+        )
     prompt_text = interaction.get("prompt") or interaction.get("rendered_text") or "Input required:"
     print(f"Orbi asks: {prompt_text}", file=out)
 

@@ -135,12 +135,10 @@ class ToolExecutionGateway:
         max_verification_probes_per_task: int = DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK,
         _v02_approval_execution_unlock_token: str | None = None,
     ) -> None:
-        if allow_sensitive_tool_execution and (
-            _v02_approval_execution_unlock_token != "ORBI_V02_HITL_TEST_HARNESS_ONLY"
-        ):
+        self._approval_hmac_secret = _coerce_secret(approval_hmac_secret)
+        if allow_sensitive_tool_execution and self._approval_hmac_secret is None:
             raise ValueError(
-                "allow_sensitive_tool_execution=True is prohibited in the Orbi v0.1 runtime: "
-                "SENSITIVE_WRITE and IRREVERSIBLE tools must remain hard-blocked until v0.2"
+                "allow_sensitive_tool_execution=True requires a non-empty approval_hmac_secret"
             )
         if (
             isinstance(max_verification_probes_per_task, bool)
@@ -158,7 +156,6 @@ class ToolExecutionGateway:
         self._task_state = task_state
         self._audit_service = audit_service
         self._clock = clock or _default_clock
-        self._approval_hmac_secret = _coerce_secret(approval_hmac_secret)
         self._allow_sensitive_tool_execution = bool(allow_sensitive_tool_execution)
         self._max_verification_probes_per_task = int(max_verification_probes_per_task)
         self._adapters: dict[str, ToolAdapter] = {}

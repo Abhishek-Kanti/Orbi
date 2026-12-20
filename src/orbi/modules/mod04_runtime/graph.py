@@ -81,7 +81,12 @@ from orbi.modules.mod08_gateway import (
     VerificationProbeIntent,
 )
 from orbi.modules.mod09_authz import ToolDiscoveryService, format_ref
-from orbi.modules.mod15_audit import AuditOutcome, AuditService, VerificationAuditEventType
+from orbi.modules.mod15_audit import (
+    AuditOutcome,
+    AuditService,
+    VerificationAuditEventType,
+    redact_audit_details,
+)
 
 _LOGGER = logging.getLogger("orbi.mod04_runtime")
 _MEMORY_SEARCH_TOOL_ID = "memory.search"
@@ -382,12 +387,10 @@ def build_agent_state_graph(
     _v02_approval_execution_unlock_token: str | None = None,
 ) -> Any:
     """Construct and compile the bounded MOD-04 ``StateGraph`` over ``PostgresSaver``."""
-    if allow_approval_interrupts and (
-        _v02_approval_execution_unlock_token != "ORBI_V02_HITL_TEST_HARNESS_ONLY"
-    ):
+    _ = _v02_approval_execution_unlock_token
+    if allow_approval_interrupts and getattr(task_manager, "_approval_hmac_secret", None) is None:
         raise ValueError(
-            "allow_approval_interrupts=True is prohibited in the Orbi v0.1 runtime: "
-            "SENSITIVE_WRITE and IRREVERSIBLE tools must remain hard-blocked until v0.2"
+            "allow_approval_interrupts=True requires task_manager.approval_hmac_secret to be configured"
         )
     timer = clock or time.monotonic
     mem_assembler = memory_context_assembler or MemoryContextAssembler(MemoryContextBudget())
@@ -1221,13 +1224,40 @@ def build_agent_state_graph(
                 steps_executed=list(state.get("steps_executed") or []),
             )
 
+        canonical_target = format_ref("resource", target_res)
+        sanitized_args = redact_audit_details(arguments)
+        args_preview = json.dumps(sanitized_args, sort_keys=True, default=str)
+        if len(args_preview) > 500:
+            args_preview = args_preview[:497] + "..."
+        prompt_summary = (
+            f"Approve executing `{tool_def.tool_id}@{tool_def.tool_version}` "
+            f"({tool_def.sensitivity_tier.value}) on `{canonical_target}`?\n"
+            f"Arguments: `{args_preview}`"
+        )
         prompt_payload = {
+            "presentation_kind": PresentationKind.APPROVAL.value,
+            "title": f"Approval Required: {tool_def.display_name or tool_def.tool_id}",
+            "prompt": prompt_summary,
             "tool_id": tool_def.tool_id,
             "tool_version": tool_def.tool_version,
             "sensitivity_tier": tool_def.sensitivity_tier.value,
-            "target_resource": format_ref("resource", target_res),
+            "target_resource": canonical_target,
             "logical_step_id": logical_step_id,
-            "arguments": arguments,
+            "arguments": sanitized_args,
+            "options": [
+                {
+                    "option_id": "approve",
+                    "label": "Approve",
+                    "decision": "APPROVE",
+                    "style": "primary",
+                },
+                {
+                    "option_id": "reject",
+                    "label": "Reject",
+                    "decision": "REJECT",
+                    "style": "danger",
+                },
+            ],
         }
         _check_lease_alive(cfg)
         prep = task_manager.prepare_suspension(

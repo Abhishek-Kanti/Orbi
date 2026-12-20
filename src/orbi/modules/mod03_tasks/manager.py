@@ -331,6 +331,21 @@ def _normalize_prompt_payload(
             raise ValueError(f"page_size must be an integer between 1 and {_MAX_PAGE_SIZE}")
 
     raw_options = payload.get("options")
+    if raw_options is None and interaction_type == InteractionType.APPROVAL:
+        raw_options = [
+            {
+                "option_id": "approve",
+                "label": "Approve",
+                "decision": ApprovalDecision.APPROVE.value,
+                "style": "primary",
+            },
+            {
+                "option_id": "reject",
+                "label": "Reject",
+                "decision": ApprovalDecision.REJECT.value,
+                "style": "danger",
+            },
+        ]
     if raw_options is not None:
         if not isinstance(raw_options, list):
             raise ValueError("prompt_payload.options must be a list when provided")
@@ -1196,6 +1211,22 @@ class TaskManager:
 
             interaction_id = uuid4()
             inter_expires_at = expires_at
+            approval_expires_at: datetime | None = None
+            if approval_spec is not None:
+                ttl_secs = (
+                    approval_spec.ttl_seconds
+                    if approval_spec.ttl_seconds is not None
+                    else self._default_approval_ttl_seconds
+                )
+                if ttl_secs < 1:
+                    raise ValueError("approval ttl_seconds must be >= 1")
+                approval_expires_at = pg_now + timedelta(seconds=ttl_secs)
+                if inter_expires_at is not None and inter_expires_at < approval_expires_at:
+                    approval_expires_at = inter_expires_at
+                if task.expires_at is not None and task.expires_at < approval_expires_at:
+                    approval_expires_at = task.expires_at
+                if inter_expires_at is None or approval_expires_at < inter_expires_at:
+                    inter_expires_at = approval_expires_at
             if task.expires_at is not None and (
                 inter_expires_at is None or task.expires_at < inter_expires_at
             ):
@@ -1255,18 +1286,7 @@ class TaskManager:
                     conn,
                     approval_spec=approval_spec,
                 )
-                ttl_secs = (
-                    approval_spec.ttl_seconds
-                    if approval_spec.ttl_seconds is not None
-                    else self._default_approval_ttl_seconds
-                )
-                if ttl_secs < 1:
-                    raise ValueError("approval ttl_seconds must be >= 1")
-                approval_expires_at = pg_now + timedelta(seconds=ttl_secs)
-                if expires_at is not None and expires_at < approval_expires_at:
-                    approval_expires_at = expires_at
-                if task.expires_at is not None and task.expires_at < approval_expires_at:
-                    approval_expires_at = task.expires_at
+                assert approval_expires_at is not None
 
                 approval_id = uuid4()
                 binding_digest = compute_approval_binding_digest(
@@ -2077,6 +2097,19 @@ class TaskManager:
 
             if interaction.status == InteractionStatus.RESPONDED:
                 stored_payload = interaction.response_payload or {}
+                effective_replay_decision = decision
+                if (
+                    interaction.interaction_type == InteractionType.APPROVAL
+                    and effective_replay_decision is None
+                    and selected_option_id is not None
+                ):
+                    matched_replay_opt = _resolve_option_by_id(
+                        interaction.prompt_payload, selected_option_id
+                    )
+                    if matched_replay_opt is not None and matched_replay_opt.get("decision") is not None:
+                        effective_replay_decision = ApprovalDecision(
+                            str(matched_replay_opt["decision"])
+                        )
                 if (
                     expected_interaction_version is not None
                     and expected_interaction_version != interaction.interaction_version - 1
@@ -2101,9 +2134,9 @@ class TaskManager:
                         f"Interaction {interaction_id} was already responded to with a different option"
                     )
                 if (
-                    decision is not None
+                    effective_replay_decision is not None
                     and stored_payload.get("decision") is not None
-                    and stored_payload.get("decision") != decision.value
+                    and stored_payload.get("decision") != effective_replay_decision.value
                 ):
                     raise InvalidTaskStateTransitionError(
                         f"Interaction {interaction_id} was already responded to with a different decision"

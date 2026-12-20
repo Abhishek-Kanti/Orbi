@@ -13,6 +13,8 @@ from orbi.db.pool import DatabasePools
 from orbi.logging_config import log_context, log_event
 from orbi.modules.mod01_telegram import OwnerBootstrapResult
 from orbi.modules.mod03_tasks import (
+    ApprovalDecision,
+    ApprovalRecord,
     InteractionRecord,
     InteractionStatus,
     InteractionType,
@@ -85,6 +87,7 @@ def serialize_interaction_view(
     interaction: InteractionRecord,
     *,
     delivery_service: DeliveryService,
+    approval: ApprovalRecord | None = None,
 ) -> dict[str, Any]:
     """Serialize an owner-scoped interaction without leaking approval HMAC or internal secrets."""
     payload = interaction.prompt_payload if isinstance(interaction.prompt_payload, Mapping) else {}
@@ -99,14 +102,21 @@ def serialize_interaction_view(
                 item: dict[str, Any] = {"option_id": oid, "label": label}
                 if opt.get("value") is not None:
                     item["value"] = str(opt["value"])
+                if opt.get("decision") is not None:
+                    item["decision"] = str(opt["decision"])
                 options.append(item)
             else:
                 options.append({"option_id": f"o{idx}", "label": str(opt)})
+    elif interaction.interaction_type == InteractionType.APPROVAL:
+        options = [
+            {"option_id": "approve", "label": "Approve", "decision": ApprovalDecision.APPROVE.value},
+            {"option_id": "reject", "label": "Reject", "decision": ApprovalDecision.REJECT.value},
+        ]
 
     raw_title = payload.get("title")
     title = str(raw_title).strip() if isinstance(raw_title, str) and raw_title.strip() else None
 
-    return {
+    view: dict[str, Any] = {
         "interaction_id": str(interaction.interaction_id),
         "task_id": str(interaction.task_id),
         "execution_id": str(interaction.execution_id),
@@ -122,6 +132,20 @@ def serialize_interaction_view(
         "expires_at": interaction.expires_at.isoformat() if interaction.expires_at else None,
         "created_at": interaction.created_at.isoformat(),
     }
+    if approval is not None:
+        # Expose strictly non-secret action-binding metadata (never signature_hmac or binding_digest).
+        view["approval"] = {
+            "approval_id": str(approval.approval_id),
+            "tool_id": approval.tool_id,
+            "tool_version": approval.tool_version,
+            "sensitivity_tier": str(payload.get("sensitivity_tier") or ""),
+            "target_resource": approval.target_resource,
+            "arguments": dict(payload.get("arguments") or {}) if isinstance(payload.get("arguments"), Mapping) else {},
+            "policy_version": approval.policy_version,
+            "status": approval.status.value,
+            "expires_at": approval.expires_at.isoformat(),
+        }
+    return view
 
 
 def serialize_delivery_receipt(receipt: DeliveryReceipt) -> dict[str, Any]:
@@ -349,6 +373,7 @@ class LocalChatService:
                 active_interaction = serialize_interaction_view(
                     inter,
                     delivery_service=self._delivery_service,
+                    approval=self._lookup_approval_for_interaction(inter),
                 )
 
         reply_text: str | None = None
@@ -423,21 +448,45 @@ class LocalChatService:
             inter = self._task_manager.get_interaction(row["interaction_id"])
             if inter is not None and inter.status == InteractionStatus.PENDING:
                 views.append(
-                    serialize_interaction_view(inter, delivery_service=self._delivery_service)
+                    serialize_interaction_view(
+                        inter,
+                        delivery_service=self._delivery_service,
+                        approval=self._lookup_approval_for_interaction(inter),
+                    )
                 )
         return views
+
+    def _lookup_approval_for_interaction(
+        self,
+        interaction: InteractionRecord,
+    ) -> ApprovalRecord | None:
+        if interaction.interaction_type != InteractionType.APPROVAL:
+            return None
+        with self._pools.app_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT approval_id
+                FROM orbi_app.approval_requests
+                WHERE interaction_id = %s AND tenant_id = %s
+                """,
+                (interaction.interaction_id, self._owner.tenant_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._task_manager.get_approval(row["approval_id"])
 
     def respond_to_interaction(
         self,
         *,
         interaction_id: UUID,
+        decision: str | None = None,
         selected_option_id: str | None = None,
         answer: str | None = None,
         response_payload: Mapping[str, Any] | None = None,
         expected_interaction_version: int | None = None,
         correlation_id: UUID | None = None,
     ) -> dict[str, Any]:
-        """Submit an owner-scoped response via MOD-03 (full OpenFGA + CAS enforcement)."""
+        """Submit an owner-scoped response via MOD-03 (full OpenFGA + ADR-004 + CAS enforcement)."""
         existing = self._task_manager.get_interaction(interaction_id)
         if existing is None or existing.tenant_id != self._owner.tenant_id:
             raise LocalChatNotFoundError(f"Interaction {interaction_id} not found")
@@ -448,23 +497,29 @@ class LocalChatService:
             or task.owner_user_id != self._owner.owner_user_id
         ):
             raise LocalChatNotFoundError(f"Interaction {interaction_id} not found")
-        if existing.interaction_type == InteractionType.APPROVAL:
-            raise LocalChatValidationError(
-                "Approval interactions are not enabled on local chat in v0.1-I1"
-            )
+
+        parsed_decision: ApprovalDecision | None = None
+        if decision is not None and decision.strip():
+            try:
+                parsed_decision = ApprovalDecision(decision.strip().upper())
+            except ValueError:
+                raise LocalChatValidationError(
+                    f"Unsupported approval decision {decision!r}; expected APPROVE or REJECT"
+                ) from None
 
         merged_payload: dict[str, Any] = dict(response_payload or {})
         if answer is not None and "answer" not in merged_payload:
             merged_payload["answer"] = answer
 
-        if selected_option_id is None and not merged_payload:
+        if parsed_decision is None and selected_option_id is None and not merged_payload:
             raise LocalChatValidationError(
-                "Must provide selected_option_id, answer, or response_payload"
+                "Must provide decision, selected_option_id, answer, or response_payload"
             )
 
         submission = self._task_manager.submit_interaction_response(
             interaction_id=interaction_id,
             responder_user_id=self._owner.owner_user_id,
+            decision=parsed_decision,
             response_payload=merged_payload,
             expected_tenant_id=self._owner.tenant_id,
             expected_interaction_version=expected_interaction_version,
@@ -475,6 +530,12 @@ class LocalChatService:
             "interaction_id": str(submission.interaction.interaction_id),
             "task_id": str(submission.task.task_id),
             "status": submission.interaction.status.value,
+            "approval_id": (
+                str(submission.approval.approval_id) if submission.approval is not None else None
+            ),
+            "approval_status": (
+                submission.approval.status.value if submission.approval is not None else None
+            ),
             "task_status": submission.task.status.value,
             "interaction_version": submission.interaction.interaction_version,
             "idempotent_replay": submission.idempotent_replay,

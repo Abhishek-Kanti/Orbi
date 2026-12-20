@@ -280,12 +280,10 @@ class AgentRuntime:
         allow_approval_interrupts: bool = False,
         _v02_approval_execution_unlock_token: str | None = None,
     ) -> None:
-        if allow_approval_interrupts and (
-            _v02_approval_execution_unlock_token != "ORBI_V02_HITL_TEST_HARNESS_ONLY"
-        ):
+        _ = _v02_approval_execution_unlock_token
+        if allow_approval_interrupts and getattr(task_manager, "_approval_hmac_secret", None) is None:
             raise ValueError(
-                "allow_approval_interrupts=True is prohibited in the Orbi v0.1 runtime: "
-                "SENSITIVE_WRITE and IRREVERSIBLE tools must remain hard-blocked until v0.2"
+                "allow_approval_interrupts=True requires task_manager.approval_hmac_secret to be configured"
             )
         self._pools = pools
         self._settings = settings

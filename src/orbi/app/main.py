@@ -8,7 +8,7 @@ import sys
 import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import uvicorn
@@ -58,6 +58,7 @@ class LocalChatRequest(BaseModel):
 class LocalInteractionRespondRequest(BaseModel):
     """Request payload for ``POST /api/v1/interactions/{interaction_id}/respond``."""
 
+    decision: Literal["APPROVE", "REJECT"] | None = Field(default=None)
     selected_option_id: str | None = Field(default=None, max_length=64)
     answer: str | None = Field(default=None, max_length=8000)
     response_payload: dict[str, Any] | None = Field(default=None)
@@ -316,6 +317,7 @@ def create_app(
             result = await asyncio.to_thread(
                 local_chat.respond_to_interaction,
                 interaction_id=interaction_id,
+                decision=body.decision,
                 selected_option_id=body.selected_option_id,
                 answer=body.answer,
                 response_payload=body.response_payload,

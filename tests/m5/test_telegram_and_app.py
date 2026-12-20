@@ -1027,33 +1027,47 @@ def test_v01_sensitive_tool_config_override_rejected_at_config_and_startup(
     m0_settings: OrbiSettings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify no env var, config override, or direct gateway/runtime construction can enable sensitive tools in v0.1."""
-    # 1. Explicit constructor override is rejected by OrbiSettings validation
-    with pytest.raises(ValueError, match="allow_sensitive_tool_approvals=True is not supported in Orbi v0.1"):
+    """Verify sensitive tool approvals stay disabled by default and fail closed when HMAC config is missing/weak."""
+    # 1. Default settings keep allow_sensitive_tool_approvals=False
+    default_settings = OrbiSettings(_env_file=None)
+    assert default_settings.allow_sensitive_tool_approvals is False
+
+    # 2. Enabling allow_sensitive_tool_approvals=True with weak (<16 char) HMAC secret is rejected
+    with pytest.raises(ValueError, match="approval_hmac_secret"):
         OrbiSettings(
             _env_file=None,
             database_url=m0_settings.database_url,
             openfga_api_url=m0_settings.openfga_api_url,
             allow_sensitive_tool_approvals=True,
+            approval_hmac_secret="too-short",
         )
 
-    # 2. Environment variable override ORBI_ALLOW_SENSITIVE_TOOL_APPROVALS=true is rejected
+    # 3. Environment variable override ORBI_ALLOW_SENSITIVE_TOOL_APPROVALS=true with weak secret is rejected
     monkeypatch.setenv("ORBI_ALLOW_SENSITIVE_TOOL_APPROVALS", "true")
-    with pytest.raises(ValueError, match="allow_sensitive_tool_approvals=True is not supported in Orbi v0.1"):
+    monkeypatch.setenv("ORBI_APPROVAL_HMAC_SECRET", "short-key")
+    with pytest.raises(ValueError, match="approval_hmac_secret"):
         OrbiSettings(_env_file=None)
     monkeypatch.delenv("ORBI_ALLOW_SENSITIVE_TOOL_APPROVALS", raising=False)
+    monkeypatch.delenv("ORBI_APPROVAL_HMAC_SECRET", raising=False)
 
-    # 3. Even if a caller bypasses Pydantic validation via model_construct / attribute mutation,
+    # 4. Even if a caller bypasses Pydantic validation via model_copy with a weak secret,
     # OrbiRuntimeContainer.start() refuses to start and fails closed.
-    bypassed_settings = m0_settings.model_copy(update={"allow_sensitive_tool_approvals": True})
+    from pydantic import SecretStr
+
+    bypassed_settings = m0_settings.model_copy(
+        update={
+            "allow_sensitive_tool_approvals": True,
+            "approval_hmac_secret": SecretStr("short"),
+        }
+    )
     bad_container = OrbiRuntimeContainer(bypassed_settings)
-    with pytest.raises(RuntimeError, match="Refusing to start Orbi v0.1 with allow_sensitive_tool_approvals=True"):
+    with pytest.raises(RuntimeError, match="ORBI_APPROVAL_HMAC_SECRET"):
         asyncio.run(bad_container.start())
     assert bad_container.is_started is False
     assert bad_container.pools is None
 
-    # 4. Direct construction of ToolExecutionGateway, AgentRuntime, or build_agent_state_graph
-    # with allow_sensitive_tool_execution=True / allow_approval_interrupts=True is rejected in v0.1.
+    # 5. Direct construction of ToolExecutionGateway, AgentRuntime, or build_agent_state_graph
+    # with allow_sensitive_tool_execution=True / allow_approval_interrupts=True fails closed without HMAC secret.
     from orbi.modules.mod03_tasks import PostgresTaskStateStore, TaskManager
     from orbi.modules.mod04_runtime import AgentRuntime, OrbiPostgresCheckpointer, build_agent_state_graph
     from orbi.modules.mod06_agent_registry import AgentRegistry
@@ -1078,25 +1092,26 @@ def test_v01_sensitive_tool_config_override_rejected_at_config_and_startup(
         )
         assert default_gw._allow_sensitive_tool_execution is False
 
-        with pytest.raises(ValueError, match="allow_sensitive_tool_execution=True is prohibited in the Orbi v0.1 runtime"):
+        with pytest.raises(ValueError, match="approval_hmac_secret"):
             ToolExecutionGateway(
                 pools=db_pools,
                 tool_registry=tr,
                 authz_service=authz,
                 task_state=ts,
                 audit_service=audit,
+                approval_hmac_secret=None,
                 allow_sensitive_tool_execution=True,
             )
 
-        tm = TaskManager(db_pools, authz_service=authz, audit_service=audit, approval_hmac_secret=b"sec")
+        tm_no_secret = TaskManager(db_pools, authz_service=authz, audit_service=audit, approval_hmac_secret=None)
         disc = ToolDiscoveryService(ar, tr, authz)
         ckpt = OrbiPostgresCheckpointer(db_pools)
 
-        with pytest.raises(ValueError, match="allow_approval_interrupts=True is prohibited in the Orbi v0.1 runtime"):
+        with pytest.raises(ValueError, match="approval_hmac_secret"):
             AgentRuntime(
                 pools=db_pools,
                 settings=m0_settings,
-                task_manager=tm,
+                task_manager=tm_no_secret,
                 task_state=ts,
                 agent_registry=ar,
                 tool_registry=tr,
@@ -1109,13 +1124,13 @@ def test_v01_sensitive_tool_config_override_rejected_at_config_and_startup(
                 allow_approval_interrupts=True,
             )
 
-        with pytest.raises(ValueError, match="allow_approval_interrupts=True is prohibited in the Orbi v0.1 runtime"):
+        with pytest.raises(ValueError, match="approval_hmac_secret"):
             build_agent_state_graph(
                 model_adapter=StubModelAdapter(),
                 discovery_service=disc,
                 tool_registry=tr,
                 gateway=default_gw,
-                task_manager=tm,
+                task_manager=tm_no_secret,
                 task_state=ts,
                 audit_service=audit,
                 checkpointer=ckpt,

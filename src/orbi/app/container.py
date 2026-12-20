@@ -141,23 +141,14 @@ class OrbiRuntimeContainer:
 
     async def start(self) -> None:
         """Initialize pools, OpenFGA, checkpointer, registries, owner bootstrap, and workers."""
-        if self._started:
-            if self.settings.allow_sensitive_tool_approvals:
-                raise RuntimeError(
-                    "Refusing to run Orbi v0.1 with allow_sensitive_tool_approvals=True"
-                )
-            if self.gateway is not None and getattr(
-                self.gateway, "_allow_sensitive_tool_execution", False
-            ):
-                raise RuntimeError(
-                    "Refusing to run Orbi v0.1 with gateway._allow_sensitive_tool_execution=True"
-                )
-            return
-        if self.settings.allow_sensitive_tool_approvals:
+        hmac_secret_val = self.settings.approval_hmac_secret.get_secret_value().strip()
+        if self.settings.allow_sensitive_tool_approvals and len(hmac_secret_val) < 16:
             raise RuntimeError(
-                "Refusing to start Orbi v0.1 with allow_sensitive_tool_approvals=True: "
-                "SENSITIVE_WRITE and IRREVERSIBLE tools are unconditionally blocked until v0.2"
+                "Refusing to start Orbi with allow_sensitive_tool_approvals=True: "
+                "ORBI_APPROVAL_HMAC_SECRET must be at least 16 non-whitespace characters"
             )
+        if self._started:
+            return
         try:
             self.pools = DatabasePools(self.settings)
             await asyncio.to_thread(self.pools.open, wait=True, timeout=15.0)
@@ -215,7 +206,7 @@ class OrbiRuntimeContainer:
                 task_state=self.task_store,
                 audit_service=self.audit_service,
                 approval_hmac_secret=hmac_secret,
-                allow_sensitive_tool_execution=False,
+                allow_sensitive_tool_execution=self.settings.allow_sensitive_tool_approvals,
                 max_verification_probes_per_task=self.settings.max_verification_probes_per_task,
             )
 
@@ -457,7 +448,7 @@ class OrbiRuntimeContainer:
                 audit_service=self.audit_service,
                 instance_id=self.settings.instance_id,
                 checkpointer=self.checkpointer,
-                allow_approval_interrupts=False,
+                allow_approval_interrupts=self.settings.allow_sensitive_tool_approvals,
             )
 
             tg_token = resolve_telegram_bot_token(self.settings)
@@ -1155,6 +1146,7 @@ class OrbiRuntimeContainer:
                 "telegram_enabled": self.settings.telegram_enabled,
                 "telegram_polling": polling_ok,
                 "local_chat_ready": self.local_chat_service is not None,
+                "sensitive_tool_approvals_enabled": self.settings.allow_sensitive_tool_approvals,
                 "local_memory_profile": self.settings.local_memory_profile,
                 "conversation_memory_enabled": self.settings.conversation_memory_enabled,
                 "memory_tools_enabled": self.settings.memory_tools_enabled,
@@ -1229,6 +1221,7 @@ class OrbiRuntimeContainer:
             "runtime": {
                 "background_workers": self.settings.enable_background_workers,
                 "worker_lease_ttl_seconds": self.settings.worker_lease_ttl_seconds,
+                "sensitive_tool_approvals_enabled": self.settings.allow_sensitive_tool_approvals,
                 "pending_interactions_count": pending_interactions_count,
                 "local_api_token_configured": self.settings.local_api_token is not None,
             },

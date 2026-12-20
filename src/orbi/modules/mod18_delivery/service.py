@@ -287,11 +287,28 @@ class DeliveryService:
             or payload.get("question")
             or ""
         ).strip()
+        if not prompt_text and interaction.interaction_type == InteractionType.APPROVAL:
+            tool_id = str(payload.get("tool_id") or "").strip()
+            tool_version = str(payload.get("tool_version") or "").strip()
+            tier = str(payload.get("sensitivity_tier") or "").strip()
+            target = str(payload.get("target_resource") or "").strip()
+            if tool_id:
+                label = f"{tool_id}@{tool_version}" if tool_version else tool_id
+                detail_parts = [f"Approve executing `{label}`"]
+                if tier:
+                    detail_parts.append(f"({tier})")
+                if target:
+                    detail_parts.append(f"on `{target}`")
+                prompt_text = " ".join(detail_parts) + "?"
+        if not title and interaction.interaction_type == InteractionType.APPROVAL:
+            title = "Approval Required"
         sections: list[str] = []
         if title:
             sections.append(f"**{title}**")
         if prompt_text:
             sections.append(prompt_text)
+        if interaction.interaction_type == InteractionType.APPROVAL and interaction.expires_at is not None:
+            sections.append(f"_Expires at {interaction.expires_at.isoformat()}_")
         if page_buttons and total_pages > 1:
             sections.append(f"_Page {safe_page + 1} of {total_pages}_")
         raw_body = "\n\n".join(sections).strip() or "Input required to continue."

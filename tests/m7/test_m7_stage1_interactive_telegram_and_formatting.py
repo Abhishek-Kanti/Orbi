@@ -958,18 +958,19 @@ def test_m7_stage1_interactive_telegram_e2e_presentation_pagination_and_security
         assert res_edit_fail.outcome == IngressOutcome.ACCEPTED
         assert task_manager.get_interaction(choice_res.interaction.interaction_id).status == InteractionStatus.RESPONDED  # type: ignore[union-attr]
 
-        # --- D. All v0.1 safety locks remain intact during Stage 1 ---
-        with pytest.raises(ValueError, match="v0.2"):
-            _settings(allow_sensitive_tool_approvals=True)
+        # --- D. Approval configuration remains fail-closed without HMAC secret ---
+        with pytest.raises(ValueError, match="approval_hmac_secret"):
+            _settings(allow_sensitive_tool_approvals=True, approval_hmac_secret="short")
 
         task_store = PostgresTaskStateStore(pools, audit_service=audit_service)
-        with pytest.raises(ValueError, match="v0.2"):
+        with pytest.raises(ValueError, match="approval_hmac_secret"):
             ToolExecutionGateway(
                 pools=pools,
                 tool_registry=tool_registry,
                 authz_service=authz_service,
                 task_state=task_store,
                 audit_service=audit_service,
+                approval_hmac_secret=None,
                 allow_sensitive_tool_execution=True,
             )
 
@@ -982,13 +983,19 @@ def test_m7_stage1_interactive_telegram_e2e_presentation_pagination_and_security
             audit_service=audit_service,
             allow_sensitive_tool_execution=False,
         )
+        tm_no_secret = TaskManager(
+            pools,
+            authz_service=authz_service,
+            audit_service=audit_service,
+            approval_hmac_secret=None,
+        )
         checkpointer = OrbiPostgresCheckpointer(pools)
         checkpointer.setup_once()
-        with pytest.raises(ValueError, match="v0.2"):
+        with pytest.raises(ValueError, match="approval_hmac_secret"):
             AgentRuntime(
                 pools=pools,
                 settings=settings,
-                task_manager=task_manager,
+                task_manager=tm_no_secret,
                 task_state=task_store,
                 agent_registry=agent_registry,
                 tool_registry=tool_registry,
