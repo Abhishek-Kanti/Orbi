@@ -27,6 +27,12 @@ from orbi.modules.mod10_memory import (
     MemoryRetrievalPort,
     build_embedding_adapter,
 )
+from orbi.modules.mod13_browser import (
+    ALL_BROWSER_TOOL_IDS,
+    PlaywrightBrowserManager,
+    default_browser_resource_for_user,
+    register_browser_tools,
+)
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.tools import (
     MEMORY_FORGET_ID,
@@ -321,6 +327,50 @@ def provision_user_memory_curation_access(
     return mem_res
 
 
+def provision_user_browser_access(
+    authz_service: AuthorizationService,
+    *,
+    tenant_id: UUID,
+    user_id: UUID,
+    agent_id: str,
+    instance_id: str,
+    actor: str = "system:owner_bootstrap",
+    correlation_id: UUID | None = None,
+) -> str:
+    """Provision per-user browser resource and OpenFGA tuples for all MOD-13 browser tools."""
+    browser_res = default_browser_resource_for_user(user_id)
+    tuples: list[TupleKey] = [
+        TupleKey(
+            user=f"tenant:{tenant_id}",
+            relation="tenant",
+            object=f"resource:{browser_res}",
+        ),
+        TupleKey(
+            user=f"user:{user_id}",
+            relation="owner",
+            object=f"resource:{browser_res}",
+        ),
+    ]
+    for tid in ALL_BROWSER_TOOL_IDS:
+        tuples.extend(
+            [
+                TupleKey(user=f"agent:{agent_id}", relation="allowed_agent", object=f"tool:{tid}"),
+                TupleKey(user=f"user:{user_id}", relation="allowed_user", object=f"tool:{tid}"),
+                TupleKey(
+                    user=f"instance:{instance_id}",
+                    relation="allowed_instance",
+                    object=f"tool:{tid}",
+                ),
+            ]
+        )
+    authz_service.register_entity_tuples(
+        writes=tuples,
+        actor=actor,
+        correlation_id=correlation_id,
+    )
+    return browser_res
+
+
 def bootstrap_initial_owner(
     *,
     pools: DatabasePools,
@@ -333,6 +383,7 @@ def bootstrap_initial_owner(
     audit_service: AuditService,
     memory_retriever: MemoryRetrievalPort | None = None,
     memory_resolution_engine: MemoryResolutionEngine | None = None,
+    browser_manager: PlaywrightBrowserManager | None = None,
     task_manager: TaskManager | None = None,
     telegram_owner_user_id: int | None = None,
     correlation_id: UUID | None = None,
@@ -446,6 +497,18 @@ def bootstrap_initial_owner(
             )
             configured_tool_ids.append(MEMORY_SEARCH_ID)
 
+    browser_enabled = bool(settings.browser_tools_enabled and browser_manager is not None)
+    if browser_enabled:
+        assert browser_manager is not None
+        register_browser_tools(
+            tool_registry,
+            gateway,
+            browser_manager,
+            actor="system:owner_bootstrap",
+            correlation_id=corr_id,
+        )
+        configured_tool_ids.extend(ALL_BROWSER_TOOL_IDS)
+
     agent_registry.register_agent(
         AgentDefinition(
             agent_id=settings.default_agent_id,
@@ -461,6 +524,7 @@ def bootstrap_initial_owner(
     clock_res = default_clock_resource_for_tenant(tenant_id)
     notes_res = default_notes_resource_for_user(owner_user_id)
     memory_res: str | None = None
+    browser_res: str | None = None
 
     starter_tool_ids = (
         UTILITY_GET_CURRENT_TIME_ID,
@@ -539,6 +603,17 @@ def bootstrap_initial_owner(
                 correlation_id=corr_id,
             )
 
+    if browser_enabled:
+        browser_res = provision_user_browser_access(
+            authz_service,
+            tenant_id=tenant_id,
+            user_id=owner_user_id,
+            agent_id=settings.default_agent_id,
+            instance_id=settings.instance_id,
+            actor="system:owner_bootstrap",
+            correlation_id=corr_id,
+        )
+
     owner_binding_id: UUID | None = None
     if resolved_tg_owner_id is not None:
         ext_id = str(int(resolved_tg_owner_id))
@@ -578,4 +653,5 @@ def bootstrap_initial_owner(
         clock_resource_id=clock_res,
         notes_resource_id=notes_res,
         memory_resource_id=memory_res,
+        browser_resource_id=browser_res,
     )

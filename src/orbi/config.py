@@ -638,6 +638,55 @@ class OrbiSettings(BaseSettings):
         ),
     )
 
+    # I3 / MOD-13: Playwright Browser Automation (Zone 2, opt-in)
+    browser_tools_enabled: bool = Field(
+        default=False,
+        description=(
+            "Opt-in flag (ORBI_BROWSER_TOOLS_ENABLED) enabling MOD-13 Playwright Chromium "
+            "browser tools on the default agent and runtime container."
+        ),
+    )
+    browser_headless: bool = Field(
+        default=True,
+        description="Run Chromium in headless mode (True by default; set False for visible local takeover).",
+    )
+    browser_navigation_timeout_ms: int = Field(
+        default=20000,
+        ge=1000,
+        le=120000,
+        description="Navigation timeout in milliseconds for MOD-13 browser page loads.",
+    )
+    browser_action_timeout_ms: int = Field(
+        default=10000,
+        ge=500,
+        le=60000,
+        description="Element action timeout in milliseconds for MOD-13 click/fill operations.",
+    )
+    browser_max_sessions_per_user: int = Field(
+        default=2,
+        ge=1,
+        le=10,
+        description="Maximum concurrent isolated Chromium contexts permitted per user.",
+    )
+    browser_session_idle_ttl_seconds: float = Field(
+        default=900.0,
+        ge=30.0,
+        le=7200.0,
+        description="Idle lifetime in seconds before a browser session is automatically closed.",
+    )
+    browser_allowed_domains: str | None = Field(
+        default=None,
+        description=(
+            "Optional comma-separated allowlist of bare domain names (e.g. 'example.com,docs.python.org') "
+            "enforced across browser navigations and redirects."
+        ),
+    )
+    browser_screenshot_dir: str = Field(
+        default="artifacts/browser_screenshots",
+        min_length=1,
+        description="Local directory where MOD-13 stores owner-scoped browser screenshots.",
+    )
+
     # Operational JSON Logging (separate from MOD-15 security audit log)
     log_level: LogLevel = Field(
         default="INFO",
@@ -769,6 +818,10 @@ class OrbiSettings(BaseSettings):
             raise ValueError(
                 "memory_extraction_enabled=True requires memory_tools_enabled=True"
             )
+        if self.browser_allowed_domains is not None and self.browser_allowed_domains.strip():
+            from orbi.modules.mod13_browser.security import normalize_domain_allowlist
+
+            normalize_domain_allowlist(self.browser_allowed_domains)
         if self.telegram_enabled:
             token = (
                 self.telegram_bot_token.get_secret_value().strip()

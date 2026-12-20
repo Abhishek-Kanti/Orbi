@@ -23,6 +23,7 @@ from orbi.modules.mod03_tasks import (
     TaskStatus,
 )
 from orbi.modules.mod09_authz import AuthorizationService
+from orbi.modules.mod13_browser import ALL_BROWSER_TOOL_IDS, default_browser_resource_for_user
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.modules.mod18_delivery import DeliveryReceipt, DeliveryService
 from orbi.tools import (
@@ -188,6 +189,7 @@ class LocalChatService:
         memory_tools_enabled: bool = False,
         memory_curation_enabled: bool = False,
         conversation_memory_enabled: bool = False,
+        browser_tools_enabled: bool = False,
     ) -> None:
         self._pools = pools
         self._owner = owner
@@ -199,6 +201,7 @@ class LocalChatService:
         self._memory_tools_enabled = bool(memory_tools_enabled)
         self._memory_curation_enabled = bool(memory_tools_enabled and memory_curation_enabled)
         self._conversation_memory_enabled = bool(conversation_memory_enabled)
+        self._browser_tools_enabled = bool(browser_tools_enabled)
 
     @property
     def owner(self) -> OwnerBootstrapResult:
@@ -272,6 +275,13 @@ class LocalChatService:
                 if self._memory_curation_enabled:
                     tool_target_resources[MEMORY_REMEMBER_ID] = mem_res
                     tool_target_resources[MEMORY_FORGET_ID] = mem_res
+            if self._browser_tools_enabled:
+                browser_res = (
+                    self._owner.browser_resource_id
+                    or default_browser_resource_for_user(self._owner.owner_user_id)
+                )
+                for b_tid in ALL_BROWSER_TOOL_IDS:
+                    tool_target_resources[b_tid] = browser_res
 
             with self._pools.app_connection() as conn:
                 resolved_conversation_id: UUID | None = None

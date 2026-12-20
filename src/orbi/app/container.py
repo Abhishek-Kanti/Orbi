@@ -57,6 +57,7 @@ from orbi.modules.mod10_memory import (
     build_embedding_adapter,
     build_memory_extractor,
 )
+from orbi.modules.mod13_browser import BrowserNetworkPolicy, PlaywrightBrowserManager
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.modules.mod18_delivery import (
     ChannelSenderPort,
@@ -80,6 +81,7 @@ class OrbiRuntimeContainer:
         embedding_adapter: EmbeddingPort | None = None,
         memory_extractor: MemoryExtractorPort | None = None,
         graph_projection_adapters: Mapping[str, DerivedGraphProjectionSyncPort] | None = None,
+        browser_manager: PlaywrightBrowserManager | None = None,
     ) -> None:
         self.settings = settings
         self._injected_model_adapter = model_adapter
@@ -89,6 +91,7 @@ class OrbiRuntimeContainer:
         self._injected_graph_projection_adapters = (
             dict(graph_projection_adapters) if graph_projection_adapters else None
         )
+        self._injected_browser_manager = browser_manager
 
         self.pools: DatabasePools | None = None
         self.checkpointer: OrbiPostgresCheckpointer | None = None
@@ -114,6 +117,7 @@ class OrbiRuntimeContainer:
         self.entity_resolver: EntityResolver | None = None
         self.memory_extractor: MemoryExtractorPort | None = None
         self.memory_extraction_worker: MemoryExtractionWorker | None = None
+        self.browser_manager: PlaywrightBrowserManager | None = None
         self.binding_repo: ChannelBindingRepository | None = None
         self.owner_bootstrap: OwnerBootstrapResult | None = None
         self.model_selector: ModelSelector | None = None
@@ -360,6 +364,19 @@ class OrbiRuntimeContainer:
                     vector_min_cosine_similarity=self.settings.memory_vector_min_cosine_similarity,
                 )
 
+            if self.settings.browser_tools_enabled:
+                self.browser_manager = self._injected_browser_manager or PlaywrightBrowserManager(
+                    network_policy=BrowserNetworkPolicy(
+                        allowed_domains=self.settings.browser_allowed_domains,
+                    ),
+                    headless=self.settings.browser_headless,
+                    navigation_timeout_ms=self.settings.browser_navigation_timeout_ms,
+                    action_timeout_ms=self.settings.browser_action_timeout_ms,
+                    max_sessions_per_user=self.settings.browser_max_sessions_per_user,
+                    session_idle_ttl_seconds=self.settings.browser_session_idle_ttl_seconds,
+                    screenshot_dir=self.settings.browser_screenshot_dir,
+                )
+
             self.binding_repo = ChannelBindingRepository(self.pools)
             self.owner_bootstrap = await asyncio.to_thread(
                 bootstrap_initial_owner,
@@ -373,6 +390,7 @@ class OrbiRuntimeContainer:
                 audit_service=self.audit_service,
                 memory_retriever=self.memory_retriever,
                 memory_resolution_engine=self.memory_resolution_engine,
+                browser_manager=self.browser_manager,
                 task_manager=self.task_manager,
             )
 
@@ -517,6 +535,9 @@ class OrbiRuntimeContainer:
                     self.settings.memory_tools_enabled and self.settings.memory_curation_enabled
                 ),
                 conversation_memory_enabled=self.settings.conversation_memory_enabled,
+                browser_tools_enabled=bool(
+                    self.settings.browser_tools_enabled and self.browser_manager is not None
+                ),
             )
 
             self.telegram_ingress = TelegramIngressService(
@@ -532,6 +553,9 @@ class OrbiRuntimeContainer:
                     self.settings.memory_tools_enabled and self.settings.memory_curation_enabled
                 ),
                 conversation_memory_enabled=self.settings.conversation_memory_enabled,
+                browser_tools_enabled=bool(
+                    self.settings.browser_tools_enabled and self.browser_manager is not None
+                ),
                 delivery_service=self.delivery_service,
                 channel_sender=active_channel_sender,
             )
@@ -688,6 +712,13 @@ class OrbiRuntimeContainer:
                 except Exception:
                     _LOGGER.debug("Ignoring EmbeddingAdapter close error", exc_info=True)
             self.embedding_adapter = None
+        if self.browser_manager is not None:
+            try:
+                await asyncio.to_thread(self.browser_manager.close_all)
+            except Exception:
+                _LOGGER.debug("Ignoring PlaywrightBrowserManager close error", exc_info=True)
+            self.browser_manager = None
+
         self.local_chat_service = None
         self.memory_retriever = None
         self.memory_resolution_engine = None
@@ -1147,6 +1178,8 @@ class OrbiRuntimeContainer:
                 "telegram_polling": polling_ok,
                 "local_chat_ready": self.local_chat_service is not None,
                 "sensitive_tool_approvals_enabled": self.settings.allow_sensitive_tool_approvals,
+                "browser_tools_enabled": self.settings.browser_tools_enabled,
+                "browser_ready": self.browser_manager is not None,
                 "local_memory_profile": self.settings.local_memory_profile,
                 "conversation_memory_enabled": self.settings.conversation_memory_enabled,
                 "memory_tools_enabled": self.settings.memory_tools_enabled,

@@ -1139,6 +1139,12 @@ def build_agent_state_graph(
         logical_key = str(clarif.get("logical_key") or f"clarify:{state['execution_id']}")
         prompt_payload = dict(clarif.get("prompt") or {"question": "Clarification needed"})
         expires_at = datetime.now(timezone.utc) + timedelta(seconds=clarification_ttl_secs)
+        interaction_type = InteractionType(
+            str(clarif.get("interaction_type") or InteractionType.CLARIFICATION.value)
+        )
+        waiting_reason = WaitingReason(
+            str(clarif.get("waiting_reason") or WaitingReason.USER_CLARIFICATION.value)
+        )
 
         _check_lease_alive(cfg)
         task_manager.prepare_suspension(
@@ -1146,8 +1152,8 @@ def build_agent_state_graph(
             worker_id=worker_id,
             claim_epoch=claim_epoch,
             logical_interaction_key=logical_key,
-            interaction_type=InteractionType.CLARIFICATION,
-            waiting_reason=WaitingReason.USER_CLARIFICATION,
+            interaction_type=interaction_type,
+            waiting_reason=waiting_reason,
             prompt_payload=prompt_payload,
             expires_at=expires_at,
             correlation_id=corr_id,
@@ -1156,7 +1162,11 @@ def build_agent_state_graph(
         resume_payload = interrupt(prompt_payload)
         _check_lease_alive(cfg)
         steps_executed = list(state.get("steps_executed") or [])
-        steps_executed.append("clarification_interrupt")
+        steps_executed.append(
+            "session_handoff_interrupt"
+            if interaction_type == InteractionType.SESSION_HANDOFF
+            else "clarification_interrupt"
+        )
         messages_out = list(state.get("messages") or [])
         tool_call_id = clarif.get("tool_call_id")
         if tool_call_id is not None and str(tool_call_id).strip():
@@ -1168,6 +1178,18 @@ def build_agent_state_graph(
                     tool_call_id=str(tool_call_id),
                     tool_name=str(clarif.get("tool_name") or INTERACTION_REQUEST_CHOICE_ACTION),
                     provenance="user_interaction",
+                ).to_dict()
+            )
+        elif interaction_type == InteractionType.SESSION_HANDOFF:
+            handoff_obs = _resolve_choice_resume_observation(prompt_payload, resume_payload)
+            messages_out.append(
+                ModelMessage(
+                    role=ModelRole.USER,
+                    content=(
+                        f"Human takeover completed ({json.dumps(handoff_obs, default=str)}). "
+                        "If the user completed the barrier, re-check the current browser page before continuing; "
+                        "if cancelled, stop without retrying the blocked action."
+                    ),
                 ).to_dict()
             )
         else:
@@ -1839,6 +1861,83 @@ def build_agent_state_graph(
                 provenance=result.provenance.value,
             ).to_dict()
         )
+
+        # Safe-stop human takeover pause (e.g. CAPTCHA or authentication wall from MOD-13).
+        if (
+            isinstance(observed_output, Mapping)
+            and observed_output.get("human_takeover_required") is True
+        ):
+            barrier = (
+                dict(observed_output.get("barrier") or {})
+                if isinstance(observed_output.get("barrier"), Mapping)
+                else {}
+            )
+            barrier_kind = str(barrier.get("kind") or "HUMAN_VERIFICATION")
+            barrier_reason = str(
+                barrier.get("reason")
+                or "Human verification or authentication is required before continuing."
+            )
+            barrier_url = str(barrier.get("url") or observed_output.get("url") or "")
+            # Abort any remaining queued tool calls in this batch so the agent never acts past a barrier.
+            for skipped_tc in list(state.get("queued_tool_calls") or []):
+                messages_out.append(
+                    ModelMessage(
+                        role=ModelRole.TOOL,
+                        content=json.dumps(
+                            {
+                                "status": "PAUSED_FOR_HUMAN_TAKEOVER",
+                                "executed": False,
+                                "reason": barrier_reason,
+                            }
+                        ),
+                        tool_call_id=str(skipped_tc["call_id"]),
+                        tool_name=str(skipped_tc["tool_id"]),
+                        provenance="internal_trusted",
+                    ).to_dict()
+                )
+            prompt_lines = [barrier_reason]
+            if barrier_url:
+                prompt_lines.append(f"Page: {barrier_url}")
+            prompt_lines.append(
+                "Please complete this step manually, then select Resume to continue or Cancel to stop."
+            )
+            return {
+                "messages": messages_out,
+                "last_tool_result": tool_result_summary,
+                "pending_tool_call": None,
+                "queued_tool_calls": [],
+                "pending_approval_id": None,
+                "tool_retry_count": 0,
+                "pending_clarification": {
+                    "logical_key": f"handoff:{execution_id}:{logical_step_id}",
+                    "interaction_type": InteractionType.SESSION_HANDOFF.value,
+                    "waiting_reason": WaitingReason.SESSION_HANDOFF.value,
+                    "prompt": {
+                        "presentation_kind": PresentationKind.CONFIRMATION.value,
+                        "title": f"Human Takeover Required ({barrier_kind})",
+                        "prompt": "\n".join(prompt_lines),
+                        "barrier": barrier,
+                        "options": [
+                            {
+                                "option_id": "resume",
+                                "label": "I completed it — Resume",
+                                "value": "resume",
+                                "style": "primary",
+                            },
+                            {
+                                "option_id": "cancel",
+                                "label": "Cancel",
+                                "value": "cancel",
+                                "style": "danger",
+                            },
+                        ],
+                    },
+                },
+                "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+                "next_route": "clarify",
+                "steps_executed": steps_executed,
+            }
+
         return _drain_next_queued_tool_or_reason(
             state,
             cfg,
@@ -2583,6 +2682,7 @@ def build_agent_state_graph(
         _route_next,
         {
             "reason": "reason",
+            "clarify": "clarify",
             "execute_tool": "execute_tool",
             "verify_step": "verify_step",
             "approval": "approval",

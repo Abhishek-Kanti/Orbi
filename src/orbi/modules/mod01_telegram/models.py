@@ -76,3 +76,4 @@ class OwnerBootstrapResult:
     clock_resource_id: str
     notes_resource_id: str
     memory_resource_id: str | None = None
+    browser_resource_id: str | None = None

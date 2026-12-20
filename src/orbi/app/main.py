@@ -38,6 +38,7 @@ from orbi.modules.mod03_tasks import (
     TaskStatus,
 )
 from orbi.modules.mod04_runtime import ModelAdapterPort
+from orbi.modules.mod13_browser import PlaywrightBrowserManager
 from orbi.modules.mod18_delivery import ChannelSenderPort
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -156,6 +157,7 @@ def create_app(
     settings: OrbiSettings | None = None,
     model_adapter: ModelAdapterPort | None = None,
     channel_sender: ChannelSenderPort | None = None,
+    browser_manager: PlaywrightBrowserManager | None = None,
     container: OrbiRuntimeContainer | None = None,
 ) -> FastAPI:
     """Construct the FastAPI v0.1 Orbi Core application with clean lifecycle management."""
@@ -164,6 +166,7 @@ def create_app(
         resolved_settings,
         model_adapter=model_adapter,
         channel_sender=channel_sender,
+        browser_manager=browser_manager,
     )
 
     @asynccontextmanager

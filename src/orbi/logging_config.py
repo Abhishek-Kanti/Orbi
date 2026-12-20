@@ -89,6 +89,8 @@ _MODULE_PREFIX_MAP: tuple[tuple[str, str], ...] = (
     ("orbi.modules.mod09", "MOD-09"),
     ("orbi.mod10", "MOD-10"),
     ("orbi.modules.mod10", "MOD-10"),
+    ("orbi.mod13", "MOD-13"),
+    ("orbi.modules.mod13", "MOD-13"),
     ("orbi.mod15", "MOD-15"),
     ("orbi.modules.mod15", "MOD-15"),
     ("orbi.mod18", "MOD-18"),
