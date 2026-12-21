@@ -32,6 +32,8 @@ from orbi.modules.mod04_runtime import (
     ModelAdapterPort,
     ModelSelector,
     OrbiPostgresCheckpointer,
+    StartupMemoryBudget,
+    StartupMemoryContextProvider,
     resolve_cohere_api_key,
     resolve_gemini_api_key,
 )
@@ -503,6 +505,19 @@ class OrbiRuntimeContainer:
                     sensitive_policy=self.settings.memory_extraction_sensitive_policy,
                 )
 
+            startup_memory_provider: StartupMemoryContextProvider | None = None
+            if (
+                self.settings.memory_tools_enabled
+                and self.settings.memory_startup_context_enabled
+                and (self.memory_store is not None or self.memory_retriever is not None)
+            ):
+                startup_memory_provider = StartupMemoryContextProvider(
+                    memory_store=self.memory_store,
+                    memory_retriever=self.memory_retriever,
+                    budget=StartupMemoryBudget.from_settings(self.settings),
+                    enabled=True,
+                )
+
             self.agent_runtime = AgentRuntime(
                 pools=self.pools,
                 settings=self.settings,
@@ -514,6 +529,7 @@ class OrbiRuntimeContainer:
                 gateway=self.gateway,
                 model_adapter=self.model_adapter,
                 model_selector=None if self._injected_model_adapter is not None else self.model_selector,
+                startup_memory_provider=startup_memory_provider,
                 audit_service=self.audit_service,
                 instance_id=self.settings.instance_id,
                 checkpointer=self.checkpointer,

@@ -65,6 +65,7 @@ from orbi.modules.mod10_memory.models import (
     GraphPathProjection,
     GraphTraversalResult,
     MemoryAuthContext,
+    MemoryCategory,
     MemoryEdgeProjection,
     MemoryEmbeddingRecord,
     MemoryEntityProjection,
@@ -74,11 +75,13 @@ from orbi.modules.mod10_memory.models import (
     OpenFGAHygieneSummary,
     OutboxPruneSummary,
     ResolutionOrigin,
+    StartupPreferencesResult,
     SyncState,
     TemporalConstraint,
     TemporalQueryMode,
     TrustTier,
     VisibilityScope,
+    normalize_memory_category,
 )
 from orbi.modules.mod10_memory.policy import MemoryVisibilityPolicy
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
@@ -227,6 +230,7 @@ _MEMORY_UNIT_COLUMNS = """
     openfga_hygiene_state,
     openfga_hygiene_checked_at,
     openfga_hygiene_last_error,
+    memory_category,
     created_at,
     updated_at
 """
@@ -327,6 +331,9 @@ def _row_to_memory_unit(row: Mapping[str, Any]) -> MemoryUnit:
         ),
         openfga_hygiene_checked_at=row.get("openfga_hygiene_checked_at"),
         openfga_hygiene_last_error=row.get("openfga_hygiene_last_error"),
+        memory_category=(
+            str(row["memory_category"]) if row.get("memory_category") is not None else None
+        ),
     )
 
 
@@ -506,6 +513,121 @@ class MemoryFoundationStore:
             graph_query_port=self._graph_query_port,
         )
 
+    def retrieve_startup_preferences(
+        self,
+        *,
+        auth_ctx: MemoryAuthContext,
+        max_items: int = 5,
+        categories: Sequence[str] = (
+            MemoryCategory.PREFERENCE.value,
+            MemoryCategory.CONSTRAINT.value,
+            MemoryCategory.FACT.value,
+        ),
+        now_utc: datetime | None = None,
+    ) -> StartupPreferencesResult:
+        """Retrieve bounded, OpenFGA-authorized startup preferences & durable facts.
+
+        Enforces:
+        - Active beliefs only (``deletion_state = 'ACTIVE'``, ``recorded_to IS NULL``,
+          and non-expired ``valid_to``).
+        - Non-sensitive only (``is_sensitive = FALSE``).
+        - Trusted tiers only (excludes ``untrusted_external``); explicit preferences strictly
+          outrank inferred preferences.
+        - Mandatory fail-closed OpenFGA verification via ``BranchAuthzFilter``.
+        """
+        resolved_max = max(1, min(25, int(max_items)))
+        norm_cats = [
+            c
+            for c in (normalize_memory_category(raw, strict=False) for raw in categories)
+            if c is not None
+        ]
+        if not norm_cats:
+            return StartupPreferencesResult(items=(), failed_closed=False, reason="EMPTY_CATEGORIES")
+
+        resolved_now = now_utc or datetime.now(timezone.utc)
+        overfetch = min(max(resolved_max * 6, 30), 150)
+
+        with self._pools.memory_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_MEMORY_UNIT_COLUMNS}
+                FROM orbi_memory.memory_units
+                WHERE tenant_id = %s
+                  AND deletion_state = 'ACTIVE'
+                  AND recorded_to IS NULL
+                  AND valid_from <= %s
+                  AND (valid_to IS NULL OR valid_to > %s)
+                  AND is_sensitive = FALSE
+                  AND trust_tier IN ('system_verified', 'user_explicit', 'user_inferred')
+                  AND memory_category = ANY(%s)
+                  AND (visibility_scope <> 'private_user' OR owner_principal = %s)
+                  AND (
+                      (content IS NOT NULL AND char_length(btrim(content)) > 0)
+                      OR (summary IS NOT NULL AND char_length(btrim(summary)) > 0)
+                  )
+                ORDER BY
+                    CASE memory_category
+                        WHEN 'preference' THEN 0
+                        WHEN 'constraint' THEN 1
+                        WHEN 'fact' THEN 2
+                        ELSE 3
+                    END ASC,
+                    CASE trust_tier
+                        WHEN 'system_verified' THEN 0
+                        WHEN 'user_explicit' THEN 1
+                        WHEN 'user_inferred' THEN 2
+                        ELSE 3
+                    END ASC,
+                    confirmation_count DESC,
+                    confidence DESC,
+                    updated_at DESC,
+                    memory_unit_id ASC
+                LIMIT %s
+                """,
+                (
+                    auth_ctx.tenant_id,
+                    resolved_now,
+                    resolved_now,
+                    norm_cats,
+                    auth_ctx.actor_principal,
+                    overfetch,
+                ),
+            ).fetchall()
+
+        if not rows:
+            return StartupPreferencesResult(items=(), failed_closed=False, reason="EMPTY")
+
+        ordered_units = [_row_to_memory_unit(r) for r in rows]
+        candidate_ids = [u.memory_unit_id for u in ordered_units]
+
+        gate = self._authz_gate.filter_authorized_active_ids(
+            auth_ctx=auth_ctx,
+            candidate_ids=candidate_ids,
+            active_belief_only=True,
+        )
+        if gate.failed_closed:
+            return StartupPreferencesResult(
+                items=(),
+                failed_closed=True,
+                reason=gate.reason,
+            )
+
+        allowed_set = set(gate.authorized_ids)
+        authorized_units = tuple(
+            u for u in ordered_units if u.memory_unit_id in allowed_set
+        )[:resolved_max]
+        cat_counts: dict[str, int] = {}
+        for u in authorized_units:
+            cname = u.memory_category or "uncategorized"
+            cat_counts[cname] = cat_counts.get(cname, 0) + 1
+
+        return StartupPreferencesResult(
+            items=authorized_units,
+            failed_closed=False,
+            reason="OK" if authorized_units else "EMPTY",
+            category_counts=cat_counts,
+        )
+
     def create_memory_unit(
         self,
         *,
@@ -564,6 +686,13 @@ class MemoryFoundationStore:
 
         resolved_visibility = decision.resolved_visibility
         sharing_basis = decision.sharing_basis
+        # Normalize canonical memory_category cleanly while allowing custom ApprovedSharingRule
+        # tags (e.g. 'household_groceries') when an explicit approved_sharing_rule_id is present.
+        persisted_category = normalize_memory_category(
+            category,
+            strict=(approved_sharing_rule_id is None),
+            fallback=None,
+        )
         owner_principal = format_ref("user", created_by_user_id)
         tenant_ref = format_ref("tenant", tenant_id)
 
@@ -629,11 +758,12 @@ class MemoryFoundationStore:
                     valid_to,
                     recorded_from,
                     deletion_state,
-                    sync_state
+                    sync_state,
+                    memory_category
                 )
                 VALUES (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    '[]'::jsonb, 1, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE', 'PENDING_OUTBOX'
+                    '[]'::jsonb, 1, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE', 'PENDING_OUTBOX', %s
                 )
                 RETURNING {_MEMORY_UNIT_COLUMNS}
                 """,
@@ -657,6 +787,7 @@ class MemoryFoundationStore:
                     resolved_valid_from,
                     valid_to,
                     now_utc,
+                    persisted_category,
                 ),
             ).fetchone()
             assert row is not None

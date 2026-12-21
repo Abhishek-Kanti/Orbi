@@ -365,6 +365,8 @@ class AgentRuntimeState(TypedDict, total=False):
     stored_output_refs: list[str]
     tool_output_refs_by_call_id: dict[str, str]
     task_working_state: dict[str, Any] | None
+    startup_context_sections: list[dict[str, str]]
+    startup_memory_metrics: dict[str, Any] | None
     enabled_tool_families: list[str]
     tool_discovery_calls_used: int
     pending_step_verification: dict[str, Any] | None
@@ -799,6 +801,11 @@ def build_agent_state_graph(
                 }
 
         raw_model_messages = [ModelMessage.from_dict(m) for m in (state.get("messages") or [])]
+        raw_startup_sections = [
+            PromptSection(title=str(item["title"]), content=str(item["content"]))
+            for item in (state.get("startup_context_sections") or ())
+            if isinstance(item, Mapping) and item.get("title") and item.get("content")
+        ]
         remaining_task_budget = max(0, budget.max_tokens - total_used)
         working_state_injected = False
         if context_manager is not None:
@@ -816,6 +823,7 @@ def build_agent_state_graph(
                 output_refs_by_call_id=output_refs_by_call_id,
                 working_state=working_state,
                 tool_family_directory_section=directory_section,
+                startup_context_sections=tuple(raw_startup_sections),
             )
             budgeted_ctx = prepared_ctx.budgeted
             authorized_specs = prepared_ctx.authorized_tools
@@ -860,6 +868,8 @@ def build_agent_state_graph(
                 dynamic_sections.append(desktop_section)
             if directory_section is not None:
                 dynamic_sections.append(directory_section)
+            for sec in raw_startup_sections:
+                dynamic_sections.append(sec)
             if (
                 dynamic_sections
                 and raw_model_messages

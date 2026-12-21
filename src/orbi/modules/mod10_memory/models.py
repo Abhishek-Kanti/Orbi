@@ -17,6 +17,83 @@ class VisibilityScope(StrEnum):
     CUSTOM_ACL = "custom_acl"
 
 
+class MemoryCategory(StrEnum):
+    """Canonical MOD-10 persistent memory categories (`CM-3` / extraction ontology)."""
+
+    PREFERENCE = "preference"
+    FACT = "fact"
+    PROJECT = "project"
+    WORK = "work"
+    PERSON = "person"
+    RELATIONSHIP = "relationship"
+    LOCATION = "location"
+    EVENT = "event"
+    CONSTRAINT = "constraint"
+    GENERAL = "general"
+
+
+CANONICAL_MEMORY_CATEGORIES: frozenset[str] = frozenset(c.value for c in MemoryCategory)
+
+_MEMORY_CATEGORY_ALIASES: dict[str, MemoryCategory] = {
+    "preference": MemoryCategory.PREFERENCE,
+    "preferences": MemoryCategory.PREFERENCE,
+    "pref": MemoryCategory.PREFERENCE,
+    "fact": MemoryCategory.FACT,
+    "facts": MemoryCategory.FACT,
+    "profile": MemoryCategory.FACT,
+    "project": MemoryCategory.PROJECT,
+    "projects": MemoryCategory.PROJECT,
+    "work": MemoryCategory.WORK,
+    "career": MemoryCategory.WORK,
+    "job": MemoryCategory.WORK,
+    "person": MemoryCategory.PERSON,
+    "people": MemoryCategory.PERSON,
+    "contact": MemoryCategory.PERSON,
+    "relationship": MemoryCategory.RELATIONSHIP,
+    "relationships": MemoryCategory.RELATIONSHIP,
+    "family": MemoryCategory.RELATIONSHIP,
+    "location": MemoryCategory.LOCATION,
+    "locations": MemoryCategory.LOCATION,
+    "place": MemoryCategory.LOCATION,
+    "places": MemoryCategory.LOCATION,
+    "event": MemoryCategory.EVENT,
+    "events": MemoryCategory.EVENT,
+    "constraint": MemoryCategory.CONSTRAINT,
+    "constraints": MemoryCategory.CONSTRAINT,
+    "rule": MemoryCategory.CONSTRAINT,
+    "rules": MemoryCategory.CONSTRAINT,
+    "general": MemoryCategory.GENERAL,
+}
+
+
+def normalize_memory_category(
+    raw: str | MemoryCategory | None,
+    *,
+    strict: bool = True,
+    fallback: MemoryCategory | None = None,
+) -> str | None:
+    """Validate and normalize a memory category into the canonical MOD-10 taxonomy.
+
+    Returns ``None`` for ``None`` or whitespace-only inputs so legacy/uncategorized records are
+    never silently misclassified. When ``strict=True`` (default), raises ``ValueError`` for
+    unrecognized category strings; when ``strict=False``, returns ``fallback.value`` (or ``None``).
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, MemoryCategory):
+        return raw.value
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        return None
+    mapped = _MEMORY_CATEGORY_ALIASES.get(cleaned)
+    if mapped is not None:
+        return mapped.value
+    if strict:
+        allowed = ", ".join(sorted(CANONICAL_MEMORY_CATEGORIES))
+        raise ValueError(f"Unsupported memory_category {raw!r}; expected one of: {allowed}")
+    return fallback.value if fallback is not None else None
+
+
 class TrustTier(StrEnum):
     """Source provenance trust levels (`DOC-HLD-001` §3, M6.5 hierarchy).
 
@@ -187,6 +264,17 @@ class MemoryUnit:
     openfga_hygiene_state: OpenFGAHygieneState = OpenFGAHygieneState.CLEAN
     openfga_hygiene_checked_at: datetime | None = None
     openfga_hygiene_last_error: str | None = None
+    memory_category: str | None = None
+
+
+@dataclass(frozen=True)
+class StartupPreferencesResult:
+    """Result of MOD-10 fail-closed startup preference and durable-fact retrieval."""
+
+    items: tuple[MemoryUnit, ...]
+    failed_closed: bool = False
+    reason: str = "OK"
+    category_counts: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

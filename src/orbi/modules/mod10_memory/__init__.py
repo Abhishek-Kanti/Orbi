@@ -208,6 +208,7 @@ from orbi.modules.mod10_memory.sensitivity import (
     scrub_tier_a_secrets,
 )
 from orbi.modules.mod10_memory.models import (
+    CANONICAL_MEMORY_CATEGORIES,
     AuthorizedMemoryFilterResult,
     BranchCandidate,
     BranchResult,
@@ -243,6 +244,7 @@ from orbi.modules.mod10_memory.models import (
     HybridRetrievalResult,
     MemoryAuthContext,
     MemoryCandidateInput,
+    MemoryCategory,
     MemoryEdgeProjection,
     MemoryEmbeddingRecord,
     MemoryEntityProjection,
@@ -263,6 +265,7 @@ from orbi.modules.mod10_memory.models import (
     ResolutionOutcome,
     ResolvedEntityMention,
     SensitivityAssessment,
+    StartupPreferencesResult,
     SensitivityTier,
     SyncState,
     TemporalConstraint,
@@ -270,6 +273,7 @@ from orbi.modules.mod10_memory.models import (
     Tier1SkipDecision,
     TrustTier,
     VisibilityScope,
+    normalize_memory_category,
 )
 from orbi.modules.mod10_memory.policy import (
     ApprovedSharingRule,
@@ -308,6 +312,7 @@ __all__ = [
     "DeletionRequestRecord",
     "DeletionState",
     "DerivedGraphProjectionSyncPort",
+    "CANONICAL_MEMORY_CATEGORIES",
     "DeterministicQueryUnderstanding",
     "DeterministicRuleExtractor",
     "ENTITY_TYPE_SYNONYMS",
@@ -401,6 +406,7 @@ __all__ = [
     "MemoryAuthorizationError",
     "MemoryAuthorizationUnavailableError",
     "MemoryCandidateInput",
+    "MemoryCategory",
     "MemoryClarificationBindingError",
     "MemoryDeletionDerivedTargetPendingError",
     "MemoryDeletionError",
@@ -474,6 +480,7 @@ __all__ = [
     "SensitivityAssessment",
     "SensitivityTier",
     "StubEmbeddingAdapter",
+    "StartupPreferencesResult",
     "SyncState",
     "TIME_VARYING_ATTRIBUTES",
     "TemporalBranch",
@@ -505,6 +512,7 @@ __all__ = [
     "is_active_belief_only",
     "limits_from_settings",
     "normalize_entity_type",
+    "normalize_memory_category",
     "normalize_predicate",
     "parse_and_resanitize_stored_error",
     "prepare_bounded_extraction_snapshot",

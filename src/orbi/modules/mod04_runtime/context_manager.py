@@ -32,6 +32,10 @@ from orbi.modules.mod04_runtime.conversation_context import (
     ConversationContextBudget,
 )
 from orbi.modules.mod04_runtime.memory_context import MemoryContextAssembler
+from orbi.modules.mod04_runtime.memory_startup import (
+    StartupMemoryContextProvider,
+    StartupMemoryContextResult,
+)
 from orbi.modules.mod04_runtime.model_adapter import _build_provider_tool_definitions
 from orbi.modules.mod04_runtime.models import (
     ModelMessage,
@@ -495,6 +499,8 @@ class StartupContextBundle:
     has_conversation_summary: bool
     working_state: TaskWorkingState
     assembled_conversation: AssembledConversationContext | None
+    startup_context_sections: tuple[PromptSection, ...] = ()
+    startup_memory_result: StartupMemoryContextResult | None = None
 
 
 @dataclass(frozen=True)
@@ -517,12 +523,14 @@ class ContextManager:
         prompt_loader: PromptLoader,
         conversation_assembler: ConversationContextAssembler,
         memory_assembler: MemoryContextAssembler,
+        startup_memory_provider: StartupMemoryContextProvider | None = None,
         conversation_memory_enabled: bool = False,
     ) -> None:
         self._pools = pools
         self._prompt_loader = prompt_loader
         self._conversation_assembler = conversation_assembler
         self._memory_assembler = memory_assembler
+        self._startup_memory_provider = startup_memory_provider
         self._conversation_memory_enabled = bool(conversation_memory_enabled)
 
     @property
@@ -773,6 +781,8 @@ class ContextManager:
         active_conversation_id: str | None = None
         has_conversation_summary = False
         assembled_ctx: AssembledConversationContext | None = None
+        summary_section: PromptSection | None = None
+        existing_summary_text: str | None = None
 
         if self._conversation_memory_enabled and task.conversation_id is not None:
             snapshot = task_manager.conversations.load_recent_context(
@@ -784,10 +794,8 @@ class ContextManager:
             )
             assembled_ctx = self._conversation_assembler.assemble(snapshot)
             if assembled_ctx.summary_section is not None:
-                system_prompt_text = PromptLoader.append_sections(
-                    system_prompt_text,
-                    (assembled_ctx.summary_section,),
-                )
+                summary_section = assembled_ctx.summary_section
+                existing_summary_text = snapshot.summary_text or summary_section.content
                 has_conversation_summary = True
             history_messages = assembled_ctx.messages
             active_conversation_id = str(task.conversation_id)
@@ -814,6 +822,27 @@ class ContextManager:
                 },
             )
 
+        # CM-3: Bounded startup preferences + task-relevant memory retrieval via MOD-10 facade.
+        startup_mem_res: StartupMemoryContextResult | None = None
+        ordered_startup_sections: list[PromptSection] = []
+        if self._startup_memory_provider is not None and self._startup_memory_provider.enabled:
+            startup_mem_res = self._startup_memory_provider.assemble_for_task(
+                tenant_id=task.tenant_id,
+                owner_user_id=task.owner_user_id,
+                goal=goal,
+                existing_summary_text=existing_summary_text,
+                task_id=task.task_id,
+                correlation_id=correlation_id,
+            )
+            if startup_mem_res.startup_preferences_section is not None:
+                ordered_startup_sections.append(startup_mem_res.startup_preferences_section)
+            if startup_mem_res.task_relevant_section is not None:
+                ordered_startup_sections.append(startup_mem_res.task_relevant_section)
+
+        # Deterministic ordering: startup preferences -> task-relevant memories -> Stage B summary.
+        if summary_section is not None:
+            ordered_startup_sections.append(summary_section)
+
         working_state = self.reconstruct_task_working_state(
             task_id=task.task_id,
             execution_id=task.execution_id,
@@ -831,6 +860,8 @@ class ContextManager:
             has_conversation_summary=has_conversation_summary,
             working_state=working_state,
             assembled_conversation=assembled_ctx,
+            startup_context_sections=tuple(ordered_startup_sections),
+            startup_memory_result=startup_mem_res,
         )
 
     def prepare_model_request(
@@ -850,6 +881,7 @@ class ContextManager:
         working_state: TaskWorkingState | None = None,
         include_working_state_in_prompt: bool = False,
         tool_family_directory_section: PromptSection | None = None,
+        startup_context_sections: Sequence[PromptSection] = (),
     ) -> PreparedModelContext:
         """Assemble deterministic tool ordering, dynamic sections, and budgeted messages."""
         # Deterministic tool ordering helps prefix-cache stability without guaranteeing cache hits.
@@ -896,6 +928,11 @@ class ContextManager:
             dynamic_sections.append(desktop_section)
         if tool_family_directory_section is not None:
             dynamic_sections.append(tool_family_directory_section)
+        # Canonical deterministic order: guidance + tool family directory -> startup preferences ->
+        # task-relevant memories -> Stage B rolling summary -> reconstructed TaskWorkingState.
+        for sec in startup_context_sections:
+            if sec is not None and sec.title.strip() and sec.content.strip():
+                dynamic_sections.append(sec)
 
         working_state_injected = False
         working_state_section: PromptSection | None = None

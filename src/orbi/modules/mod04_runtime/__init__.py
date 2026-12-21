@@ -52,6 +52,12 @@ from orbi.modules.mod04_runtime.memory_context import (
     MemoryContextBudget,
     MemoryContextStatus,
 )
+from orbi.modules.mod04_runtime.memory_startup import (
+    StartupMemoryBudget,
+    StartupMemoryContextProvider,
+    StartupMemoryContextResult,
+    should_skip_task_memory_retrieval,
+)
 from orbi.modules.mod04_runtime.model_adapter import (
     LangChainChatModelAdapter,
     ModelAdapterError,
@@ -181,6 +187,9 @@ __all__ = [
     "PromptLoader",
     "PromptSection",
     "StartupContextBundle",
+    "StartupMemoryBudget",
+    "StartupMemoryContextProvider",
+    "StartupMemoryContextResult",
     "StepErrorProjection",
     "StoredConversationSummaryProvider",
     "StubModelAdapter",
@@ -213,6 +222,7 @@ __all__ = [
     "handle_discover_tools_call",
     "parse_initial_tool_families",
     "select_initial_tool_families",
+    "should_skip_task_memory_retrieval",
     "evaluate_postcondition_assertions",
     "format_tool_output_for_model",
     "measure_context_composition",

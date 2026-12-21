@@ -209,6 +209,8 @@ def _project_item(
         "recorded_from": item.get("recorded_from"),
         "recorded_to": item.get("recorded_to"),
     }
+    if item.get("memory_category") is not None:
+        projected["memory_category"] = str(item["memory_category"])
     if subjects:
         projected["subject_entity_ids"] = subjects
     if item.get("rank") is not None:

@@ -50,11 +50,13 @@ from orbi.modules.mod10_memory.models import (
     ExtractionResult,
     ExtractionStatus,
     ExtractionTurnInput,
+    MemoryCategory,
     ProvisionalEdgeMention,
     ProvisionalEntityMention,
     RejectedCandidateRecord,
     SensitivityTier,
     Tier1SkipDecision,
+    normalize_memory_category,
 )
 from orbi.modules.mod10_memory.sensitivity import (
     assess_memory_sensitivity,
@@ -245,7 +247,7 @@ SECURITY & BOUNDARY RULES (NON-NEGOTIABLE):
       "summary": "Short <= 120 char summary",
       "evidence_quote": "Exact verbatim substring from user_utterance",
       "confidence": 0.0 to 1.0,
-      "category": "preference|person|work|location|relationship|general|null",
+      "category": "preference|fact|project|work|person|relationship|location|event|constraint|general|null",
       "is_sensitive": false,
       "temporal_hint": "current|historical|transition|range|null",
       "valid_from": "ISO-8601 UTC string or null",
@@ -511,7 +513,13 @@ def validate_extraction_payload(
         confidence = float(raw_item.get("confidence", 0.75))
         category = raw_item.get("category")
         if isinstance(category, str):
-            category = category.strip() or None
+            category = normalize_memory_category(
+                category,
+                strict=False,
+                fallback=MemoryCategory.GENERAL,
+            )
+        else:
+            category = None
         llm_flagged_sensitive = bool(raw_item.get("is_sensitive", False))
         temporal_hint = raw_item.get("temporal_hint")
         advisory_outcome_hint = raw_item.get("advisory_outcome_hint")

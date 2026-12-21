@@ -493,6 +493,39 @@ class OrbiSettings(BaseSettings):
         description="Maximum retry attempts for a Stage B conversation summary job before DEAD_LETTERED.",
     )
 
+    # CM-3: Long-Term Memory Startup Context & Categorization
+    memory_startup_context_enabled: bool = Field(
+        default=True,
+        description=(
+            "Enable bounded MOD-10 startup preference and task-relevant memory injection "
+            "during task startup when memory_tools_enabled is True (default True)."
+        ),
+    )
+    memory_startup_pref_max_items: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum number of startup preference/profile memories injected into context.",
+    )
+    memory_startup_pref_max_tokens: int = Field(
+        default=300,
+        ge=64,
+        le=1500,
+        description="Approximate token ceiling for injected startup preference/profile memories.",
+    )
+    memory_task_relevant_max_items: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum number of task-relevant hybrid memories injected into context.",
+    )
+    memory_task_relevant_max_tokens: int = Field(
+        default=450,
+        ge=64,
+        le=2000,
+        description="Approximate token ceiling for injected task-relevant hybrid memories.",
+    )
+
     # M6.5: Automatic Post-Turn Memory Extraction (disabled by default; strictly bounded)
     memory_extraction_enabled: bool = Field(
         default=False,

@@ -42,6 +42,10 @@ from orbi.modules.mod04_runtime.memory_context import (
     MemoryContextAssembler,
     MemoryContextBudget,
 )
+from orbi.modules.mod04_runtime.memory_startup import (
+    StartupMemoryBudget,
+    StartupMemoryContextProvider,
+)
 from orbi.modules.mod04_runtime.model_adapter import ModelAdapterPort
 from orbi.modules.mod04_runtime.model_selection import ModelSelector
 from orbi.modules.mod04_runtime.models import (
@@ -276,6 +280,7 @@ class AgentRuntime:
         prompt_loader: PromptLoader | None = None,
         memory_context_assembler: MemoryContextAssembler | None = None,
         conversation_context_assembler: ConversationContextAssembler | None = None,
+        startup_memory_provider: StartupMemoryContextProvider | None = None,
         context_manager: ContextManager | None = None,
         audit_service: AuditService,
         instance_id: str,
@@ -315,11 +320,13 @@ class AgentRuntime:
                 ),
             )
         )
+        self._startup_memory_provider = startup_memory_provider
         self._context_manager = context_manager or ContextManager(
             pools=pools,
             prompt_loader=self._prompt_loader,
             conversation_assembler=self._conversation_context_assembler,
             memory_assembler=self._memory_context_assembler,
+            startup_memory_provider=self._startup_memory_provider,
             conversation_memory_enabled=settings.conversation_memory_enabled,
         )
         self._audit_service = audit_service
@@ -1110,6 +1117,15 @@ class AgentRuntime:
             "stored_output_refs": list(working_state.stored_output_refs),
             "tool_output_refs_by_call_id": {},
             "task_working_state": working_state.to_dict(),
+            "startup_context_sections": [
+                {"title": sec.title, "content": sec.content}
+                for sec in bundle.startup_context_sections
+            ],
+            "startup_memory_metrics": (
+                bundle.startup_memory_result.to_log_dict()
+                if bundle.startup_memory_result is not None
+                else None
+            ),
             "enabled_tool_families": [],
             "tool_discovery_calls_used": 0,
             "pending_step_verification": None,

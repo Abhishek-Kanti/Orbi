@@ -56,6 +56,7 @@ from orbi.modules.mod10_memory.models import (
     TemporalQueryMode,
     TrustTier,
     VisibilityScope,
+    normalize_memory_category,
 )
 from orbi.modules.mod10_memory.ports import ORBI_ASSERTION_META_KEY, MemoryRetrievalPort
 from orbi.modules.mod10_memory.store import (
@@ -1632,6 +1633,7 @@ class MemoryResolutionEngine:
             subject_entity_ids=cand.subject_entity_ids,
             proposed_visibility=cand.visibility_scope,
             explicit_user_confirmation=explicit_share_confirmed,
+            category=(str(meta["category"]) if meta.get("category") is not None else None),
             is_sensitive=cand.is_sensitive,
             custom_reader_user_ids=custom_readers,
             source_provenance=f"clarification:{candidate_id}|origin:{cand.original_source_provenance}",
@@ -2455,6 +2457,7 @@ class MemoryResolutionEngine:
             subject_entity_ids=tuple(dict.fromkeys(subject_ids)),
             proposed_visibility=cand.visibility_scope,
             explicit_user_confirmation=(cand.visibility_scope != VisibilityScope.PRIVATE_USER),
+            category=(str(meta["category"]) if meta.get("category") is not None else None),
             is_sensitive=cand.is_sensitive,
             source_provenance=f"clarification:{cand.candidate_id}|origin:{cand.original_source_provenance}",
             trust_tier=TrustTier.USER_EXPLICIT,
@@ -2805,6 +2808,18 @@ class MemoryResolutionEngine:
             persisted_conf = (
                 float(locked["confidence"]) if is_lower_trust_corroboration else float(new_conf)
             )
+            # Preserve existing category; only fill NULL category on non-lower-trust reinforcement.
+            existing_cat = locked.get("memory_category")
+            candidate_cat = normalize_memory_category(
+                candidate.category,
+                strict=(candidate.approved_sharing_rule_id is None),
+                fallback=None,
+            )
+            persisted_cat = (
+                existing_cat
+                if existing_cat is not None or is_lower_trust_corroboration
+                else candidate_cat
+            )
             updated_row = conn.execute(
                 f"""
                 UPDATE orbi_memory.memory_units
@@ -2812,6 +2827,7 @@ class MemoryResolutionEngine:
                     last_confirmed_at = %s,
                     confidence = %s,
                     corroborating_provenance = %s,
+                    memory_category = %s,
                     source_version = source_version + 1,
                     updated_at = now()
                 WHERE tenant_id = %s AND memory_unit_id = %s
@@ -2821,6 +2837,7 @@ class MemoryResolutionEngine:
                     now_utc,
                     persisted_conf,
                     Jsonb(corroborating),
+                    persisted_cat,
                     auth_ctx.tenant_id,
                     target_unit.memory_unit_id,
                 ),
@@ -2918,6 +2935,12 @@ class MemoryResolutionEngine:
         )
         normalized_custom_readers = [str(uid) for uid in dict.fromkeys(candidate.custom_reader_user_ids)]
         resolved_summary = candidate.summary.strip() or cleaned_content[:240]
+        candidate_cat = normalize_memory_category(
+            candidate.category,
+            strict=(candidate.approved_sharing_rule_id is None),
+            fallback=None,
+        )
+        resolved_category = candidate_cat or target_unit.memory_category
 
         if outcome == ResolutionOutcome.REFINE:
             new_valid_from = target_unit.valid_from
@@ -2998,11 +3021,12 @@ class MemoryResolutionEngine:
                     valid_to,
                     recorded_from,
                     deletion_state,
-                    sync_state
+                    sync_state,
+                    memory_category
                 )
                 VALUES (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    '[]'::jsonb, 1, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE', 'PENDING_OUTBOX'
+                    '[]'::jsonb, 1, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE', 'PENDING_OUTBOX', %s
                 )
                 RETURNING {_MEMORY_UNIT_COLUMNS}
                 """,
@@ -3026,6 +3050,7 @@ class MemoryResolutionEngine:
                     new_valid_from,
                     new_valid_to,
                     now_utc,
+                    resolved_category,
                 ),
             ).fetchone()
             assert new_row is not None
