@@ -849,6 +849,7 @@ class ContextManager:
         output_refs_by_call_id: Mapping[str, str],
         working_state: TaskWorkingState | None = None,
         include_working_state_in_prompt: bool = False,
+        tool_family_directory_section: PromptSection | None = None,
     ) -> PreparedModelContext:
         """Assemble deterministic tool ordering, dynamic sections, and budgeted messages."""
         # Deterministic tool ordering helps prefix-cache stability without guaranteeing cache hits.
@@ -893,6 +894,8 @@ class ContextManager:
         )
         if desktop_section is not None:
             dynamic_sections.append(desktop_section)
+        if tool_family_directory_section is not None:
+            dynamic_sections.append(tool_family_directory_section)
 
         working_state_injected = False
         working_state_section: PromptSection | None = None

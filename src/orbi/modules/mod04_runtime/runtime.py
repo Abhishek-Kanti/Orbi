@@ -33,8 +33,10 @@ from orbi.modules.mod04_runtime.context_manager import ContextManager
 from orbi.modules.mod04_runtime.conversation_context import (
     ConversationContextAssembler,
     ConversationContextBudget,
+    StoredConversationSummaryProvider,
     compact_completed_turn_messages,
 )
+from orbi.modules.mod04_runtime.tool_discovery import parse_initial_tool_families
 from orbi.modules.mod04_runtime.graph import AgentRuntimeState, build_agent_state_graph
 from orbi.modules.mod04_runtime.memory_context import (
     MemoryContextAssembler,
@@ -304,7 +306,14 @@ class AgentRuntime:
         )
         self._conversation_context_assembler = (
             conversation_context_assembler
-            or ConversationContextAssembler(ConversationContextBudget.from_settings(settings))
+            or ConversationContextAssembler(
+                ConversationContextBudget.from_settings(settings),
+                summary_provider=(
+                    StoredConversationSummaryProvider()
+                    if settings.conversation_summary_enabled
+                    else None
+                ),
+            )
         )
         self._context_manager = context_manager or ContextManager(
             pools=pools,
@@ -333,6 +342,9 @@ class AgentRuntime:
             clock=self._clock,
             default_clarification_ttl_seconds=settings.default_clarification_ttl_seconds,
             max_user_interactions_per_task=settings.max_user_interactions_per_task,
+            progressive_tool_discovery_enabled=settings.progressive_tool_discovery_enabled,
+            initial_tool_families=parse_initial_tool_families(settings.initial_tool_families),
+            max_tool_discovery_calls_per_task=settings.max_tool_discovery_calls_per_task,
             allow_memory_curation_tools=bool(
                 settings.memory_tools_enabled and settings.memory_curation_enabled
             ),
@@ -1098,6 +1110,8 @@ class AgentRuntime:
             "stored_output_refs": list(working_state.stored_output_refs),
             "tool_output_refs_by_call_id": {},
             "task_working_state": working_state.to_dict(),
+            "enabled_tool_families": [],
+            "tool_discovery_calls_used": 0,
             "pending_step_verification": None,
             "step_verifications": [],
             "verification_recovery_attempts": 0,

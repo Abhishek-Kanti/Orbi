@@ -42,6 +42,12 @@ _CONVERSATION_COLUMNS = """
     status,
     last_turn_seq,
     last_msg_seq,
+    summary_text,
+    summarized_through_msg_seq,
+    summarized_through_turn_seq,
+    summary_version,
+    summary_updated_at,
+    summary_token_estimate,
     metadata,
     created_at,
     updated_at
@@ -102,6 +108,12 @@ class ConversationRecord:
     metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+    summary_text: str | None = None
+    summarized_through_msg_seq: int = 0
+    summarized_through_turn_seq: int = 0
+    summary_version: int = 0
+    summary_updated_at: datetime | None = None
+    summary_token_estimate: int = 0
 
 
 @dataclass(frozen=True)
@@ -164,15 +176,32 @@ class ConversationMessageRecord:
 
 @dataclass(frozen=True)
 class ConversationContextSnapshot:
-    """Recent persisted context loaded for MOD-04 assembly (with clean Stage B summary seam)."""
+    """Recent persisted context loaded for MOD-04 assembly (Stage A recent + Stage B summary)."""
 
     conversation: ConversationRecord
     messages: tuple[ConversationMessageRecord, ...] = ()
-    # Stage B seam (intentionally unused in Stage A; rolling summaries remain deferred).
     summary_text: str | None = None
     summarized_through_seq: int = 0
+    summarized_through_turn_seq: int = 0
+    summary_version: int = 0
     truncated_before_load: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class UnsummarizedConversationStats:
+    """Deterministic metrics over unsummarized turns used to trigger Stage B summarization."""
+
+    conversation_id: UUID
+    summary_version: int
+    summarized_through_msg_seq: int
+    summarized_through_turn_seq: int
+    last_msg_seq: int
+    last_turn_seq: int
+    unsummarized_turns: int
+    unsummarized_tokens: int
+    target_through_msg_seq: int | None
+    target_through_turn_seq: int | None
 
 
 def _row_to_conversation(row: Mapping[str, Any]) -> ConversationRecord:
@@ -191,6 +220,12 @@ def _row_to_conversation(row: Mapping[str, Any]) -> ConversationRecord:
         metadata=dict(row["metadata"] or {}),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        summary_text=(str(row["summary_text"]) if row.get("summary_text") is not None else None),
+        summarized_through_msg_seq=int(row.get("summarized_through_msg_seq") or 0),
+        summarized_through_turn_seq=int(row.get("summarized_through_turn_seq") or 0),
+        summary_version=int(row.get("summary_version") or 0),
+        summary_updated_at=row.get("summary_updated_at"),
+        summary_token_estimate=int(row.get("summary_token_estimate") or 0),
     )
 
 
@@ -742,6 +777,65 @@ class ConversationStore:
         )
         return tuple(persisted)
 
+    def compute_unsummarized_stats(
+        self,
+        *,
+        conversation_id: UUID,
+        tenant_id: UUID,
+        owner_user_id: UUID,
+        keep_recent_turns: int = 2,
+        conn: psycopg.Connection[dict[str, Any]] | None = None,
+    ) -> UnsummarizedConversationStats:
+        """Compute unsummarized turn/token totals and candidate rolling summary boundary."""
+        keep_n = max(1, int(keep_recent_turns))
+        conn_cm = nullcontext(conn) if conn is not None else self._pools.app_connection()
+        with conn_cm as active_conn:
+            conv = self.get_conversation(
+                conversation_id=conversation_id,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                require_active=False,
+                conn=active_conn,
+            )
+            turn_rows = active_conn.execute(
+                """
+                SELECT
+                    turn_seq,
+                    MAX(msg_seq) AS max_msg_seq,
+                    COALESCE(SUM(estimated_tokens), 0) AS turn_tokens
+                FROM orbi_app.conversation_messages
+                WHERE conversation_id = %s
+                  AND tenant_id = %s
+                  AND owner_user_id = %s
+                  AND msg_seq > %s
+                GROUP BY turn_seq
+                ORDER BY turn_seq ASC
+                """,
+                (conversation_id, tenant_id, owner_user_id, conv.summarized_through_msg_seq),
+            ).fetchall()
+
+        unsummarized_turns = len(turn_rows)
+        unsummarized_tokens = sum(int(r["turn_tokens"] or 0) for r in turn_rows)
+        target_msg_seq: int | None = None
+        target_turn_seq: int | None = None
+        if unsummarized_turns > keep_n:
+            cutoff_row = turn_rows[unsummarized_turns - keep_n - 1]
+            target_msg_seq = int(cutoff_row["max_msg_seq"])
+            target_turn_seq = int(cutoff_row["turn_seq"])
+
+        return UnsummarizedConversationStats(
+            conversation_id=conversation_id,
+            summary_version=conv.summary_version,
+            summarized_through_msg_seq=conv.summarized_through_msg_seq,
+            summarized_through_turn_seq=conv.summarized_through_turn_seq,
+            last_msg_seq=conv.last_msg_seq,
+            last_turn_seq=conv.last_turn_seq,
+            unsummarized_turns=unsummarized_turns,
+            unsummarized_tokens=unsummarized_tokens,
+            target_through_msg_seq=target_msg_seq,
+            target_through_turn_seq=target_turn_seq,
+        )
+
     def load_recent_context(
         self,
         *,
@@ -753,11 +847,12 @@ class ConversationStore:
         max_rows_cap: int = 500,
         conn: psycopg.Connection[dict[str, Any]] | None = None,
     ) -> ConversationContextSnapshot:
-        """Load recent completed messages in chronological order sized to cover ``token_budget_hint``.
+        """Load unsummarized recent completed messages + current rolling Stage B summary.
 
-        Fetches newest-first in full atomic ``turn_seq`` groups until cumulative estimated tokens
-        safely exceed ``token_budget_hint`` (never relying on a fixed message count), bounded by
-        a defensive DB row cap so MOD-04 performs exact token-budget packing.
+        When a valid Stage B summary exists (``summary_version > 0``, ``summary_text`` non-empty,
+        ``summarized_through_msg_seq > 0``), fetches ONLY messages strictly after
+        ``summarized_through_msg_seq`` so summarized content is never duplicated in raw history.
+        When no valid summary exists, preserves exact Stage A recent-history loading.
         """
         if max_rows_cap < 1:
             raise ValueError("max_rows_cap must be >= 1")
@@ -772,6 +867,13 @@ class ConversationStore:
                 require_active=False,
                 conn=active_conn,
             )
+            has_valid_summary = bool(
+                conv.summary_version > 0
+                and conv.summarized_through_msg_seq > 0
+                and conv.summary_text
+                and conv.summary_text.strip()
+            )
+            min_msg_seq = conv.summarized_through_msg_seq if has_valid_summary else 0
             rows = active_conn.execute(
                 f"""
                 SELECT {_MESSAGE_COLUMNS}
@@ -779,10 +881,11 @@ class ConversationStore:
                 WHERE conversation_id = %s
                   AND tenant_id = %s
                   AND owner_user_id = %s
+                  AND msg_seq > %s
                 ORDER BY msg_seq DESC
                 LIMIT %s
                 """,
-                (conversation_id, tenant_id, owner_user_id, int(max_rows_cap) + 1),
+                (conversation_id, tenant_id, owner_user_id, min_msg_seq, int(max_rows_cap) + 1),
             ).fetchall()
 
         hit_row_cap = len(rows) > max_rows_cap
@@ -834,7 +937,11 @@ class ConversationStore:
         return ConversationContextSnapshot(
             conversation=conv,
             messages=records_asc,
-            summary_text=None,
-            summarized_through_seq=0,
+            summary_text=conv.summary_text if has_valid_summary else None,
+            summarized_through_seq=conv.summarized_through_msg_seq if has_valid_summary else 0,
+            summarized_through_turn_seq=(
+                conv.summarized_through_turn_seq if has_valid_summary else 0
+            ),
+            summary_version=conv.summary_version if has_valid_summary else 0,
             truncated_before_load=hit_row_cap,
         )

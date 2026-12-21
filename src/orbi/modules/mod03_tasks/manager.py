@@ -423,6 +423,10 @@ class TaskManager:
         lease_ttl_seconds: float = 30.0,
         default_approval_ttl_seconds: int = 900,
         emit_memory_extraction_events: bool = False,
+        emit_conversation_summary_events: bool = False,
+        conversation_summary_trigger_tokens: int = 1600,
+        conversation_summary_trigger_turns: int = 6,
+        conversation_summary_keep_recent_turns: int = 2,
     ) -> None:
         if lease_ttl_seconds <= 0:
             raise ValueError("lease_ttl_seconds must be > 0")
@@ -435,6 +439,12 @@ class TaskManager:
         self._lease_ttl_seconds = float(lease_ttl_seconds)
         self._default_approval_ttl_seconds = int(default_approval_ttl_seconds)
         self._emit_memory_extraction_events = bool(emit_memory_extraction_events)
+        self._emit_conversation_summary_events = bool(emit_conversation_summary_events)
+        self._conversation_summary_trigger_tokens = max(64, int(conversation_summary_trigger_tokens))
+        self._conversation_summary_trigger_turns = max(2, int(conversation_summary_trigger_turns))
+        self._conversation_summary_keep_recent_turns = max(
+            1, int(conversation_summary_keep_recent_turns)
+        )
         self._conversation_store = ConversationStore(pools)
 
     @property
@@ -2730,6 +2740,33 @@ class TaskManager:
                     ),
                     conn=conn,
                 )
+                if self._emit_conversation_summary_events:
+                    summary_stats = self._conversation_store.compute_unsummarized_stats(
+                        conversation_id=updated.conversation_id,
+                        tenant_id=updated.tenant_id,
+                        owner_user_id=updated.owner_user_id,
+                        keep_recent_turns=self._conversation_summary_keep_recent_turns,
+                        conn=conn,
+                    )
+                    if summary_stats.target_through_msg_seq is not None and (
+                        summary_stats.unsummarized_turns >= self._conversation_summary_trigger_turns
+                        or summary_stats.unsummarized_tokens
+                        >= self._conversation_summary_trigger_tokens
+                    ):
+                        self._insert_conversation_summary_outbox_once(
+                            conn,
+                            tenant_id=updated.tenant_id,
+                            task_id=task_id,
+                            execution_id=updated.execution_id,
+                            payload={
+                                "conversation_id": str(updated.conversation_id),
+                                "tenant_id": str(updated.tenant_id),
+                                "owner_user_id": str(updated.owner_user_id),
+                                "target_through_msg_seq": summary_stats.target_through_msg_seq,
+                                "target_through_turn_seq": summary_stats.target_through_turn_seq,
+                                "base_summary_version": summary_stats.summary_version,
+                            },
+                        )
             self._insert_outbox_event(
                 conn,
                 tenant_id=updated.tenant_id,
@@ -3457,6 +3494,49 @@ class TaskManager:
                 Jsonb(dict(payload)),
             ),
         ).fetchone()
+        assert row is not None
+        return _row_to_outbox(row)
+
+    def _insert_conversation_summary_outbox_once(
+        self,
+        conn: psycopg.Connection[dict[str, Any]],
+        *,
+        tenant_id: UUID,
+        task_id: UUID,
+        execution_id: UUID,
+        payload: Mapping[str, Any],
+    ) -> OutboxEventRecord:
+        row = conn.execute(
+            f"""
+            INSERT INTO orbi_app.task_lifecycle_outbox (
+                event_id,
+                tenant_id,
+                task_id,
+                execution_id,
+                interaction_id,
+                event_type,
+                payload,
+                status
+            )
+            VALUES (%s, %s, %s, %s, NULL, 'CONVERSATION_SUMMARY_REQUESTED', %s, 'PENDING')
+            ON CONFLICT (task_id, execution_id)
+            WHERE event_type = 'CONVERSATION_SUMMARY_REQUESTED'
+            DO NOTHING
+            RETURNING {_OUTBOX_COLUMNS}
+            """,
+            (uuid4(), tenant_id, task_id, execution_id, Jsonb(dict(payload))),
+        ).fetchone()
+        if row is None:
+            row = conn.execute(
+                f"""
+                SELECT {_OUTBOX_COLUMNS}
+                FROM orbi_app.task_lifecycle_outbox
+                WHERE task_id = %s
+                  AND execution_id = %s
+                  AND event_type = 'CONVERSATION_SUMMARY_REQUESTED'
+                """,
+                (task_id, execution_id),
+            ).fetchone()
         assert row is not None
         return _row_to_outbox(row)
 

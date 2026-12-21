@@ -65,6 +65,17 @@ from orbi.modules.mod04_runtime.prompts import (
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
 )
+from orbi.modules.mod04_runtime.tool_discovery import (
+    DEFAULT_INITIAL_TOOL_FAMILIES,
+    DEFAULT_MAX_TOOL_DISCOVERY_CALLS_PER_TASK,
+    RUNTIME_DISCOVER_TOOLS_ACTION,
+    build_runtime_discover_tools_tool_spec,
+    build_tool_family_directory_section,
+    extract_tool_family,
+    group_authorized_tools_by_family,
+    handle_discover_tools_call,
+    select_initial_tool_families,
+)
 from orbi.modules.mod04_runtime.tool_outputs import (
     DEFAULT_TOOL_OUTPUT_CHUNK_LIMIT,
     DEFAULT_TOOL_OUTPUT_INLINE_MAX_CHARS,
@@ -354,6 +365,8 @@ class AgentRuntimeState(TypedDict, total=False):
     stored_output_refs: list[str]
     tool_output_refs_by_call_id: dict[str, str]
     task_working_state: dict[str, Any] | None
+    enabled_tool_families: list[str]
+    tool_discovery_calls_used: int
     pending_step_verification: dict[str, Any] | None
     step_verifications: list[dict[str, Any]]
     verification_recovery_attempts: int
@@ -399,6 +412,9 @@ def build_agent_state_graph(
     default_clarification_ttl_seconds: int = 900,
     max_user_interactions_per_task: int = 3,
     tool_output_inline_max_chars: int = DEFAULT_TOOL_OUTPUT_INLINE_MAX_CHARS,
+    progressive_tool_discovery_enabled: bool = True,
+    initial_tool_families: tuple[str, ...] = DEFAULT_INITIAL_TOOL_FAMILIES,
+    max_tool_discovery_calls_per_task: int = DEFAULT_MAX_TOOL_DISCOVERY_CALLS_PER_TASK,
     allow_memory_curation_tools: bool = False,
     allow_approval_interrupts: bool = False,
     _v02_approval_execution_unlock_token: str | None = None,
@@ -709,19 +725,54 @@ def build_agent_state_graph(
                         blocked_non_idemp_state.append(blocked_tid)
 
         can_read_stored_outputs = bool(pools is not None and stored_output_refs)
+        authorized_by_family = group_authorized_tools_by_family(runtime_authorized_tools)
+        discovery_calls_used = int(state.get("tool_discovery_calls_used") or 0)
+        enabled_families = select_initial_tool_families(
+            authorized_by_family=authorized_by_family,
+            goal=str(state.get("goal") or ""),
+            base_initial_families=initial_tool_families,
+            working_state=working_state,
+            previously_enabled_families=state.get("enabled_tool_families") or (),
+            progressive_enabled=progressive_tool_discovery_enabled,
+        )
+        enabled_family_set = set(enabled_families)
+        active_family_tools = tuple(
+            tool
+            for fam in enabled_families
+            for tool in authorized_by_family.get(fam, ())
+        )
+        deferred_families = tuple(
+            sorted(fam for fam in authorized_by_family.keys() if fam not in enabled_family_set)
+        )
+        can_discover_tools = bool(
+            progressive_tool_discovery_enabled
+            and deferred_families
+            and discovery_calls_used < max_tool_discovery_calls_per_task
+        )
+        directory_section = (
+            build_tool_family_directory_section(
+                authorized_by_family=authorized_by_family,
+                enabled_families=enabled_families,
+            )
+            if progressive_tool_discovery_enabled
+            else None
+        )
+
         authorized_spec_list = [
             ToolSchemaSpec.from_tool_definition(
                 tool,
                 default_target_resource=tool_targets.get(tool.tool_id, default_target),
             )
-            for tool in runtime_authorized_tools
+            for tool in active_family_tools
         ]
         if can_request_choice:
             authorized_spec_list.append(build_interaction_request_choice_tool_spec())
         if can_read_stored_outputs:
             authorized_spec_list.append(build_runtime_read_tool_output_tool_spec())
+        if can_discover_tools:
+            authorized_spec_list.append(build_runtime_discover_tools_tool_spec(deferred_families))
         authorized_specs = tuple(authorized_spec_list)
-        authorized_by_id = {tool.tool_id: tool for tool in runtime_authorized_tools}
+        authorized_by_id = {tool.tool_id: tool for tool in active_family_tools}
 
         active_adapter = model_adapter
         req_selection = cfg.get("model_selection_id")
@@ -764,6 +815,7 @@ def build_agent_state_graph(
                 allow_approval_interrupts=allow_approval_interrupts,
                 output_refs_by_call_id=output_refs_by_call_id,
                 working_state=working_state,
+                tool_family_directory_section=directory_section,
             )
             budgeted_ctx = prepared_ctx.budgeted
             authorized_specs = prepared_ctx.authorized_tools
@@ -806,6 +858,8 @@ def build_agent_state_graph(
             )
             if desktop_section is not None:
                 dynamic_sections.append(desktop_section)
+            if directory_section is not None:
+                dynamic_sections.append(directory_section)
             if (
                 dynamic_sections
                 and raw_model_messages
@@ -857,6 +911,10 @@ def build_agent_state_graph(
             metadata={
                 "llm_call_index": steps_used + 1,
                 "authorized_tool_count": len(authorized_specs),
+                "total_authorized_tools": len(runtime_authorized_tools),
+                "enabled_tool_families": list(enabled_families),
+                "deferred_tool_families": list(deferred_families),
+                "has_conversation_summary": bool(state.get("has_conversation_summary")),
                 "working_state_injected": working_state_injected,
                 **budgeted_ctx.to_log_dict(),
             },
@@ -951,6 +1009,8 @@ def build_agent_state_graph(
             "elapsed_execution_seconds": new_elapsed,
             "active_model_provider": response.provider or active_adapter.provider_name,
             "active_model_name": response.model_name or active_adapter.model_name,
+            "enabled_tool_families": list(enabled_families),
+            "tool_discovery_calls_used": discovery_calls_used,
             "steps_executed": steps_executed,
         }
         if ws_refreshed and working_state is not None:
@@ -1044,14 +1104,38 @@ def build_agent_state_graph(
             ]
 
             if runtime_calls and not control_calls:
+                current_enabled_families = list(enabled_families)
+                current_discovery_calls = discovery_calls_used
                 for rtc in runtime_calls:
-                    if rtc.tool_id != RUNTIME_READ_TOOL_OUTPUT_ACTION or pools is None:
-                        rt_payload: dict[str, Any] = {
-                            "status": "UNSUPPORTED_RUNTIME_ACTION",
-                            "found": False,
-                            "error": f"Unsupported runtime action {rtc.tool_id!r}.",
-                        }
-                    else:
+                    if rtc.tool_id == RUNTIME_DISCOVER_TOOLS_ACTION:
+                        disc_outcome = handle_discover_tools_call(
+                            raw_args=rtc.arguments,
+                            authorized_by_family=authorized_by_family,
+                            currently_enabled_families=current_enabled_families,
+                            discovery_calls_used=current_discovery_calls,
+                            max_discovery_calls=max_tool_discovery_calls_per_task,
+                        )
+                        current_enabled_families = list(disc_outcome.updated_enabled_families)
+                        current_discovery_calls += 1
+                        rt_payload = disc_outcome.payload
+                        log_event(
+                            _LOGGER,
+                            logging.INFO,
+                            "agent.tool_discovery.executed",
+                            f"Processed runtime.discover_tools ({disc_outcome.status})",
+                            module="MOD-04",
+                            task_id=task_id,
+                            correlation_id=corr_id,
+                            metadata={
+                                "status": disc_outcome.status,
+                                "newly_enabled_families": list(disc_outcome.newly_enabled_families),
+                                "already_enabled_families": list(disc_outcome.already_enabled_families),
+                                "rejected_families": list(disc_outcome.rejected_families),
+                                "enabled_families": current_enabled_families,
+                                "discovery_calls_used": current_discovery_calls,
+                            },
+                        )
+                    elif rtc.tool_id == RUNTIME_READ_TOOL_OUTPUT_ACTION and pools is not None:
                         raw_ref = str(rtc.arguments.get("output_ref") or "").strip()
                         raw_off = rtc.arguments.get("offset", 0)
                         raw_lim = rtc.arguments.get("limit", DEFAULT_TOOL_OUTPUT_CHUNK_LIMIT)
@@ -1090,9 +1174,15 @@ def build_agent_state_graph(
                                 "has_more": bool(rt_payload.get("has_more")),
                             },
                         )
+                    else:
+                        rt_payload = {
+                            "status": "UNSUPPORTED_RUNTIME_ACTION",
+                            "found": False,
+                            "error": f"Unsupported runtime action {rtc.tool_id!r}.",
+                        }
                     rt_provenance = (
                         str(rt_payload.get("provenance") or "untrusted_external")
-                        if rt_payload.get("found")
+                        if rtc.tool_id == RUNTIME_READ_TOOL_OUTPUT_ACTION and rt_payload.get("found")
                         else "internal_trusted"
                     )
                     messages_out.append(
@@ -1110,6 +1200,8 @@ def build_agent_state_graph(
                         **base_updates,
                         "messages": messages_out,
                         "stored_output_refs": stored_output_refs,
+                        "enabled_tool_families": current_enabled_families,
+                        "tool_discovery_calls_used": current_discovery_calls,
                         "pending_tool_call": None,
                         "queued_tool_calls": [],
                         "pending_approval_id": None,
@@ -1131,6 +1223,8 @@ def build_agent_state_graph(
                     **base_updates,
                     "messages": messages_out,
                     "stored_output_refs": stored_output_refs,
+                    "enabled_tool_families": current_enabled_families,
+                    "tool_discovery_calls_used": current_discovery_calls,
                     "tool_step_seq": new_seq,
                     "pending_tool_call": pending_tool_call,
                     "queued_tool_calls": queued,
@@ -2130,6 +2224,12 @@ def build_agent_state_graph(
             )
         )
         updated_ws_dict = updated_ws.to_dict()
+        updated_enabled_families = sorted(
+            {
+                *(str(f).strip().lower() for f in (state.get("enabled_tool_families") or ())),
+                extract_tool_family(result.tool_id),
+            }
+        )
         if result.cancelled_after_external_commit:
             return {
                 "last_tool_result": tool_result_summary,
@@ -2159,6 +2259,7 @@ def build_agent_state_graph(
                 "stored_output_refs": stored_output_refs,
                 "tool_output_refs_by_call_id": tool_output_refs_by_call_id,
                 "task_working_state": updated_ws_dict,
+                "enabled_tool_families": updated_enabled_families,
                 "pending_step_verification": {
                     "call_id": call_id,
                     "logical_step_id": logical_step_id,
@@ -2276,6 +2377,7 @@ def build_agent_state_graph(
                 "stored_output_refs": stored_output_refs,
                 "tool_output_refs_by_call_id": tool_output_refs_by_call_id,
                 "task_working_state": updated_ws_dict,
+                "enabled_tool_families": updated_enabled_families,
             },
         )
 

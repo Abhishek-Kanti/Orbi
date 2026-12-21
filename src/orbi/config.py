@@ -426,6 +426,73 @@ class OrbiSettings(BaseSettings):
         ),
     )
 
+    # CM-2: Progressive tool-family discovery & Stage B rolling conversation summaries
+    progressive_tool_discovery_enabled: bool = Field(
+        default=True,
+        description=(
+            "Enable progressive OpenFGA-filtered tool-family discovery so deferred tool families "
+            "are loaded on demand via runtime.discover_tools (default True)."
+        ),
+    )
+    initial_tool_families: str = Field(
+        default="utility,notes,memory",
+        description=(
+            "Comma-separated baseline lightweight tool families exposed immediately at task startup "
+            "when authorized by OpenFGA."
+        ),
+    )
+    max_tool_discovery_calls_per_task: int = Field(
+        default=4,
+        ge=1,
+        le=12,
+        description="Per-task upper bound on runtime.discover_tools calls to prevent discovery loops.",
+    )
+    conversation_summary_enabled: bool = Field(
+        default=True,
+        description=(
+            "Enable Stage B asynchronous rolling conversation summaries when conversation memory "
+            "is enabled and unsummarized history exceeds configured thresholds."
+        ),
+    )
+    conversation_summary_trigger_tokens: int = Field(
+        default=1600,
+        ge=128,
+        le=32000,
+        description=(
+            "Minimum estimated unsummarized conversation tokens before enqueuing an async "
+            "Stage B rolling summary job."
+        ),
+    )
+    conversation_summary_trigger_turns: int = Field(
+        default=6,
+        ge=2,
+        le=100,
+        description=(
+            "Minimum unsummarized completed turns before enqueuing an async Stage B rolling summary job."
+        ),
+    )
+    conversation_summary_keep_recent_turns: int = Field(
+        default=2,
+        ge=1,
+        le=20,
+        description=(
+            "Number of most recent completed turns always kept raw (unsummarized) after a rolling "
+            "summary updates."
+        ),
+    )
+    conversation_summary_max_tokens: int = Field(
+        default=500,
+        ge=64,
+        le=2000,
+        description="Maximum token budget allocated to the rolling Stage B [Conversation Summary] section.",
+    )
+    conversation_summary_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="Maximum retry attempts for a Stage B conversation summary job before DEAD_LETTERED.",
+    )
+
     # M6.5: Automatic Post-Turn Memory Extraction (disabled by default; strictly bounded)
     memory_extraction_enabled: bool = Field(
         default=False,

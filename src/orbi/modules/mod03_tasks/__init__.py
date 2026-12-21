@@ -39,6 +39,7 @@ from orbi.modules.mod03_tasks.conversations import (
     ConversationRecord,
     ConversationStatus,
     ConversationStore,
+    UnsummarizedConversationStats,
 )
 from orbi.modules.mod03_tasks.errors import (
     ApprovalNotFoundError,
@@ -109,6 +110,7 @@ __all__ = [
     "TaskRecord",
     "TaskStatePort",
     "TaskStatus",
+    "UnsummarizedConversationStats",
     "VerificationRecord",
     "VerificationScope",
     "VerificationStatus",

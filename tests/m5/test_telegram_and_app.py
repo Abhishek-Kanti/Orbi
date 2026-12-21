@@ -196,6 +196,7 @@ def test_m5_exact_schema_tables(db_pools: DatabasePools) -> None:
         "channel_ingress_events",
         "conversation_channel_attachments",
         "conversation_messages",
+        "conversation_summary_jobs",
         "conversations",
         "delivery_receipts",
         "interaction_requests",

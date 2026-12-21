@@ -76,14 +76,43 @@ class ConversationSummaryProviderPort(Protocol):
         ...
 
 
+class StoredConversationSummaryProvider:
+    """Stage B summary provider reading authoritative versioned summaries from ``ConversationContextSnapshot``."""
+
+    def get_summary_section(
+        self,
+        snapshot: ConversationContextSnapshot,
+        *,
+        max_tokens: int,
+    ) -> PromptSection | None:
+        raw_summary = (snapshot.summary_text or "").strip()
+        if not raw_summary or snapshot.summarized_through_seq <= 0 or max_tokens <= 0:
+            return None
+        header = (
+            f"(Rolling summary v{max(1, int(snapshot.summary_version))}, "
+            f"covering through turn {int(snapshot.summarized_through_turn_seq)} / "
+            f"msg_seq {int(snapshot.summarized_through_seq)}; "
+            "newer explicit user messages below always take precedence.)\n"
+        )
+        header_tokens = estimate_text_tokens(header)
+        body_budget = max(32, int(max_tokens) - header_tokens)
+        bounded_body, _ = _truncate_to_token_budget(raw_summary, body_budget)
+        if not bounded_body.strip():
+            return None
+        return PromptSection(
+            title="Conversation Summary",
+            content=header + bounded_body.strip(),
+        )
+
+
 @dataclass(frozen=True)
 class ConversationContextBudget:
-    """Configurable token & compaction ceilings for Stage A / CM-1 recent working context."""
+    """Configurable token & compaction ceilings for Stage A / Stage B working context."""
 
     recent_budget_tokens: int = 2400
     max_single_message_tokens: int = 800
     max_tool_digest_chars: int = 800
-    summary_budget_tokens: int = 0  # Stage B seam (unused while Stage B is deferred)
+    summary_budget_tokens: int = 0
     include_historical_tool_transcripts: bool = False
 
     def __post_init__(self) -> None:
@@ -103,7 +132,11 @@ class ConversationContextBudget:
             recent_budget_tokens=settings.conversation_recent_budget_tokens,
             max_single_message_tokens=settings.conversation_max_single_message_tokens,
             max_tool_digest_chars=settings.conversation_tool_digest_max_chars,
-            summary_budget_tokens=0,
+            summary_budget_tokens=(
+                settings.conversation_summary_max_tokens
+                if settings.conversation_summary_enabled
+                else 0
+            ),
             include_historical_tool_transcripts=settings.conversation_include_historical_tool_transcripts,
         )
 
@@ -571,11 +604,17 @@ class ConversationContextAssembler:
         """Pack recent completed turns backward from newest to oldest within token budget."""
         effective_budget = budget_override or self._budget
 
-        # Stage B seam: allow future summary provider to supply a bounded summary section.
+        # Stage B rolling summary: use injected provider or StoredConversationSummaryProvider
+        # when summary_budget_tokens > 0 and snapshot carries a valid rolling summary.
         summary_section: PromptSection | None = None
         summary_tokens = 0
-        if self._summary_provider is not None and effective_budget.summary_budget_tokens > 0:
-            summary_section = self._summary_provider.get_summary_section(
+        effective_provider = self._summary_provider or (
+            StoredConversationSummaryProvider()
+            if effective_budget.summary_budget_tokens > 0 and snapshot.summary_text
+            else None
+        )
+        if effective_provider is not None and effective_budget.summary_budget_tokens > 0:
+            summary_section = effective_provider.get_summary_section(
                 snapshot,
                 max_tokens=effective_budget.summary_budget_tokens,
             )
@@ -583,8 +622,15 @@ class ConversationContextAssembler:
                 summary_tokens = estimate_text_tokens(summary_section.content) + _MESSAGE_FRAMING_TOKENS
 
         recent_cap = max(32, effective_budget.recent_budget_tokens - summary_tokens)
+        # Defense-in-depth boundary guarantee: never duplicate messages already covered by the
+        # active rolling summary even if a caller passes overlapping snapshot messages.
+        unsummarized_records = (
+            tuple(m for m in snapshot.messages if m.msg_seq > snapshot.summarized_through_seq)
+            if summary_section is not None and snapshot.summarized_through_seq > 0
+            else snapshot.messages
+        )
         turns = _group_turns_chronological(
-            snapshot.messages,
+            unsummarized_records,
             include_historical_tool_transcripts=effective_budget.include_historical_tool_transcripts,
         )
         if not turns:

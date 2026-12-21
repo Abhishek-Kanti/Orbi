@@ -28,6 +28,7 @@ from orbi.modules.mod01_telegram import (
 from orbi.modules.mod03_tasks import PostgresTaskStateStore, StaleWorkerClaimError, TaskManager
 from orbi.modules.mod04_runtime import (
     AgentRuntime,
+    ConversationSummaryWorker,
     ModelAdapterPort,
     ModelSelector,
     OrbiPostgresCheckpointer,
@@ -78,6 +79,7 @@ class OrbiRuntimeContainer:
         settings: OrbiSettings,
         *,
         model_adapter: ModelAdapterPort | None = None,
+        summary_model_adapter: ModelAdapterPort | None = None,
         channel_sender: ChannelSenderPort | None = None,
         embedding_adapter: EmbeddingPort | None = None,
         memory_extractor: MemoryExtractorPort | None = None,
@@ -87,6 +89,7 @@ class OrbiRuntimeContainer:
     ) -> None:
         self.settings = settings
         self._injected_model_adapter = model_adapter
+        self._injected_summary_model_adapter = summary_model_adapter
         self._injected_channel_sender = channel_sender
         self._injected_embedding_adapter = embedding_adapter
         self._injected_memory_extractor = memory_extractor
@@ -126,6 +129,7 @@ class OrbiRuntimeContainer:
         self.owner_bootstrap: OwnerBootstrapResult | None = None
         self.model_selector: ModelSelector | None = None
         self.model_adapter: ModelAdapterPort | None = None
+        self.conversation_summary_worker: ConversationSummaryWorker | None = None
         self.agent_runtime: AgentRuntime | None = None
         self.delivery_service: DeliveryService | None = None
         self.local_chat_service: LocalChatService | None = None
@@ -141,6 +145,7 @@ class OrbiRuntimeContainer:
         self._worker_id = f"orbi-worker-{uuid4().hex[:8]}"
         self._memory_reconcile_lock = threading.Lock()
         self._memory_extraction_lock = threading.Lock()
+        self._conversation_summary_lock = threading.Lock()
 
     @property
     def is_started(self) -> bool:
@@ -206,6 +211,13 @@ class OrbiRuntimeContainer:
                 lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
                 default_approval_ttl_seconds=self.settings.default_approval_ttl_seconds,
                 emit_memory_extraction_events=extraction_enabled,
+                emit_conversation_summary_events=bool(
+                    self.settings.conversation_memory_enabled
+                    and self.settings.conversation_summary_enabled
+                ),
+                conversation_summary_trigger_tokens=self.settings.conversation_summary_trigger_tokens,
+                conversation_summary_trigger_turns=self.settings.conversation_summary_trigger_turns,
+                conversation_summary_keep_recent_turns=self.settings.conversation_summary_keep_recent_turns,
             )
             self.gateway = ToolExecutionGateway(
                 pools=self.pools,
@@ -418,6 +430,23 @@ class OrbiRuntimeContainer:
 
             self.model_selector = ModelSelector(self.settings)
             self.model_adapter = self._injected_model_adapter or self.model_selector.get_adapter()
+
+            if (
+                self.settings.conversation_memory_enabled
+                and self.settings.conversation_summary_enabled
+            ):
+                summary_adapter = self._injected_summary_model_adapter or self.model_adapter
+                self.conversation_summary_worker = ConversationSummaryWorker(
+                    self.pools,
+                    model_adapter=summary_adapter,
+                    audit_service=self.audit_service,
+                    trigger_tokens=self.settings.conversation_summary_trigger_tokens,
+                    trigger_turns=self.settings.conversation_summary_trigger_turns,
+                    keep_recent_turns=self.settings.conversation_summary_keep_recent_turns,
+                    summary_max_tokens=self.settings.conversation_summary_max_tokens,
+                    max_attempts=self.settings.conversation_summary_max_attempts,
+                    lease_ttl_seconds=self.settings.worker_lease_ttl_seconds,
+                )
 
             if (
                 extraction_enabled
@@ -1150,6 +1179,34 @@ class OrbiRuntimeContainer:
         finally:
             self._memory_extraction_lock.release()
 
+    def reconcile_conversation_summaries_once(self, *, batch_size: int = 5) -> dict[str, Any]:
+        """Run one bounded, non-overlapping pass of Stage B rolling conversation summarization."""
+        if self.conversation_summary_worker is None:
+            return {"enabled": False}
+        if not self._conversation_summary_lock.acquire(blocking=False):
+            return {"enabled": True, "skipped_busy": True}
+        try:
+            summary = self.conversation_summary_worker.reconcile_once(
+                worker_id=f"{self._worker_id}-convsum",
+                batch_size=batch_size,
+            )
+            return {
+                "enabled": True,
+                "skipped_busy": False,
+                "reclaimed_leases": summary.reclaimed_leases,
+                "lease_dead_lettered": summary.lease_dead_lettered,
+                "outbox_drained": summary.outbox_drained,
+                "jobs_enqueued": summary.jobs_enqueued,
+                "jobs_processed": summary.jobs_processed,
+                "jobs_completed": summary.jobs_completed,
+                "jobs_superseded": summary.jobs_superseded,
+                "jobs_retried": summary.jobs_retried,
+                "jobs_dead_lettered": summary.jobs_dead_lettered,
+                "stale_lease_rejected": summary.stale_lease_rejected,
+            }
+        finally:
+            self._conversation_summary_lock.release()
+
     def process_once(self, *, max_deliveries: int = 20) -> dict[str, int]:
         """Run one synchronous pass of reconcile + worker turn + single delivery pass."""
         if not self._started or self.task_manager is None or self.agent_runtime is None or self.delivery_service is None:
@@ -1541,6 +1598,20 @@ class OrbiRuntimeContainer:
                         logging.WARNING,
                         "memory.extraction.loop_failed",
                         f"Memory extraction loop iteration failed: {type(exc).__name__}",
+                        module="APP",
+                        metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
+                    )
+            if self.conversation_summary_worker is not None:
+                try:
+                    await asyncio.to_thread(self.reconcile_conversation_summaries_once)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "conversation.summary.loop_failed",
+                        f"Conversation summary loop iteration failed: {type(exc).__name__}",
                         module="APP",
                         metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
                     )
