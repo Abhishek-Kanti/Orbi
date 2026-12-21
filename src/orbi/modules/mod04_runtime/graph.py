@@ -14,6 +14,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from orbi.db.pool import DatabasePools
 from orbi.logging_config import log_event, sanitize_log_text
 from orbi.modules.mod03_tasks import (
     TERMINAL_TASK_STATUSES,
@@ -29,11 +30,19 @@ from orbi.modules.mod03_tasks import (
     WaitingReason,
 )
 from orbi.modules.mod04_runtime.checkpointer import OrbiPostgresCheckpointer
+from orbi.modules.mod04_runtime.context_budget import (
+    estimate_tool_declarations_tokens,
+    prepare_budgeted_context,
+)
 from orbi.modules.mod04_runtime.memory_context import (
     MemoryContextAssembler,
     MemoryContextBudget,
 )
-from orbi.modules.mod04_runtime.model_adapter import ModelAdapterError, ModelAdapterPort
+from orbi.modules.mod04_runtime.model_adapter import (
+    ModelAdapterError,
+    ModelAdapterPort,
+    _build_provider_tool_definitions,
+)
 from orbi.modules.mod04_runtime.model_selection import ModelSelectionContext, ModelSelector
 from orbi.modules.mod04_runtime.models import (
     ModelGenerateRequest,
@@ -49,6 +58,14 @@ from orbi.modules.mod04_runtime.prompts import (
     build_desktop_guidance_section,
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
+)
+from orbi.modules.mod04_runtime.tool_outputs import (
+    DEFAULT_TOOL_OUTPUT_CHUNK_LIMIT,
+    DEFAULT_TOOL_OUTPUT_INLINE_MAX_CHARS,
+    RUNTIME_READ_TOOL_OUTPUT_ACTION,
+    build_runtime_read_tool_output_tool_spec,
+    format_tool_output_for_model,
+    read_tool_output_chunk,
 )
 from orbi.modules.mod04_runtime.verification import (
     VerificationArgumentMappingError,
@@ -98,6 +115,11 @@ _DEFERRED_RUNTIME_MEMORY_WRITE_TOOLS: frozenset[str] = frozenset(
 )
 INTERACTION_REQUEST_CHOICE_ACTION = "interaction.request_choice"
 _RESERVED_CONTROL_ACTION_PREFIX = "interaction."
+_RESERVED_RUNTIME_ACTION_PREFIX = "runtime."
+_RESERVED_CONTROL_PREFIXES: tuple[str, ...] = (
+    _RESERVED_CONTROL_ACTION_PREFIX,
+    _RESERVED_RUNTIME_ACTION_PREFIX,
+)
 _CHOICE_MIN_OPTIONS = 2
 _CHOICE_MAX_OPTIONS = 20
 _CHOICE_DEFAULT_PAGE_SIZE = 5
@@ -115,44 +137,26 @@ def build_interaction_request_choice_tool_spec() -> ToolSchemaSpec:
         tool_id=INTERACTION_REQUEST_CHOICE_ACTION,
         tool_version="1.0.0",
         display_name="Request User Choice",
-        description=(
-            "Present an interactive choice prompt with 2 to 20 selectable buttons and wait for "
-            "the user's selection. Use ONLY when the user explicitly asks to choose from options "
-            "or when a concrete user selection is required to continue. Do NOT use for ordinary "
-            "informational lists."
-        ),
+        description="Present 2-20 selectable buttons when user choice is required (not for plain lists or approvals).",
         sensitivity_tier="RUNTIME_CONTROL",
         input_schema={
             "type": "object",
             "required": ["prompt", "options"],
             "additionalProperties": False,
             "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "Optional short heading shown above the prompt (max 120 chars).",
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "Clear question or instruction shown above the buttons (max 1000 chars).",
-                },
+                "title": {"type": "string"},
+                "prompt": {"type": "string"},
                 "options": {
                     "type": "array",
                     "minItems": _CHOICE_MIN_OPTIONS,
                     "maxItems": _CHOICE_MAX_OPTIONS,
-                    "description": "2 to 20 distinct selectable options.",
                     "items": {
                         "type": "object",
                         "required": ["label"],
                         "additionalProperties": False,
                         "properties": {
-                            "label": {
-                                "type": "string",
-                                "description": "Concise button label shown to the user (1-64 chars).",
-                            },
-                            "value": {
-                                "type": "string",
-                                "description": "Optional canonical option value returned on selection.",
-                            },
+                            "label": {"type": "string"},
+                            "value": {"type": "string"},
                         },
                     },
                 },
@@ -341,6 +345,8 @@ class AgentRuntimeState(TypedDict, total=False):
     pending_clarification: dict[str, Any] | None
     tool_retry_count: int
     last_tool_result: dict[str, Any] | None
+    stored_output_refs: list[str]
+    tool_output_refs_by_call_id: dict[str, str]
     pending_step_verification: dict[str, Any] | None
     step_verifications: list[dict[str, Any]]
     verification_recovery_attempts: int
@@ -379,10 +385,12 @@ def build_agent_state_graph(
     task_state: TaskStatePort,
     audit_service: AuditService,
     checkpointer: OrbiPostgresCheckpointer,
+    pools: DatabasePools | None = None,
     memory_context_assembler: MemoryContextAssembler | None = None,
     clock: Callable[[], float] | None = None,
     default_clarification_ttl_seconds: int = 900,
     max_user_interactions_per_task: int = 3,
+    tool_output_inline_max_chars: int = DEFAULT_TOOL_OUTPUT_INLINE_MAX_CHARS,
     allow_memory_curation_tools: bool = False,
     allow_approval_interrupts: bool = False,
     _v02_approval_execution_unlock_token: str | None = None,
@@ -652,12 +660,15 @@ def build_agent_state_graph(
                 allow_memory_curation_tools
                 or tool.tool_id not in _DEFERRED_RUNTIME_MEMORY_WRITE_TOOLS
             )
-            and not tool.tool_id.startswith(_RESERVED_CONTROL_ACTION_PREFIX)
+            and not tool.tool_id.startswith(_RESERVED_CONTROL_PREFIXES)
         )
         interactions_used = int(state.get("interactions_used") or 0)
         can_request_choice = bool(state.get("supports_interactive_choices")) and (
             interactions_used < max_interactions
         )
+        stored_output_refs = list(state.get("stored_output_refs") or [])
+        output_refs_by_call_id = dict(state.get("tool_output_refs_by_call_id") or {})
+        can_read_stored_outputs = bool(pools is not None and stored_output_refs)
         authorized_spec_list = [
             ToolSchemaSpec.from_tool_definition(
                 tool,
@@ -667,6 +678,8 @@ def build_agent_state_graph(
         ]
         if can_request_choice:
             authorized_spec_list.append(build_interaction_request_choice_tool_spec())
+        if can_read_stored_outputs:
+            authorized_spec_list.append(build_runtime_read_tool_output_tool_spec())
         authorized_specs = tuple(authorized_spec_list)
         authorized_by_id = {tool.tool_id: tool for tool in runtime_authorized_tools}
 
@@ -743,11 +756,76 @@ def build_agent_state_graph(
                     tuple(dynamic_sections),
                 ),
             )
-        model_messages = tuple(raw_model_messages)
+
+        provider_tool_decls, _ = _build_provider_tool_definitions(authorized_specs)
+        est_tool_schema_tokens = estimate_tool_declarations_tokens(provider_tool_decls)
+        remaining_task_budget = max(0, budget.max_tokens - total_used)
+        budgeted_ctx = prepare_budgeted_context(
+            raw_model_messages,
+            turn_history_start_index=int(state.get("turn_history_start_index") or 1),
+            tool_schema_tokens=est_tool_schema_tokens,
+            remaining_task_budget_tokens=remaining_task_budget,
+            max_tokens_per_call=budget.max_tokens_per_call,
+            output_refs_by_call_id=output_refs_by_call_id,
+        )
+        # If compaction compressed an older tool result that has a stored receipt ref, expose
+        # runtime.read_tool_output immediately so omitted content remains retrievable on demand.
+        if (
+            budgeted_ctx.compacted
+            and not can_read_stored_outputs
+            and pools is not None
+            and output_refs_by_call_id
+        ):
+            can_read_stored_outputs = True
+            stored_output_refs = list(dict.fromkeys([*stored_output_refs, *output_refs_by_call_id.values()]))
+            authorized_spec_list.append(build_runtime_read_tool_output_tool_spec())
+            authorized_specs = tuple(authorized_spec_list)
+            provider_tool_decls, _ = _build_provider_tool_definitions(authorized_specs)
+            est_tool_schema_tokens = estimate_tool_declarations_tokens(provider_tool_decls)
+
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "agent.context.assembled",
+            f"Assembled bounded context for LLM call {steps_used + 1}",
+            module="MOD-04",
+            task_id=task_id,
+            correlation_id=corr_id,
+            metadata={
+                "llm_call_index": steps_used + 1,
+                "authorized_tool_count": len(authorized_specs),
+                **budgeted_ctx.to_log_dict(),
+            },
+        )
+        if budgeted_ctx.compacted:
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "agent.context.compacted",
+                (
+                    f"Compacted active task context via {list(budgeted_ctx.compaction_passes)} "
+                    f"(saved ~{budgeted_ctx.tokens_saved} tokens)"
+                ),
+                module="MOD-04",
+                task_id=task_id,
+                correlation_id=corr_id,
+                metadata={
+                    "llm_call_index": steps_used + 1,
+                    "compaction_passes": list(budgeted_ctx.compaction_passes),
+                    "tokens_before": budgeted_ctx.before_composition.total_input_tokens,
+                    "tokens_after": budgeted_ctx.after_composition.total_input_tokens,
+                    "tokens_saved": budgeted_ctx.tokens_saved,
+                    "compacted_tool_messages": budgeted_ctx.compacted_tool_messages,
+                    "dropped_history_messages": budgeted_ctx.dropped_history_messages,
+                    "folded_tool_rounds": budgeted_ctx.folded_tool_rounds,
+                },
+            )
+
+        model_messages = budgeted_ctx.messages
         request = ModelGenerateRequest(
             messages=model_messages,
             authorized_tools=authorized_specs,
-            remaining_tokens=max(0, budget.max_tokens - total_used),
+            remaining_tokens=remaining_task_budget,
             remaining_spend_usd=max(0.0, budget.max_spend_usd - spend_used),
             model_profile=str(cfg.get("model_profile") or "default"),
             metadata={
@@ -759,7 +837,7 @@ def build_agent_state_graph(
                 "prompt_content_hash": state.get("prompt_content_hash"),
                 "llm_call_index": steps_used + 1,
                 "prior_cumulative_task_tokens": total_used,
-                "turn_history_start_index": int(state.get("turn_history_start_index") or 1),
+                "turn_history_start_index": budgeted_ctx.turn_history_start_index,
             },
         )
         _check_lease_alive(cfg)
@@ -881,6 +959,11 @@ def build_agent_state_graph(
                     tool_calls=response.tool_calls,
                 ).to_dict()
             )
+            runtime_calls = [
+                tc
+                for tc in response.tool_calls
+                if tc.tool_id.startswith(_RESERVED_RUNTIME_ACTION_PREFIX)
+            ]
             control_calls = [
                 tc
                 for tc in response.tool_calls
@@ -889,8 +972,92 @@ def build_agent_state_graph(
             regular_calls = [
                 tc
                 for tc in response.tool_calls
-                if not tc.tool_id.startswith(_RESERVED_CONTROL_ACTION_PREFIX)
+                if not tc.tool_id.startswith(_RESERVED_CONTROL_PREFIXES)
             ]
+
+            if runtime_calls and not control_calls:
+                for rtc in runtime_calls:
+                    if rtc.tool_id != RUNTIME_READ_TOOL_OUTPUT_ACTION or pools is None:
+                        rt_payload: dict[str, Any] = {
+                            "status": "UNSUPPORTED_RUNTIME_ACTION",
+                            "found": False,
+                            "error": f"Unsupported runtime action {rtc.tool_id!r}.",
+                        }
+                    else:
+                        raw_ref = str(rtc.arguments.get("output_ref") or "").strip()
+                        raw_off = rtc.arguments.get("offset", 0)
+                        raw_lim = rtc.arguments.get("limit", DEFAULT_TOOL_OUTPUT_CHUNK_LIMIT)
+                        rt_payload = read_tool_output_chunk(
+                            pools=pools,
+                            tenant_id=tenant_id,
+                            task_id=task_id,
+                            owner_user_id=owner_user_id,
+                            output_ref=raw_ref,
+                            offset=raw_off,
+                            limit=raw_lim,
+                        )
+                        log_event(
+                            _LOGGER,
+                            logging.INFO,
+                            "agent.tool_output.retrieved",
+                            f"Retrieved stored tool output chunk ({rt_payload.get('status')})",
+                            module="MOD-04",
+                            task_id=task_id,
+                            correlation_id=corr_id,
+                            metadata={
+                                "output_ref": raw_ref[:64],
+                                "tool_id": rt_payload.get("tool_id"),
+                                "found": bool(rt_payload.get("found")),
+                                "offset": rt_payload.get("offset", raw_off),
+                                "limit": rt_payload.get("limit", raw_lim),
+                                "returned_chars": rt_payload.get("returned_chars", 0),
+                                "total_chars": rt_payload.get("total_chars", 0),
+                                "has_more": bool(rt_payload.get("has_more")),
+                            },
+                        )
+                    messages_out.append(
+                        ModelMessage(
+                            role=ModelRole.TOOL,
+                            content=json.dumps(rt_payload, ensure_ascii=False, separators=(",", ":")),
+                            tool_call_id=rtc.call_id,
+                            tool_name=rtc.tool_id,
+                            provenance="internal_trusted",
+                        ).to_dict()
+                    )
+
+                if not regular_calls:
+                    return {
+                        **base_updates,
+                        "messages": messages_out,
+                        "stored_output_refs": stored_output_refs,
+                        "pending_tool_call": None,
+                        "queued_tool_calls": [],
+                        "pending_approval_id": None,
+                        "pending_clarification": None,
+                        "tool_retry_count": 0,
+                        "next_route": "reason",
+                    }
+
+                new_seq = int(state.get("tool_step_seq") or 0) + 1
+                first_tc = regular_calls[0].to_dict()
+                queued = [tc.to_dict() for tc in regular_calls[1:]]
+                pending_tool_call, next_route = _build_pending_tool_dispatch(
+                    first_tc,
+                    step_seq=new_seq,
+                    tool_targets=tool_targets,
+                    default_target=default_target,
+                )
+                return {
+                    **base_updates,
+                    "messages": messages_out,
+                    "stored_output_refs": stored_output_refs,
+                    "tool_step_seq": new_seq,
+                    "pending_tool_call": pending_tool_call,
+                    "queued_tool_calls": queued,
+                    "pending_approval_id": None,
+                    "tool_retry_count": 0,
+                    "next_route": next_route,
+                }
 
             if control_calls:
                 choice_calls = [
@@ -1790,6 +1957,11 @@ def build_agent_state_graph(
             )
 
         observed_output: Any = result.output
+        stored_output_refs = list(state.get("stored_output_refs") or [])
+        tool_output_refs_by_call_id = dict(state.get("tool_output_refs_by_call_id") or {})
+        receipt_ref_str = str(result.receipt_id)
+        tool_output_refs_by_call_id[call_id] = receipt_ref_str
+
         if result.tool_id == _MEMORY_SEARCH_TOOL_ID and isinstance(result.output, Mapping):
             assembled = mem_assembler.assemble_from_search_output(result.output)
             observed_output = assembled.payload
@@ -1815,7 +1987,32 @@ def build_agent_state_graph(
                 },
             )
         else:
-            tool_msg_content = json.dumps(result.output)
+            formatted_out = format_tool_output_for_model(
+                result.output,
+                receipt_id=result.receipt_id,
+                tool_id=result.tool_id,
+                inline_max_chars=tool_output_inline_max_chars,
+            )
+            tool_msg_content = formatted_out.content
+            if formatted_out.is_preview:
+                if receipt_ref_str not in stored_output_refs:
+                    stored_output_refs.append(receipt_ref_str)
+                log_event(
+                    _LOGGER,
+                    logging.INFO,
+                    "agent.tool_output.previewed",
+                    f"Returned bounded preview for large tool output ({result.tool_id})",
+                    module="MOD-04",
+                    task_id=task_id,
+                    correlation_id=corr_id,
+                    metadata={
+                        "tool_id": result.tool_id,
+                        "output_ref": receipt_ref_str,
+                        "total_chars": formatted_out.total_chars,
+                        "preview_chars": formatted_out.preview_chars,
+                        "omitted_chars": formatted_out.omitted_chars,
+                    },
+                )
 
         tool_result_summary = {
             "receipt_id": str(result.receipt_id),
@@ -1853,6 +2050,8 @@ def build_agent_state_graph(
             return {
                 "messages": messages_out,
                 "last_tool_result": tool_result_summary,
+                "stored_output_refs": stored_output_refs,
+                "tool_output_refs_by_call_id": tool_output_refs_by_call_id,
                 "pending_step_verification": {
                     "call_id": call_id,
                     "logical_step_id": logical_step_id,
@@ -1965,7 +2164,11 @@ def build_agent_state_graph(
             cfg,
             messages_out=messages_out,
             steps_executed=steps_executed,
-            extra={"last_tool_result": tool_result_summary},
+            extra={
+                "last_tool_result": tool_result_summary,
+                "stored_output_refs": stored_output_refs,
+                "tool_output_refs_by_call_id": tool_output_refs_by_call_id,
+            },
         )
 
     def _verify_step_node(state: AgentRuntimeState, config: RunnableConfig) -> dict[str, Any]:

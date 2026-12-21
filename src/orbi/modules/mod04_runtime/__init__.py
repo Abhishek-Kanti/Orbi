@@ -1,6 +1,13 @@
 """MOD-04: LangGraph Agent Runtime & Provider-Independent ModelAdapter."""
 
 from orbi.modules.mod04_runtime.checkpointer import OrbiPostgresCheckpointer
+from orbi.modules.mod04_runtime.context_budget import (
+    BudgetedContextResult,
+    ContextComposition,
+    estimate_tool_declarations_tokens,
+    measure_context_composition,
+    prepare_budgeted_context,
+)
 from orbi.modules.mod04_runtime.conversation_context import (
     AssembledConversationContext,
     ConversationContextAssembler,
@@ -73,6 +80,13 @@ from orbi.modules.mod04_runtime.prompts import (
     build_memory_guidance_section,
 )
 from orbi.modules.mod04_runtime.runtime import AgentRuntime
+from orbi.modules.mod04_runtime.tool_outputs import (
+    RUNTIME_READ_TOOL_OUTPUT_ACTION,
+    FormattedToolOutput,
+    build_runtime_read_tool_output_tool_spec,
+    format_tool_output_for_model,
+    read_tool_output_chunk,
+)
 from orbi.modules.mod04_runtime.verification import (
     AssertionEvaluationResult,
     VerificationArgumentMappingError,
@@ -88,12 +102,16 @@ __all__ = [
     "AssembledMemoryContext",
     "AssertionEvaluationResult",
     "BudgetUsage",
+    "BudgetedContextResult",
+    "ContextComposition",
     "ConversationContextAssembler",
     "ConversationContextBudget",
     "ConversationSummaryProviderPort",
     "CostModel",
     "DEFAULT_CORE_SYSTEM_PROMPT_PATH",
+    "FormattedToolOutput",
     "INTERACTION_REQUEST_CHOICE_ACTION",
+    "RUNTIME_READ_TOOL_OUTPUT_ACTION",
     "LangChainChatModelAdapter",
     "LoadedPrompt",
     "MemoryContextAssembler",
@@ -132,13 +150,19 @@ __all__ = [
     "build_interactive_choice_guidance_section",
     "build_memory_guidance_section",
     "build_probe_arguments",
+    "build_runtime_read_tool_output_tool_spec",
     "compact_completed_turn_messages",
     "compact_tool_observation_for_history",
     "create_model_adapter",
     "estimate_langchain_message_tokens",
     "estimate_model_message_tokens",
     "estimate_text_tokens",
+    "estimate_tool_declarations_tokens",
     "evaluate_postcondition_assertions",
+    "format_tool_output_for_model",
+    "measure_context_composition",
+    "prepare_budgeted_context",
+    "read_tool_output_chunk",
     "resolve_cohere_api_key",
     "resolve_field_path",
     "resolve_gemini_api_key",

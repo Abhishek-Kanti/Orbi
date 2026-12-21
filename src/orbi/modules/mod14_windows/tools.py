@@ -360,7 +360,7 @@ def build_desktop_click_control_definition() -> ToolDefinition:
 def build_desktop_focus_control_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_FOCUS_CONTROL_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Desktop Focus UIA Control",
         description="Set keyboard focus on a uniquely identified UIA control inside an authorized window.",
         adapter_type=AdapterType.WINDOWS_COMPANION,
@@ -380,6 +380,8 @@ def build_desktop_focus_control_definition() -> ToolDefinition:
             "properties": {
                 "tier": {"type": "string"},
                 "focused": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "verification_status": {"type": "string"},
                 "hwnd": {"type": "integer"},
                 "process_name": {"type": "string"},
                 "target_ref": {"type": "string"},
@@ -433,11 +435,11 @@ def build_desktop_set_control_value_definition() -> ToolDefinition:
     props["value"] = {"type": "string", "maxLength": 4000}
     return ToolDefinition(
         tool_id=DESKTOP_SET_CONTROL_VALUE_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Desktop Set UIA Control Value",
         description=(
-            "Set text/value in a uniquely identified editable UIA control inside an authorized window. "
-            "Requires human approval under ADR-004."
+            "Set, replace, or clear text/value in a uniquely identified editable UIA control "
+            "inside an authorized window and verify live read-back. Requires human approval under ADR-004."
         ),
         adapter_type=AdapterType.WINDOWS_COMPANION,
         isolation_zone=IsolationZone.ZONE_3_WINDOWS,
@@ -456,6 +458,9 @@ def build_desktop_set_control_value_definition() -> ToolDefinition:
             "properties": {
                 "tier": {"type": "string"},
                 "updated": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "verification_status": {"type": "string"},
+                "fallback_used": {"type": "boolean"},
                 "method": {"type": "string"},
                 "hwnd": {"type": "integer"},
                 "process_name": {"type": "string"},

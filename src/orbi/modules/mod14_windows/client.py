@@ -156,7 +156,11 @@ class WindowsCompanionClient:
                 error_code=err_code,
                 status_code=resp.status_code,
             )
-        if resp.status_code == 504 or err_code in ("DESKTOP_ACTION_TIMEOUT", "DESKTOP_UIA_TIMEOUT"):
+        if resp.status_code == 504 or err_code in (
+            "DESKTOP_ACTION_TIMEOUT",
+            "DESKTOP_UIA_TIMEOUT",
+            "DESKTOP_STATE_VERIFICATION_UNCERTAIN",
+        ):
             raise CompanionUncertainOutcomeError(err_msg, error_code=err_code)
         raise CompanionOperationError(
             err_msg,

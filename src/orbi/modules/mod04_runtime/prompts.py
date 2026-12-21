@@ -368,48 +368,26 @@ def build_desktop_guidance_section(
         return None
 
     lines: list[str] = [
-        "- You HAVE authorized Windows desktop automation via the governed MOD-14 `desktop.*` tools "
-        "in your tool list (`Native -> UIA -> Vision` fallback precedence).",
-        "- NEVER claim you cannot access or control local Windows desktop applications when "
-        "`desktop.*` tools are authorized.",
-        "- Follow the tiered Windows automation workflow:\n"
-        "  1. Tier 1 (Native): call `desktop.list_windows` to inspect visible allowlisted windows, "
-        "`desktop.launch_app` (for example `app_name=\"notepad.exe\"`) to open an allowlisted app, "
-        "and `desktop.activate_window` to focus a running window.\n"
-        "  2. Tier 2 (UIA): call `desktop.inspect_controls` with the target `hwnd` (optionally "
-        "filtering `control_type=\"Document\"` or `\"Edit\"` for text editors) to get a fresh "
-        "`snapshot_id` and control `ref_id`, then call `desktop.set_control_value`, "
-        "`desktop.click_control`, `desktop.focus_control`, `desktop.select_item`, or "
-        "`desktop.read_control` to act on and verify the control.\n"
-        "  3. Tier 3 (Vision): use `desktop.inspect_visual_target` and `desktop.click_visual_target` "
-        "ONLY when Native and UIA cannot expose a custom-rendered control.",
+        "- You have authorized Windows desktop automation via governed MOD-14 `desktop.*` tools (`Native -> UIA -> Vision`).",
+        "- NEVER claim you cannot access or control local Windows applications when `desktop.*` tools are authorized.",
+        "- Workflow: (1) Native: `desktop.list_windows`, `desktop.launch_app` (e.g. `app_name=\"notepad.exe\"`), `desktop.activate_window`; "
+        "(2) UIA: `desktop.inspect_controls(hwnd=...)` (filter `control_type=\"Document\"` or `\"Edit\"` for editors) -> `desktop.set_control_value` / `desktop.click_control` / `desktop.select_item` / `desktop.read_control`; "
+        "(3) Vision (`desktop.inspect_visual_target` -> `desktop.click_visual_target`) ONLY if UIA cannot see a custom control.",
     ]
     if approvals_enabled:
         lines.append(
-            "- Sensitive desktop writes (`desktop.launch_app`, `desktop.set_control_value`, "
-            "`desktop.click_control`, `desktop.close_window`, `desktop.select_item`, "
-            "`desktop.click_visual_target`) are protected by ADR-004 human approval. Invoke the "
-            "appropriate `desktop.*` tool directly so the runtime can send the Approve/Reject "
-            "prompt; never use `interaction.request_choice` to ask for approval."
+            "- Sensitive writes (`desktop.launch_app`, `desktop.set_control_value`, `desktop.click_control`, `desktop.close_window`, `desktop.select_item`, `desktop.click_visual_target`) use ADR-004 human approval automatically—call the tool directly; never use `interaction.request_choice` for approvals."
         )
     else:
         lines.append(
-            "- Sensitive desktop write approvals are currently disabled in runtime configuration "
-            "(`ORBI_ALLOW_SENSITIVE_TOOL_APPROVALS=false`). If a sensitive `desktop.*` tool returns "
-            "`APPROVAL_REQUIRED`, explain clearly that sensitive tool approvals must be enabled "
-            "before Orbi can execute that desktop write."
+            "- Sensitive approvals are disabled (`ORBI_ALLOW_SENSITIVE_TOOL_APPROVALS=false`); if `APPROVAL_REQUIRED` is returned, explain approvals must be enabled."
         )
     if has_notes_tools:
         lines.append(
-            "- NEVER silently substitute `notes.add_note` (or internal notes/memory tools) for a "
-            "Windows desktop application request such as opening Notepad or typing into a Windows window."
+            "- NEVER silently substitute `notes.add_note` (or memory tools) for a Windows desktop request such as Notepad."
         )
     lines.append(
-        "- NEVER claim a Windows desktop action succeeded unless a `desktop.*` tool output "
-        "authoritatively confirmed it. If a desktop tool fails (for example `COMPANION_UNAVAILABLE`, "
-        "`COMPANION_KILL_SWITCH_ACTIVE`, `DESKTOP_APP_NOT_ALLOWED`, `DESKTOP_SENSITIVE_WINDOW_DENIED`, "
-        "`DESKTOP_CONTROL_NOT_FOUND`, or `APPROVAL_REQUIRED`), report the exact operational reason "
-        "honestly to the user."
+        "- NEVER claim success unless a `desktop.*` tool output verified it. On errors (`COMPANION_UNAVAILABLE`, `COMPANION_KILL_SWITCH_ACTIVE`, `DESKTOP_APP_NOT_ALLOWED`, `DESKTOP_SET_VALUE_VERIFICATION_FAILED`, `APPROVAL_REQUIRED`), report the exact reason honestly."
     )
     return PromptSection(
         title="Desktop Automation Guidance",

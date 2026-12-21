@@ -6,6 +6,7 @@ import copy
 import json
 import logging
 import os
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -286,22 +287,58 @@ def to_provider_tool_name(tool_id: str) -> str:
     return tool_id.replace(".", "__")
 
 
-def _provider_safe_json_schema(schema: Any) -> Any:
-    """Strip JSON Schema keywords rejected by strict Gemini/Ollama function schemas."""
+_SCHEMA_STRIP_KEYS: frozenset[str] = frozenset(
+    {
+        "$schema",
+        "additionalProperties",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "minItems",
+        "maxItems",
+        "title",
+    }
+)
+_MAX_PROVIDER_TOOL_DESC_CHARS = 160
+_MAX_PROVIDER_PROP_DESC_CHARS = 64
+
+
+def _compact_desc(text: Any, *, max_chars: int) -> str:
+    cleaned = " ".join(str(text or "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(16, max_chars - 3)].rstrip() + "..."
+
+
+def _provider_safe_json_schema(schema: Any, *, in_property: bool = False) -> Any:
+    """Strip validator-only/provider-incompatible JSON Schema facets before sending to LLMs.
+
+    MOD-08 continues to validate the complete original ``ToolDefinition.input_schema``
+    authoritatively via ``jsonschema``.
+    """
     if isinstance(schema, list):
-        return [_provider_safe_json_schema(item) for item in schema]
+        return [_provider_safe_json_schema(item, in_property=in_property) for item in schema]
     if not isinstance(schema, dict):
         return schema
     cleaned: dict[str, Any] = {}
     for key, val in schema.items():
-        if key in ("$schema", "additionalProperties"):
+        if key in _SCHEMA_STRIP_KEYS:
+            continue
+        if key == "description" and in_property:
+            # Keep only concise property hints when schema has no enum/nested object self-documentation.
+            if "enum" in schema or "properties" in schema:
+                continue
+            compact = _compact_desc(val, max_chars=_MAX_PROVIDER_PROP_DESC_CHARS)
+            if compact:
+                cleaned[key] = compact
             continue
         if key == "properties" and isinstance(val, dict):
-            cleaned[key] = {k: _provider_safe_json_schema(v) for k, v in val.items()}
+            cleaned[key] = {k: _provider_safe_json_schema(v, in_property=True) for k, v in val.items()}
         elif key == "items":
-            cleaned[key] = _provider_safe_json_schema(val)
+            cleaned[key] = _provider_safe_json_schema(val, in_property=True)
         else:
-            cleaned[key] = _provider_safe_json_schema(val)
+            cleaned[key] = _provider_safe_json_schema(val, in_property=in_property)
     return cleaned
 
 
@@ -312,16 +349,11 @@ def _build_normalized_tool_function_spec(spec: ToolSchemaSpec) -> dict[str, Any]
     schema.setdefault("type", "object")
     props = dict(schema.get("properties") or {})
     if spec.include_target_resource and "target_resource" not in props:
-        props["target_resource"] = {
-            "type": "string",
-            "description": (
-                f"Optional target resource identifier (default: {spec.default_target_resource})."
-            ),
-        }
+        props["target_resource"] = {"type": "string"}
     schema["properties"] = props
     return {
         "name": to_provider_tool_name(spec.tool_id),
-        "description": f"[{spec.sensitivity_tier}] {spec.description}",
+        "description": f"[{spec.sensitivity_tier}] {_compact_desc(spec.description, max_chars=_MAX_PROVIDER_TOOL_DESC_CHARS)}",
         "parameters": schema,
     }
 
@@ -329,10 +361,10 @@ def _build_normalized_tool_function_spec(spec: ToolSchemaSpec) -> dict[str, Any]
 def _build_provider_tool_definitions(
     authorized_tools: Sequence[ToolSchemaSpec],
 ) -> tuple[list[dict[str, Any]], dict[str, ToolSchemaSpec]]:
-    """Build JSON-schema tool declarations and reverse-lookup map from Stage-1 tools."""
+    """Build deterministically ordered JSON-schema tool declarations from Stage-1 tools."""
     specs_by_canonical: dict[str, ToolSchemaSpec] = {}
     declarations: list[dict[str, Any]] = []
-    for spec in authorized_tools:
+    for spec in sorted(authorized_tools, key=lambda s: s.tool_id):
         specs_by_canonical[spec.tool_id] = spec
         declarations.append(
             {
@@ -398,8 +430,27 @@ def _strip_cohere_tool_plan_from_messages(messages: Any) -> Any:
     return cleaned if changed else messages
 
 
+_COHERE_USAGE_TLS = threading.local()
+
+
+def _record_cohere_response_cached_tokens(resp: Any) -> None:
+    """Capture Cohere V2 ``response.usage.cached_tokens`` when explicitly exposed by the API."""
+    usage = getattr(resp, "usage", None)
+    raw_cached = getattr(usage, "cached_tokens", None) if usage is not None else None
+    if isinstance(raw_cached, int) and not isinstance(raw_cached, bool) and raw_cached >= 0:
+        _COHERE_USAGE_TLS.last_cached_tokens = int(raw_cached)
+    else:
+        _COHERE_USAGE_TLS.last_cached_tokens = None
+
+
+def _pop_cohere_response_cached_tokens() -> int | None:
+    val = getattr(_COHERE_USAGE_TLS, "last_cached_tokens", None)
+    _COHERE_USAGE_TLS.last_cached_tokens = None
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
 def _configure_cohere_v2_compatibility(chat_model: BaseChatModel) -> None:
-    """Sanitize outgoing Cohere V2 chat payloads for models rejecting ``tool_plan``."""
+    """Sanitize outgoing Cohere V2 chat payloads and capture provider-reported ``cached_tokens``."""
     if not _is_cohere_chat_model(chat_model):
         return
     for attr in ("client", "async_client"):
@@ -417,7 +468,9 @@ def _configure_cohere_v2_compatibility(chat_model: BaseChatModel) -> None:
                         kwargs["messages"] = _strip_cohere_tool_plan_from_messages(
                             kwargs["messages"]
                         )
-                    return await _orig(*args, **kwargs)
+                    resp = await _orig(*args, **kwargs)
+                    _record_cohere_response_cached_tokens(resp)
+                    return resp
 
                 v2.chat = _wrapped_async_chat
             else:
@@ -426,7 +479,9 @@ def _configure_cohere_v2_compatibility(chat_model: BaseChatModel) -> None:
                         kwargs["messages"] = _strip_cohere_tool_plan_from_messages(
                             kwargs["messages"]
                         )
-                    return _orig(*args, **kwargs)
+                    resp = _orig(*args, **kwargs)
+                    _record_cohere_response_cached_tokens(resp)
+                    return resp
 
                 v2.chat = _wrapped_chat
         orig_stream = getattr(v2, "chat_stream", None)
@@ -453,7 +508,7 @@ def _build_cohere_v2_tools(authorized_tools: Sequence[ToolSchemaSpec]) -> list[A
     from cohere.types import ToolV2, ToolV2Function
 
     cohere_tools: list[Any] = []
-    for spec in authorized_tools:
+    for spec in sorted(authorized_tools, key=lambda s: s.tool_id):
         fn_spec = _build_normalized_tool_function_spec(spec)
         cohere_tools.append(
             ToolV2(
@@ -662,8 +717,10 @@ def _extract_token_usage_details(
             reasoning_tokens = int(usage_meta["reasoning_tokens"])
 
     for container in (
+        resp_meta,
         resp_meta.get("token_count"),
         resp_meta.get("usage_metadata"),
+        resp_meta.get("meta") if isinstance(resp_meta.get("meta"), Mapping) else None,
         (
             resp_meta.get("meta").get("tokens")
             if isinstance(resp_meta.get("meta"), Mapping)
@@ -772,6 +829,12 @@ def _build_completed_request_metadata(
         if isinstance(raw_prior, int) and raw_prior >= 0
         else int(usage.total_tokens)
     )
+    est_total_input = (
+        breakdown["estimated_system_prompt_tokens"]
+        + breakdown["estimated_tool_schema_tokens"]
+        + breakdown["estimated_conversation_context_tokens"]
+        + breakdown["estimated_tool_result_tokens"]
+    )
     meta: dict[str, Any] = {
         "provider": provider,
         "model_name": model_name,
@@ -779,12 +842,17 @@ def _build_completed_request_metadata(
         "completion_tokens": int(usage.completion_tokens),
         "total_tokens": int(usage.total_tokens),
         "cumulative_task_tokens": cumulative_task_tokens,
+        "estimated_input_tokens": est_total_input,
         "tool_call_count": int(tool_call_count),
         "finish_reason": finish_reason,
         "retry_count": int(retry_count),
         "timeout_seconds": timeout_seconds,
         **breakdown,
     }
+    if request.remaining_tokens is not None:
+        meta["remaining_task_budget_tokens"] = max(
+            0, int(request.remaining_tokens) - int(usage.total_tokens)
+        )
     if usage.cached_input_tokens is not None:
         meta["cached_input_tokens"] = int(usage.cached_input_tokens)
     if usage.reasoning_tokens is not None:
@@ -1141,6 +1209,7 @@ class LangChainChatModelAdapter:
         elif tool_decls:
             runnable = self._chat_model.bind_tools(tool_decls)
 
+        _pop_cohere_response_cached_tokens()
         try:
             ai_message, retries_used = self._invoke_with_retries(
                 runnable=runnable,
@@ -1317,6 +1386,9 @@ class LangChainChatModelAdapter:
             cached_input_tokens, reasoning_tokens = _extract_token_usage_details(
                 ai_message, resp_meta
             )
+            sdk_cached_tokens = _pop_cohere_response_cached_tokens()
+            if cached_input_tokens is None and sdk_cached_tokens is not None:
+                cached_input_tokens = sdk_cached_tokens
             est_cost = self._cost_model.estimate(prompt_tokens, completion_tokens)
             usage = TokenUsage(
                 prompt_tokens=prompt_tokens,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
@@ -12,12 +13,15 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID, uuid4
 
+from orbi.logging_config import log_event
 from orbi.modules.mod14_windows.native_win32 import NativeWindowsController
 from orbi.modules.mod14_windows.security import (
     CompanionOperationError,
     CompanionSecurityError,
     KillSwitchState,
 )
+
+_LOGGER = logging.getLogger("orbi.mod14_windows.uia")
 
 _MAX_INSPECT_CONTROLS = 120
 _MAX_READ_TEXT_CHARS = 2000
@@ -125,6 +129,42 @@ def _escape_pywinauto_type_keys(text: str) -> str:
         else:
             out.append(ch)
     return "".join(out)
+
+
+def _normalize_control_text(text: str) -> str:
+    """Normalize Win32/RichEdit line endings (``\\r\\n`` / ``\\r``) to ``\\n`` for verification."""
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _verify_control_value_matches(expected: str, read_back: str) -> tuple[bool, str | None]:
+    """Compare live read-back text against expected text (exact up to read cap, prefix beyond)."""
+    exp_norm = _normalize_control_text(expected)
+    rb_norm = _normalize_control_text(read_back)
+    if len(exp_norm) <= _MAX_READ_TEXT_CHARS:
+        if rb_norm == exp_norm:
+            return True, None
+        return (
+            False,
+            f"Control text mismatch after write (expected_length={len(exp_norm)}, read_back_length={len(rb_norm)})",
+        )
+    exp_prefix = exp_norm[:_MAX_READ_TEXT_CHARS]
+    if rb_norm == exp_prefix:
+        return True, None
+    return (
+        False,
+        f"Control text prefix mismatch after write (expected_prefix_length={len(exp_prefix)}, read_back_length={len(rb_norm)})",
+    )
+
+
+def _has_keyboard_focus(wrapper: Any) -> bool | None:
+    """Query UIA ``CurrentHasKeyboardFocus`` when exposed; returns ``None`` if unsupported."""
+    try:
+        raw_elem = getattr(wrapper.element_info, "element", None)
+        if raw_elem is not None:
+            return bool(raw_elem.CurrentHasKeyboardFocus)
+    except Exception:
+        pass
+    return None
 
 
 def _read_wrapper_text(wrapper: Any) -> str:
@@ -723,9 +763,34 @@ class WindowsUIAEngine:
                     status_code=500,
                 ) from exc
 
+            time.sleep(0.03)
+            has_focus = _has_keyboard_focus(target)
+            verified = bool(has_focus) if has_focus is not None else False
+            verification_status = (
+                "VERIFIED"
+                if has_focus is True
+                else ("FAILED" if has_focus is False else "UNVERIFIED")
+            )
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "desktop.action.verified",
+                f"Verified desktop.focus_control ({verification_status})",
+                module="MOD-14",
+                metadata={
+                    "tool_id": "desktop.focus_control",
+                    "hwnd": win_info.hwnd,
+                    "process_name": win_info.process_name,
+                    "control_type": str(getattr(target.element_info, "control_type", "") or ""),
+                    "verified": verified,
+                    "verification_status": verification_status,
+                },
+            )
             return {
                 "tier": "UIA",
                 "focused": True,
+                "verified": verified,
+                "verification_status": verification_status,
                 "hwnd": win_info.hwnd,
                 "process_name": win_info.process_name,
                 "target_ref": target_ref,
@@ -823,7 +888,28 @@ class WindowsUIAEngine:
                     status_code=409,
                 )
 
+            def _type_replace_control() -> None:
+                try:
+                    self._native.activate_window(
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        hwnd=win_info.hwnd,
+                    )
+                except Exception:
+                    pass
+                target.set_focus()
+                time.sleep(0.03)
+                target.type_keys("^a{BACKSPACE}", pause=0.02)
+                if text_val:
+                    target.type_keys(
+                        _escape_pywinauto_type_keys(text_val),
+                        with_spaces=True,
+                        with_newlines=True,
+                        pause=0.01,
+                    )
+
             method_used = "value_pattern"
+            fallback_used = False
             try:
                 val_iface = _safe_iface(target, "iface_value")
                 if val_iface is not None and not bool(val_iface.CurrentIsReadOnly):
@@ -832,27 +918,14 @@ class WindowsUIAEngine:
                     target.set_edit_text(text_val)
                     method_used = "set_edit_text"
                 else:
-                    target.set_focus()
-                    target.type_keys("^a{BACKSPACE}", pause=0.02)
-                    target.type_keys(
-                        _escape_pywinauto_type_keys(text_val),
-                        with_spaces=True,
-                        with_newlines=True,
-                        pause=0.01,
-                    )
+                    _type_replace_control()
                     method_used = "focused_type_keys"
             except Exception as exc:
                 # Fallback for Document controls (e.g. Windows 11 Notepad RichEdit) where ValuePattern is absent.
                 try:
-                    target.set_focus()
-                    target.type_keys("^a{BACKSPACE}", pause=0.02)
-                    target.type_keys(
-                        _escape_pywinauto_type_keys(text_val),
-                        with_spaces=True,
-                        with_newlines=True,
-                        pause=0.01,
-                    )
+                    _type_replace_control()
                     method_used = "focused_type_keys"
+                    fallback_used = True
                 except Exception as exc2:
                     raise CompanionOperationError(
                         f"Failed to set value on control {target_ref!r}: {type(exc2).__name__}",
@@ -860,10 +933,109 @@ class WindowsUIAEngine:
                         status_code=500,
                     ) from (exc2 or exc)
 
-            read_back = _read_wrapper_text(target)
+            # Verify live post-mutation control state before ever reporting success.
+            time.sleep(0.04)
+            try:
+                read_back = _read_wrapper_text(target)
+            except CompanionSecurityError:
+                raise
+            except Exception as rb_exc:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "desktop.action.verified",
+                    "Post-write verification read-back failed (uncertain outcome)",
+                    module="MOD-14",
+                    metadata={
+                        "tool_id": "desktop.set_control_value",
+                        "hwnd": win_info.hwnd,
+                        "process_name": win_info.process_name,
+                        "method": method_used,
+                        "expected_length": len(text_val),
+                        "verified": False,
+                        "verification_status": "UNCERTAIN",
+                        "error_type": type(rb_exc).__name__,
+                    },
+                )
+                raise CompanionOperationError(
+                    f"Write dispatched via {method_used}, but post-write state verification could not read control {target_ref!r}",
+                    error_code="DESKTOP_STATE_VERIFICATION_UNCERTAIN",
+                    status_code=504,
+                    retryable=False,
+                ) from rb_exc
+
+            matched, mismatch_reason = _verify_control_value_matches(text_val, read_back)
+            if not matched and method_used != "focused_type_keys":
+                # ValuePattern/set_edit_text silently failed to replace or clear: retry once via focused select-all+type.
+                try:
+                    _type_replace_control()
+                    method_used = "focused_type_keys"
+                    fallback_used = True
+                    time.sleep(0.05)
+                    read_back = _read_wrapper_text(target)
+                except CompanionSecurityError:
+                    raise
+                except Exception as fb_exc:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "desktop.action.verified",
+                        "Fallback write/verification encountered uncertain outcome",
+                        module="MOD-14",
+                        metadata={
+                            "tool_id": "desktop.set_control_value",
+                            "hwnd": win_info.hwnd,
+                            "process_name": win_info.process_name,
+                            "method": method_used,
+                            "expected_length": len(text_val),
+                            "verified": False,
+                            "verification_status": "UNCERTAIN",
+                            "fallback_used": True,
+                            "error_type": type(fb_exc).__name__,
+                        },
+                    )
+                    raise CompanionOperationError(
+                        f"Fallback write verification uncertain for control {target_ref!r}: {type(fb_exc).__name__}",
+                        error_code="DESKTOP_STATE_VERIFICATION_UNCERTAIN",
+                        status_code=504,
+                        retryable=False,
+                    ) from fb_exc
+                matched, mismatch_reason = _verify_control_value_matches(text_val, read_back)
+
+            log_event(
+                _LOGGER,
+                logging.INFO if matched else logging.WARNING,
+                "desktop.action.verified",
+                f"Verified desktop.set_control_value ({'VERIFIED' if matched else 'FAILED'})",
+                module="MOD-14",
+                metadata={
+                    "tool_id": "desktop.set_control_value",
+                    "hwnd": win_info.hwnd,
+                    "process_name": win_info.process_name,
+                    "control_type": ctype,
+                    "method": method_used,
+                    "fallback_used": fallback_used,
+                    "expected_length": len(text_val),
+                    "read_back_length": len(read_back),
+                    "verified": matched,
+                    "verification_status": "VERIFIED" if matched else "FAILED",
+                },
+            )
+            if not matched:
+                raise CompanionOperationError(
+                    mismatch_reason
+                    or f"Post-write verification failed for control {target_ref!r}",
+                    error_code="DESKTOP_SET_VALUE_VERIFICATION_FAILED",
+                    status_code=409,
+                    retryable=False,
+                )
+
             return {
                 "tier": "UIA",
                 "updated": True,
+                "verified": True,
+                "verification_status": "VERIFIED",
+                "fallback_used": fallback_used,
                 "method": method_used,
                 "hwnd": win_info.hwnd,
                 "process_name": win_info.process_name,
