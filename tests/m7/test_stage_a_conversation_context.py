@@ -468,6 +468,7 @@ def _stage_a_settings(
     memory_tools_enabled: bool = False,
     memory_curation_enabled: bool = False,
     embedding_provider: str = "stub",
+    conversation_include_historical_tool_transcripts: bool = False,
 ) -> OrbiSettings:
     base = _build_isolated_settings(
         OrbiSettings(_env_file=None),
@@ -480,6 +481,9 @@ def _stage_a_settings(
             "memory_tools_enabled": memory_tools_enabled,
             "memory_curation_enabled": memory_curation_enabled,
             "embedding_provider": embedding_provider,
+            "conversation_include_historical_tool_transcripts": (
+                conversation_include_historical_tool_transcripts
+            ),
         }
     )
 
@@ -567,11 +571,14 @@ def test_stage_a_feature_flag_off_invariance() -> None:
 def test_stage_a_cross_channel_continuity_pronoun_resolution_and_tool_pairing() -> None:
     """Telegram -> Voice -> Telegram share one logical conversation with separate task-scoped checkpoints."""
     tg_uid = _fresh_int()
+    # Explicitly opt into historical tool transcript inclusion for this Stage A pairing test;
+    # CM-1 defaults ORBI_CONVERSATION_INCLUDE_HISTORICAL_TOOL_TRANSCRIPTS=false.
     settings = _stage_a_settings(
         tg_uid,
         conversation_memory_enabled=True,
         memory_tools_enabled=False,
         memory_curation_enabled=False,
+        conversation_include_historical_tool_transcripts=True,
     )
 
     def _handler(req: ModelGenerateRequest, _idx: int) -> ModelGenerateResponse:

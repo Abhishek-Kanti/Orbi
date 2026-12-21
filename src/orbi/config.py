@@ -390,6 +390,41 @@ class OrbiSettings(BaseSettings):
         le=8000,
         description="Maximum characters retained per tool-result digest in persisted conversation history.",
     )
+    conversation_include_historical_tool_transcripts: bool = Field(
+        default=False,
+        description=(
+            "Whether prior completed turns include raw ASSISTANT(tool_calls)+TOOL transcripts "
+            "during conversation context assembly (default False in CM-1; keeps USER + final ASSISTANT)."
+        ),
+    )
+    tool_output_max_string_chars: int = Field(
+        default=65536,
+        ge=4096,
+        le=262144,
+        description=(
+            "Maximum per-string character length retained in sanitized MOD-08 step_execution_receipts "
+            "after secret redaction (default 65536)."
+        ),
+    )
+    tool_output_max_bytes: int = Field(
+        default=262144,
+        ge=16384,
+        le=1048576,
+        description=(
+            "Maximum total UTF-8 serialized JSON payload size stored in MOD-08 "
+            "step_execution_receipts.sanitized_output (default 256 KiB)."
+        ),
+    )
+    tool_output_retention_days: int = Field(
+        default=14,
+        ge=0,
+        le=365,
+        description=(
+            "Retention window in days for step_execution_receipts.sanitized_output payloads on "
+            "terminal tasks before pruning payload bodies while preserving receipt rows and "
+            "idempotency keys (0 disables pruning)."
+        ),
+    )
 
     # M6.5: Automatic Post-Turn Memory Extraction (disabled by default; strictly bounded)
     memory_extraction_enabled: bool = Field(

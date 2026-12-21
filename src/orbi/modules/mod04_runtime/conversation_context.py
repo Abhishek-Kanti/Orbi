@@ -78,12 +78,13 @@ class ConversationSummaryProviderPort(Protocol):
 
 @dataclass(frozen=True)
 class ConversationContextBudget:
-    """Configurable token & compaction ceilings for Stage A recent working context."""
+    """Configurable token & compaction ceilings for Stage A / CM-1 recent working context."""
 
     recent_budget_tokens: int = 2400
     max_single_message_tokens: int = 800
     max_tool_digest_chars: int = 800
     summary_budget_tokens: int = 0  # Stage B seam (unused while Stage B is deferred)
+    include_historical_tool_transcripts: bool = False
 
     def __post_init__(self) -> None:
         if self.recent_budget_tokens < 64 or self.recent_budget_tokens > 32000:
@@ -103,6 +104,7 @@ class ConversationContextBudget:
             max_single_message_tokens=settings.conversation_max_single_message_tokens,
             max_tool_digest_chars=settings.conversation_tool_digest_max_chars,
             summary_budget_tokens=0,
+            include_historical_tool_transcripts=settings.conversation_include_historical_tool_transcripts,
         )
 
 
@@ -445,8 +447,40 @@ def _record_to_model_message(record: ConversationMessageRecord) -> ModelMessage:
     )
 
 
+def _strip_historical_tool_transcripts(
+    turn_messages: Sequence[ModelMessage],
+) -> tuple[ModelMessage, ...]:
+    """Strip raw historical ``ASSISTANT(tool_calls)`` + ``TOOL`` transcripts from a prior turn.
+
+    Retains conversational continuity (``USER`` and final ``ASSISTANT`` replies) without
+    re-injecting bulky tool-call/result transcripts from unrelated completed turns.
+    """
+    has_plain_assistant = any(
+        m.role == ModelRole.ASSISTANT and not m.tool_calls and m.content.strip()
+        for m in turn_messages
+    )
+    filtered: list[ModelMessage] = []
+    for msg in turn_messages:
+        if msg.role == ModelRole.TOOL:
+            continue
+        if msg.role == ModelRole.ASSISTANT and msg.tool_calls:
+            if not has_plain_assistant and msg.content.strip():
+                filtered.append(
+                    ModelMessage(
+                        role=ModelRole.ASSISTANT,
+                        content=msg.content,
+                        provenance=msg.provenance,
+                    )
+                )
+            continue
+        filtered.append(msg)
+    return tuple(filtered)
+
+
 def _group_turns_chronological(
     records: Sequence[ConversationMessageRecord],
+    *,
+    include_historical_tool_transcripts: bool = False,
 ) -> list[tuple[int, tuple[ModelMessage, ...]]]:
     """Group chronologically ordered message records by ``turn_seq`` and validate tool pairings."""
     grouped: list[tuple[int, list[ModelMessage]]] = []
@@ -460,6 +494,8 @@ def _group_turns_chronological(
     validated: list[tuple[int, tuple[ModelMessage, ...]]] = []
     for turn_seq, raw_msgs in grouped:
         paired = sanitize_tool_pairings(raw_msgs)
+        if not include_historical_tool_transcripts:
+            paired = _strip_historical_tool_transcripts(paired)
         if paired:
             validated.append((turn_seq, paired))
     return validated
@@ -547,7 +583,10 @@ class ConversationContextAssembler:
                 summary_tokens = estimate_text_tokens(summary_section.content) + _MESSAGE_FRAMING_TOKENS
 
         recent_cap = max(32, effective_budget.recent_budget_tokens - summary_tokens)
-        turns = _group_turns_chronological(snapshot.messages)
+        turns = _group_turns_chronological(
+            snapshot.messages,
+            include_historical_tool_transcripts=effective_budget.include_historical_tool_transcripts,
+        )
         if not turns:
             return AssembledConversationContext(
                 conversation_id=snapshot.conversation.conversation_id,

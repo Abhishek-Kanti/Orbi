@@ -44,6 +44,7 @@ from orbi.modules.mod08_gateway.errors import (
 from orbi.modules.mod08_gateway.models import (
     DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK,
     HARD_MAX_VERIFICATION_PROBES_PER_TASK,
+    OutputProvenance,
     ReceiptKind,
     ReceiptStatus,
     ReconciliationProbe,
@@ -55,6 +56,10 @@ from orbi.modules.mod08_gateway.models import (
     VerificationProbeIntent,
 )
 from orbi.modules.mod08_gateway.sanitization import (
+    DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+    DEFAULT_TOOL_OUTPUT_MAX_STRING_CHARS,
+    build_audit_output_preview,
+    enforce_tool_output_byte_cap,
     provenance_for_adapter,
     sanitize_tool_output,
 )
@@ -89,6 +94,9 @@ _RECEIPT_COLUMNS = """
     dispatched_at,
     provider_reference_id,
     sanitized_output,
+    output_provenance,
+    output_bytes,
+    output_pruned_at,
     error_code,
     receipt_kind,
     parent_action_receipt_id,
@@ -133,6 +141,8 @@ class ToolExecutionGateway:
         approval_hmac_secret: bytes | str | None = None,
         allow_sensitive_tool_execution: bool = False,
         max_verification_probes_per_task: int = DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK,
+        tool_output_max_string_chars: int = DEFAULT_TOOL_OUTPUT_MAX_STRING_CHARS,
+        tool_output_max_bytes: int = DEFAULT_TOOL_OUTPUT_MAX_BYTES,
         _v02_approval_execution_unlock_token: str | None = None,
     ) -> None:
         self._approval_hmac_secret = _coerce_secret(approval_hmac_secret)
@@ -158,6 +168,8 @@ class ToolExecutionGateway:
         self._clock = clock or _default_clock
         self._allow_sensitive_tool_execution = bool(allow_sensitive_tool_execution)
         self._max_verification_probes_per_task = int(max_verification_probes_per_task)
+        self._tool_output_max_string_chars = max(4096, int(tool_output_max_string_chars))
+        self._tool_output_max_bytes = max(16384, int(tool_output_max_bytes))
         self._adapters: dict[str, ToolAdapter] = {}
         self._reconciliation_probes: dict[str, ReconciliationProbe] = {}
 
@@ -401,6 +413,8 @@ class ToolExecutionGateway:
         error_code: str | None = None,
         provider_reference_id: str | None = None,
         sanitized_output: dict[str, Any] | None = None,
+        output_provenance: OutputProvenance | None = None,
+        output_bytes: int | None = None,
     ) -> None:
         with self._pools.app_connection() as conn:
             conn.execute(
@@ -410,6 +424,8 @@ class ToolExecutionGateway:
                     error_code = %(error_code)s,
                     provider_reference_id = COALESCE(%(provider_reference_id)s, provider_reference_id),
                     sanitized_output = COALESCE(%(sanitized_output)s, sanitized_output),
+                    output_provenance = COALESCE(%(output_provenance)s, output_provenance),
+                    output_bytes = COALESCE(%(output_bytes)s, output_bytes),
                     updated_at = now()
                 WHERE receipt_id = %(receipt_id)s
                 """,
@@ -421,8 +437,94 @@ class ToolExecutionGateway:
                     "sanitized_output": (
                         Jsonb(sanitized_output) if sanitized_output is not None else None
                     ),
+                    "output_provenance": (
+                        output_provenance.value if output_provenance is not None else None
+                    ),
+                    "output_bytes": output_bytes,
                 },
             )
+
+    def prune_expired_tool_outputs(
+        self,
+        *,
+        retention_days: int,
+        batch_size: int = 200,
+        now: datetime | None = None,
+        tenant_id: UUID | None = None,
+    ) -> int:
+        """Prune aged ``sanitized_output`` payloads for terminal tasks while preserving receipts.
+
+        Never deletes receipt rows and never modifies ``action_idempotency_key``, ``status``,
+        ``tool_id``, ``logical_step_id``, or ``output_provenance``. Active/non-terminal tasks
+        are never pruned.
+        """
+        if retention_days <= 0 or batch_size <= 0:
+            return 0
+        effective_now = _as_utc(now or self._clock())
+        cutoff = effective_now - timedelta(days=int(retention_days))
+        terminal_statuses = (
+            TaskStatus.COMPLETED.value,
+            TaskStatus.FAILED.value,
+            TaskStatus.CANCELLED.value,
+            TaskStatus.CANCELLED_AFTER_EXTERNAL_COMMIT.value,
+            TaskStatus.EXPIRED.value,
+        )
+        tenant_clause = "AND r.tenant_id = %(tenant_id)s" if tenant_id is not None else ""
+        with self._pools.app_connection() as conn:
+            rows = conn.execute(
+                f"""
+                WITH candidates AS (
+                    SELECT
+                        r.receipt_id,
+                        COALESCE(r.output_bytes, octet_length(r.sanitized_output::text)) AS orig_bytes
+                    FROM orbi_app.step_execution_receipts r
+                    JOIN orbi_app.tasks t ON t.task_id = r.task_id
+                    WHERE r.sanitized_output IS NOT NULL
+                      AND r.output_pruned_at IS NULL
+                      AND t.status = ANY(%(terminal_statuses)s)
+                      AND LEAST(t.updated_at, r.created_at) <= %(cutoff)s
+                      AND t.updated_at <= %(cutoff)s
+                      {tenant_clause}
+                    ORDER BY r.created_at ASC
+                    LIMIT %(batch_size)s
+                    FOR UPDATE OF r SKIP LOCKED
+                )
+                UPDATE orbi_app.step_execution_receipts r
+                SET sanitized_output = jsonb_build_object(
+                        '_pruned', true,
+                        'pruned_at', %(pruned_at_iso)s::text,
+                        'original_bytes', c.orig_bytes
+                    ),
+                    output_pruned_at = %(pruned_at)s,
+                    updated_at = now()
+                FROM candidates c
+                WHERE r.receipt_id = c.receipt_id
+                RETURNING r.receipt_id
+                """,
+                {
+                    "terminal_statuses": list(terminal_statuses),
+                    "cutoff": cutoff,
+                    "batch_size": int(batch_size),
+                    "pruned_at": effective_now,
+                    "pruned_at_iso": effective_now.isoformat(),
+                    "tenant_id": tenant_id,
+                },
+            ).fetchall()
+        pruned_count = len(rows)
+        if pruned_count > 0:
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "gateway.tool_outputs.pruned",
+                f"Pruned {pruned_count} expired terminal receipt tool outputs",
+                module="MOD-08",
+                metadata={
+                    "pruned_count": pruned_count,
+                    "retention_days": int(retention_days),
+                    "cutoff": cutoff.isoformat(),
+                },
+            )
+        return pruned_count
 
     def execute_tool_intent(self, intent: ToolCallIntent) -> ToolExecutionResult:
         """Execute a tool call strictly through MOD-08 Gates 1-8 (fail closed)."""
@@ -1266,7 +1368,12 @@ class ToolExecutionGateway:
 
                 if probe_res.get("executed") is True:
                     sanitized_probe_out = sanitize_tool_output(
-                        probe_res.get("output", {"reconciled": True})
+                        probe_res.get("output", {"reconciled": True}),
+                        max_string_len=self._tool_output_max_string_chars,
+                    )
+                    sanitized_probe_out, probe_bytes, _ = enforce_tool_output_byte_cap(
+                        sanitized_probe_out,
+                        max_bytes=self._tool_output_max_bytes,
                     )
                     jsonschema.Draft202012Validator(tool.output_schema).validate(
                         sanitized_probe_out
@@ -1279,6 +1386,8 @@ class ToolExecutionGateway:
                         ReceiptStatus.CONFIRMED_SUCCESS,
                         provider_reference_id=provider_ref,
                         sanitized_output=sanitized_probe_out,
+                        output_provenance=provenance,
+                        output_bytes=probe_bytes,
                     )
                     self._audit(
                         intent=intent,
@@ -1561,8 +1670,19 @@ class ToolExecutionGateway:
             ) from exc
 
         # Gate 8: Output Sanitization, Output Schema Validation & Receipt Commit
+        output_bytes = 0
+        output_storage_capped = False
         try:
-            sanitized_output = sanitize_tool_output(raw_output)
+            sanitized_output = sanitize_tool_output(
+                raw_output,
+                max_string_len=self._tool_output_max_string_chars,
+            )
+            sanitized_output, output_bytes, output_storage_capped = (
+                enforce_tool_output_byte_cap(
+                    sanitized_output,
+                    max_bytes=self._tool_output_max_bytes,
+                )
+            )
             jsonschema.Draft202012Validator(tool.output_schema).validate(sanitized_output)
         except (TypeError, jsonschema.ValidationError) as exc:
             if tool.sensitivity_tier.value == "READ_ONLY":
@@ -1615,6 +1735,8 @@ class ToolExecutionGateway:
                 SET status = %s,
                     provider_reference_id = %s,
                     sanitized_output = %s,
+                    output_provenance = %s,
+                    output_bytes = %s,
                     updated_at = now()
                 WHERE receipt_id = %s
                 """,
@@ -1622,6 +1744,8 @@ class ToolExecutionGateway:
                     ReceiptStatus.CONFIRMED_SUCCESS.value,
                     provider_ref,
                     Jsonb(sanitized_output),
+                    provenance.value,
+                    output_bytes,
                     receipt_id,
                 ),
             )
@@ -1654,7 +1778,9 @@ class ToolExecutionGateway:
                 "policy_version": effective_policy_version,
                 "provenance": provenance.value,
                 "provider_reference_id": provider_ref,
-                "output_preview": sanitized_output,
+                "output_bytes": output_bytes,
+                "output_storage_capped": output_storage_capped,
+                "output_preview": build_audit_output_preview(sanitized_output),
             },
         )
 

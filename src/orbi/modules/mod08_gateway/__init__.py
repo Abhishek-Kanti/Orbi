@@ -36,6 +36,12 @@ from orbi.modules.mod08_gateway.models import (
     VerificationProbeIntent,
 )
 from orbi.modules.mod08_gateway.sanitization import (
+    DEFAULT_AUDIT_OUTPUT_PREVIEW_MAX_BYTES,
+    DEFAULT_AUDIT_OUTPUT_PREVIEW_MAX_STRING_CHARS,
+    DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+    DEFAULT_TOOL_OUTPUT_MAX_STRING_CHARS,
+    build_audit_output_preview,
+    enforce_tool_output_byte_cap,
     provenance_for_adapter,
     sanitize_tool_output,
 )
@@ -45,7 +51,11 @@ __all__ = [
     "ApprovalRequiredError",
     "AuthorizationDeniedError",
     "AuthorizationUnavailableError",
+    "DEFAULT_AUDIT_OUTPUT_PREVIEW_MAX_BYTES",
+    "DEFAULT_AUDIT_OUTPUT_PREVIEW_MAX_STRING_CHARS",
     "DEFAULT_MAX_VERIFICATION_PROBES_PER_TASK",
+    "DEFAULT_TOOL_OUTPUT_MAX_BYTES",
+    "DEFAULT_TOOL_OUTPUT_MAX_STRING_CHARS",
     "GatewayError",
     "HARD_MAX_VERIFICATION_PROBES_PER_TASK",
     "ImmutableRetryIdentityError",
@@ -72,6 +82,8 @@ __all__ = [
     "VerificationProbeBudgetUsage",
     "VerificationProbeIntent",
     "VerificationProbeNotReadOnlyError",
+    "build_audit_output_preview",
+    "enforce_tool_output_byte_cap",
     "provenance_for_adapter",
     "sanitize_tool_output",
 ]

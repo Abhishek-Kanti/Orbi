@@ -34,6 +34,12 @@ from orbi.modules.mod04_runtime.context_budget import (
     estimate_tool_declarations_tokens,
     prepare_budgeted_context,
 )
+from orbi.modules.mod04_runtime.context_manager import (
+    CompletedStepProjection,
+    ContextManager,
+    TaskWorkingState,
+    extract_handles_and_summary,
+)
 from orbi.modules.mod04_runtime.memory_context import (
     MemoryContextAssembler,
     MemoryContextBudget,
@@ -347,6 +353,7 @@ class AgentRuntimeState(TypedDict, total=False):
     last_tool_result: dict[str, Any] | None
     stored_output_refs: list[str]
     tool_output_refs_by_call_id: dict[str, str]
+    task_working_state: dict[str, Any] | None
     pending_step_verification: dict[str, Any] | None
     step_verifications: list[dict[str, Any]]
     verification_recovery_attempts: int
@@ -387,6 +394,7 @@ def build_agent_state_graph(
     checkpointer: OrbiPostgresCheckpointer,
     pools: DatabasePools | None = None,
     memory_context_assembler: MemoryContextAssembler | None = None,
+    context_manager: ContextManager | None = None,
     clock: Callable[[], float] | None = None,
     default_clarification_ttl_seconds: int = 900,
     max_user_interactions_per_task: int = 3,
@@ -668,6 +676,38 @@ def build_agent_state_graph(
         )
         stored_output_refs = list(state.get("stored_output_refs") or [])
         output_refs_by_call_id = dict(state.get("tool_output_refs_by_call_id") or {})
+        blocked_non_idemp_state = list(state.get("blocked_non_idempotent_tools") or [])
+        raw_ws = state.get("task_working_state")
+        working_state: TaskWorkingState | None = (
+            TaskWorkingState.from_dict(raw_ws)
+            if isinstance(raw_ws, Mapping)
+            else None
+        )
+        ws_refreshed = False
+        if (
+            context_manager is not None
+            and bool(cfg.get("reconstruct_working_state_from_db"))
+            and (working_state is None or not working_state.reconstructed_from_db or steps_used == 0)
+        ):
+            reconstructed = context_manager.reconstruct_task_working_state(
+                task_id=task_id,
+                execution_id=UUID(str(execution_id)),
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                goal=str(state.get("goal") or ""),
+                correlation_id=corr_id,
+                emit_recovery_log=True,
+            )
+            if reconstructed.has_material_state():
+                working_state = reconstructed
+                ws_refreshed = True
+                for ref_id in reconstructed.stored_output_refs:
+                    if ref_id not in stored_output_refs:
+                        stored_output_refs.append(ref_id)
+                for blocked_tid in reconstructed.blocked_non_idempotent_tool_ids():
+                    if blocked_tid not in blocked_non_idemp_state:
+                        blocked_non_idemp_state.append(blocked_tid)
+
         can_read_stored_outputs = bool(pools is not None and stored_output_refs)
         authorized_spec_list = [
             ToolSchemaSpec.from_tool_definition(
@@ -708,66 +748,87 @@ def build_agent_state_graph(
                 }
 
         raw_model_messages = [ModelMessage.from_dict(m) for m in (state.get("messages") or [])]
-        dynamic_sections: list[PromptSection] = []
-        has_notes_tools = any(tid.startswith("notes.") for tid in authorized_by_id)
-        has_memory_search = _MEMORY_SEARCH_TOOL_ID in authorized_by_id
-        has_memory_remember = _MEMORY_REMEMBER_TOOL_ID in authorized_by_id
-        has_memory_forget = _MEMORY_FORGET_TOOL_ID in authorized_by_id
-        has_memory_tools = has_memory_search or has_memory_remember or has_memory_forget
-        mem_section = build_memory_guidance_section(
-            has_memory_search=has_memory_search,
-            has_memory_remember=has_memory_remember,
-            has_memory_forget=has_memory_forget,
-            has_notes_tools=has_notes_tools,
-        )
-        if mem_section is not None:
-            dynamic_sections.append(mem_section)
-        conv_section = build_conversation_context_guidance_section(
-            has_conversation_context=bool(state.get("conversation_id")),
-            has_notes_tools=has_notes_tools,
-            has_memory_tools=has_memory_tools,
-            has_conversation_summary=bool(state.get("has_conversation_summary")),
-        )
-        if conv_section is not None:
-            dynamic_sections.append(conv_section)
-        choice_section = build_interactive_choice_guidance_section(
-            supports_interactive_choices=can_request_choice,
-        )
-        if choice_section is not None:
-            dynamic_sections.append(choice_section)
-        desktop_section = build_desktop_guidance_section(
-            authorized_desktop_tool_ids=tuple(
-                tid for tid in authorized_by_id if tid.startswith("desktop.")
-            ),
-            has_notes_tools=has_notes_tools,
-            approvals_enabled=allow_approval_interrupts,
-        )
-        if desktop_section is not None:
-            dynamic_sections.append(desktop_section)
-        if (
-            dynamic_sections
-            and raw_model_messages
-            and raw_model_messages[0].role == ModelRole.SYSTEM
-        ):
-            raw_model_messages[0] = ModelMessage(
-                role=ModelRole.SYSTEM,
-                content=PromptLoader.append_sections(
-                    raw_model_messages[0].content,
-                    tuple(dynamic_sections),
-                ),
-            )
-
-        provider_tool_decls, _ = _build_provider_tool_definitions(authorized_specs)
-        est_tool_schema_tokens = estimate_tool_declarations_tokens(provider_tool_decls)
         remaining_task_budget = max(0, budget.max_tokens - total_used)
-        budgeted_ctx = prepare_budgeted_context(
-            raw_model_messages,
-            turn_history_start_index=int(state.get("turn_history_start_index") or 1),
-            tool_schema_tokens=est_tool_schema_tokens,
-            remaining_task_budget_tokens=remaining_task_budget,
-            max_tokens_per_call=budget.max_tokens_per_call,
-            output_refs_by_call_id=output_refs_by_call_id,
-        )
+        working_state_injected = False
+        if context_manager is not None:
+            prepared_ctx = context_manager.prepare_model_request(
+                raw_messages=raw_model_messages,
+                authorized_tools=authorized_specs,
+                authorized_tool_ids=tuple(authorized_by_id.keys()),
+                turn_history_start_index=int(state.get("turn_history_start_index") or 1),
+                budget=budget,
+                total_tokens_used=total_used,
+                conversation_id=state.get("conversation_id"),
+                has_conversation_summary=bool(state.get("has_conversation_summary")),
+                can_request_choice=can_request_choice,
+                allow_approval_interrupts=allow_approval_interrupts,
+                output_refs_by_call_id=output_refs_by_call_id,
+                working_state=working_state,
+            )
+            budgeted_ctx = prepared_ctx.budgeted
+            authorized_specs = prepared_ctx.authorized_tools
+            est_tool_schema_tokens = prepared_ctx.estimated_tool_schema_tokens
+            working_state_injected = prepared_ctx.working_state_injected
+        else:
+            dynamic_sections: list[PromptSection] = []
+            has_notes_tools = any(tid.startswith("notes.") for tid in authorized_by_id)
+            has_memory_search = _MEMORY_SEARCH_TOOL_ID in authorized_by_id
+            has_memory_remember = _MEMORY_REMEMBER_TOOL_ID in authorized_by_id
+            has_memory_forget = _MEMORY_FORGET_TOOL_ID in authorized_by_id
+            has_memory_tools = has_memory_search or has_memory_remember or has_memory_forget
+            mem_section = build_memory_guidance_section(
+                has_memory_search=has_memory_search,
+                has_memory_remember=has_memory_remember,
+                has_memory_forget=has_memory_forget,
+                has_notes_tools=has_notes_tools,
+            )
+            if mem_section is not None:
+                dynamic_sections.append(mem_section)
+            conv_section = build_conversation_context_guidance_section(
+                has_conversation_context=bool(state.get("conversation_id")),
+                has_notes_tools=has_notes_tools,
+                has_memory_tools=has_memory_tools,
+                has_conversation_summary=bool(state.get("has_conversation_summary")),
+            )
+            if conv_section is not None:
+                dynamic_sections.append(conv_section)
+            choice_section = build_interactive_choice_guidance_section(
+                supports_interactive_choices=can_request_choice,
+            )
+            if choice_section is not None:
+                dynamic_sections.append(choice_section)
+            desktop_section = build_desktop_guidance_section(
+                authorized_desktop_tool_ids=tuple(
+                    tid for tid in authorized_by_id if tid.startswith("desktop.")
+                ),
+                has_notes_tools=has_notes_tools,
+                approvals_enabled=allow_approval_interrupts,
+            )
+            if desktop_section is not None:
+                dynamic_sections.append(desktop_section)
+            if (
+                dynamic_sections
+                and raw_model_messages
+                and raw_model_messages[0].role == ModelRole.SYSTEM
+            ):
+                raw_model_messages[0] = ModelMessage(
+                    role=ModelRole.SYSTEM,
+                    content=PromptLoader.append_sections(
+                        raw_model_messages[0].content,
+                        tuple(dynamic_sections),
+                    ),
+                )
+
+            provider_tool_decls, _ = _build_provider_tool_definitions(authorized_specs)
+            est_tool_schema_tokens = estimate_tool_declarations_tokens(provider_tool_decls)
+            budgeted_ctx = prepare_budgeted_context(
+                raw_model_messages,
+                turn_history_start_index=int(state.get("turn_history_start_index") or 1),
+                tool_schema_tokens=est_tool_schema_tokens,
+                remaining_task_budget_tokens=remaining_task_budget,
+                max_tokens_per_call=budget.max_tokens_per_call,
+                output_refs_by_call_id=output_refs_by_call_id,
+            )
         # If compaction compressed an older tool result that has a stored receipt ref, expose
         # runtime.read_tool_output immediately so omitted content remains retrievable on demand.
         if (
@@ -778,8 +839,10 @@ def build_agent_state_graph(
         ):
             can_read_stored_outputs = True
             stored_output_refs = list(dict.fromkeys([*stored_output_refs, *output_refs_by_call_id.values()]))
-            authorized_spec_list.append(build_runtime_read_tool_output_tool_spec())
-            authorized_specs = tuple(authorized_spec_list)
+            authorized_spec_list = [*authorized_specs, build_runtime_read_tool_output_tool_spec()]
+            authorized_specs = tuple(
+                sorted(authorized_spec_list, key=lambda spec: (spec.tool_id, spec.tool_version))
+            )
             provider_tool_decls, _ = _build_provider_tool_definitions(authorized_specs)
             est_tool_schema_tokens = estimate_tool_declarations_tokens(provider_tool_decls)
 
@@ -794,6 +857,7 @@ def build_agent_state_graph(
             metadata={
                 "llm_call_index": steps_used + 1,
                 "authorized_tool_count": len(authorized_specs),
+                "working_state_injected": working_state_injected,
                 **budgeted_ctx.to_log_dict(),
             },
         )
@@ -889,6 +953,10 @@ def build_agent_state_graph(
             "active_model_name": response.model_name or active_adapter.model_name,
             "steps_executed": steps_executed,
         }
+        if ws_refreshed and working_state is not None:
+            base_updates["task_working_state"] = working_state.to_dict()
+            base_updates["stored_output_refs"] = stored_output_refs
+            base_updates["blocked_non_idempotent_tools"] = blocked_non_idemp_state
 
         if (
             budget.max_tokens_per_call is not None
@@ -987,6 +1055,8 @@ def build_agent_state_graph(
                         raw_ref = str(rtc.arguments.get("output_ref") or "").strip()
                         raw_off = rtc.arguments.get("offset", 0)
                         raw_lim = rtc.arguments.get("limit", DEFAULT_TOOL_OUTPUT_CHUNK_LIMIT)
+                        raw_field_path = rtc.arguments.get("field_path")
+                        raw_query = rtc.arguments.get("query")
                         rt_payload = read_tool_output_chunk(
                             pools=pools,
                             tenant_id=tenant_id,
@@ -995,6 +1065,8 @@ def build_agent_state_graph(
                             output_ref=raw_ref,
                             offset=raw_off,
                             limit=raw_lim,
+                            field_path=raw_field_path,
+                            query=raw_query,
                         )
                         log_event(
                             _LOGGER,
@@ -1007,21 +1079,29 @@ def build_agent_state_graph(
                             metadata={
                                 "output_ref": raw_ref[:64],
                                 "tool_id": rt_payload.get("tool_id"),
+                                "provenance": rt_payload.get("provenance"),
                                 "found": bool(rt_payload.get("found")),
                                 "offset": rt_payload.get("offset", raw_off),
                                 "limit": rt_payload.get("limit", raw_lim),
+                                "field_path": rt_payload.get("field_path"),
+                                "has_query": raw_query is not None,
                                 "returned_chars": rt_payload.get("returned_chars", 0),
                                 "total_chars": rt_payload.get("total_chars", 0),
                                 "has_more": bool(rt_payload.get("has_more")),
                             },
                         )
+                    rt_provenance = (
+                        str(rt_payload.get("provenance") or "untrusted_external")
+                        if rt_payload.get("found")
+                        else "internal_trusted"
+                    )
                     messages_out.append(
                         ModelMessage(
                             role=ModelRole.TOOL,
                             content=json.dumps(rt_payload, ensure_ascii=False, separators=(",", ":")),
                             tool_call_id=rtc.call_id,
                             tool_name=rtc.tool_id,
-                            provenance="internal_trusted",
+                            provenance=rt_provenance,
                         ).to_dict()
                     )
 
@@ -2024,6 +2104,32 @@ def build_agent_state_graph(
             "replayed_from_receipt": result.replayed_from_receipt,
             "cancelled_after_external_commit": result.cancelled_after_external_commit,
         }
+        raw_ws_exec = state.get("task_working_state")
+        current_ws = (
+            TaskWorkingState.from_dict(raw_ws_exec)
+            if isinstance(raw_ws_exec, Mapping)
+            else TaskWorkingState(
+                task_id=str(task_id),
+                execution_id=str(execution_id),
+                goal=str(state.get("goal") or ""),
+            )
+        )
+        step_handles, step_summary = extract_handles_and_summary(result.output)
+        updated_ws = current_ws.with_completed_step(
+            CompletedStepProjection(
+                receipt_id=str(result.receipt_id),
+                logical_step_id=logical_step_id,
+                tool_id=result.tool_id,
+                tool_version=result.tool_version,
+                status=result.status.value,
+                receipt_kind=result.receipt_kind.value,
+                provenance=result.provenance.value,
+                output_pruned=False,
+                key_handles=step_handles,
+                outcome_summary=step_summary,
+            )
+        )
+        updated_ws_dict = updated_ws.to_dict()
         if result.cancelled_after_external_commit:
             return {
                 "last_tool_result": tool_result_summary,
@@ -2052,6 +2158,7 @@ def build_agent_state_graph(
                 "last_tool_result": tool_result_summary,
                 "stored_output_refs": stored_output_refs,
                 "tool_output_refs_by_call_id": tool_output_refs_by_call_id,
+                "task_working_state": updated_ws_dict,
                 "pending_step_verification": {
                     "call_id": call_id,
                     "logical_step_id": logical_step_id,
@@ -2168,6 +2275,7 @@ def build_agent_state_graph(
                 "last_tool_result": tool_result_summary,
                 "stored_output_refs": stored_output_refs,
                 "tool_output_refs_by_call_id": tool_output_refs_by_call_id,
+                "task_working_state": updated_ws_dict,
             },
         )
 

@@ -38,6 +38,13 @@ from orbi.modules.mod04_runtime.tool_outputs import RUNTIME_READ_TOOL_OUTPUT_ACT
 
 DEFAULT_OLDER_TOOL_RESULTS_SOFT_CAP_TOKENS = 900
 _COMPACTED_OLDER_TOOL_MAX_CHARS = 360
+_ACTIVE_PROGRESS_LEDGER_PREFIX = "[Active Task Progress —"
+
+
+def _is_progress_ledger_message(msg: ModelMessage) -> bool:
+    return msg.role == ModelRole.USER and msg.content.startswith(_ACTIVE_PROGRESS_LEDGER_PREFIX)
+
+
 _ACTIVE_STATE_KEYS: tuple[str, ...] = (
     "tool_id",
     "status",
@@ -432,12 +439,25 @@ def prepare_budgeted_context(
             folded_summaries.append(_summarize_tool_round(active_units[uidx], refs_map))
             removed_indices.add(uidx)
             folded_tool_rounds += 1
-            remaining_units = [u for i, u in enumerate(active_units) if i not in removed_indices]
+            remaining_units = [
+                u
+                for i, u in enumerate(active_units)
+                if i not in removed_indices and not (len(u) == 1 and _is_progress_ledger_message(u[0]))
+            ]
+            # Anti-resummarization guard: preserve any prior ledger lines verbatim instead of
+            # recursively summarizing an earlier progress ledger.
+            prior_ledger_lines: list[str] = []
+            for u in active_units:
+                if len(u) == 1 and _is_progress_ledger_message(u[0]):
+                    for line in u[0].content.splitlines()[1:]:
+                        if line.strip():
+                            prior_ledger_lines.append(line.strip())
+            all_lines = [*prior_ledger_lines, *(f"- {line}" for line in folded_summaries)]
             ledger_msg = ModelMessage(
                 role=ModelRole.USER,
                 content=(
-                    "[Active Task Progress — completed earlier steps already executed; do not repeat]\n"
-                    + "\n".join(f"- {line}" for line in folded_summaries)
+                    f"{_ACTIVE_PROGRESS_LEDGER_PREFIX} completed earlier steps already executed; do not repeat]\n"
+                    + "\n".join(all_lines)
                 ),
             )
             rebuilt = [m for u in remaining_units for m in u]

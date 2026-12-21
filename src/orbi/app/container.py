@@ -216,6 +216,8 @@ class OrbiRuntimeContainer:
                 approval_hmac_secret=hmac_secret,
                 allow_sensitive_tool_execution=self.settings.allow_sensitive_tool_approvals,
                 max_verification_probes_per_task=self.settings.max_verification_probes_per_task,
+                tool_output_max_string_chars=self.settings.tool_output_max_string_chars,
+                tool_output_max_bytes=self.settings.tool_output_max_bytes,
             )
 
             if self.settings.memory_tools_enabled:
@@ -1497,6 +1499,23 @@ class OrbiRuntimeContainer:
                     module="APP",
                     exc_info=True,
                 )
+            if self.gateway is not None and self.settings.tool_output_retention_days > 0:
+                try:
+                    await asyncio.to_thread(
+                        self.gateway.prune_expired_tool_outputs,
+                        retention_days=self.settings.tool_output_retention_days,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "gateway.tool_outputs.prune_failed",
+                        f"Tool output retention pruning failed ({type(exc).__name__}); will retry",
+                        module="APP",
+                        metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
+                    )
             if self.memory_store is not None:
                 try:
                     await asyncio.to_thread(self.reconcile_memory_once)

@@ -29,6 +29,7 @@ from orbi.modules.mod03_tasks import (
     VerificationStatus,
 )
 from orbi.modules.mod04_runtime.checkpointer import OrbiPostgresCheckpointer
+from orbi.modules.mod04_runtime.context_manager import ContextManager
 from orbi.modules.mod04_runtime.conversation_context import (
     ConversationContextAssembler,
     ConversationContextBudget,
@@ -273,6 +274,7 @@ class AgentRuntime:
         prompt_loader: PromptLoader | None = None,
         memory_context_assembler: MemoryContextAssembler | None = None,
         conversation_context_assembler: ConversationContextAssembler | None = None,
+        context_manager: ContextManager | None = None,
         audit_service: AuditService,
         instance_id: str,
         checkpointer: OrbiPostgresCheckpointer | None = None,
@@ -304,6 +306,13 @@ class AgentRuntime:
             conversation_context_assembler
             or ConversationContextAssembler(ConversationContextBudget.from_settings(settings))
         )
+        self._context_manager = context_manager or ContextManager(
+            pools=pools,
+            prompt_loader=self._prompt_loader,
+            conversation_assembler=self._conversation_context_assembler,
+            memory_assembler=self._memory_context_assembler,
+            conversation_memory_enabled=settings.conversation_memory_enabled,
+        )
         self._audit_service = audit_service
         self._instance_id = instance_id
         self._checkpointer = checkpointer or OrbiPostgresCheckpointer(pools)
@@ -320,6 +329,7 @@ class AgentRuntime:
             checkpointer=self._checkpointer,
             pools=pools,
             memory_context_assembler=self._memory_context_assembler,
+            context_manager=self._context_manager,
             clock=self._clock,
             default_clarification_ttl_seconds=settings.default_clarification_ttl_seconds,
             max_user_interactions_per_task=settings.max_user_interactions_per_task,
@@ -339,6 +349,11 @@ class AgentRuntime:
     def core_prompt(self) -> LoadedPrompt:
         """Expose the validated version-controlled core system prompt metadata."""
         return self._core_prompt
+
+    @property
+    def context_manager(self) -> ContextManager:
+        """Expose the MOD-04 ContextManager facade."""
+        return self._context_manager
 
     def setup(self, *, force: bool = False) -> bool:
         """Initialize ``langgraph_checkpoints`` tables once."""
@@ -612,6 +627,7 @@ class AgentRuntime:
             "turn_started_at": turn_started_at,
             "prior_elapsed_seconds": prior_elapsed,
             "lease_guard": heartbeat.assert_lease_alive,
+            "reconstruct_working_state_from_db": bool(claimed.is_recovery or claimed.is_resume),
         }
 
         resumed_from_ckpt = False
@@ -1031,47 +1047,25 @@ class AgentRuntime:
             isinstance(raw_caps, Mapping)
             and raw_caps.get("supports_interactive_choices") is True
         )
-        system_prompt_text, loaded_prompt = self._prompt_loader.compose_system_prompt(
+        bundle = self._context_manager.build_startup_context(
             agent=agent,
+            task=task,
+            task_manager=self._task_manager,
+            goal=goal,
         )
-        history_messages: list[dict[str, Any]] = []
-        active_conversation_id: str | None = None
-        has_conversation_summary = False
-        if self._settings.conversation_memory_enabled and task.conversation_id is not None:
-            snapshot = self._task_manager.conversations.load_recent_context(
-                conversation_id=task.conversation_id,
-                tenant_id=task.tenant_id,
-                owner_user_id=task.owner_user_id,
-                agent_id=agent.agent_id,
-                token_budget_hint=self._conversation_context_assembler.budget.recent_budget_tokens,
-            )
-            assembled_ctx = self._conversation_context_assembler.assemble(snapshot)
-            if assembled_ctx.summary_section is not None:
-                system_prompt_text = PromptLoader.append_sections(
-                    system_prompt_text,
-                    (assembled_ctx.summary_section,),
-                )
-                has_conversation_summary = True
-            history_messages = [m.to_dict() for m in assembled_ctx.messages]
-            active_conversation_id = str(task.conversation_id)
-            log_event(
-                _LOGGER,
-                logging.INFO,
-                "conversation.context.assembled",
-                f"Assembled recent conversation context ({assembled_ctx.included_turns} turns)",
-                module="MOD-04",
-                task_id=task.task_id,
-                trace_id=task.trace_id,
-                metadata={
-                    "conversation_id": active_conversation_id,
-                    "included_turns": assembled_ctx.included_turns,
-                    "omitted_turns": assembled_ctx.omitted_turns,
-                    "included_messages": assembled_ctx.included_messages,
-                    "total_tokens": assembled_ctx.total_tokens,
-                    "budget_tokens": assembled_ctx.budget_tokens,
-                    "truncated_oversized": assembled_ctx.truncated_oversized,
-                },
-            )
+        system_prompt_text = bundle.system_prompt_text
+        loaded_prompt = bundle.loaded_prompt
+        history_messages = [m.to_dict() for m in bundle.history_messages]
+        active_conversation_id = bundle.conversation_id
+        has_conversation_summary = bundle.has_conversation_summary
+        working_state = bundle.working_state
+        reconstructed_step_seq = (
+            len(working_state.completed_steps)
+            + len(working_state.uncertain_outcomes)
+            + len(working_state.significant_errors)
+            if working_state.reconstructed_from_db
+            else 0
+        )
         initial_messages = [
             ModelMessage(role=ModelRole.SYSTEM, content=system_prompt_text).to_dict(),
             *history_messages,
@@ -1096,18 +1090,19 @@ class AgentRuntime:
             "messages": initial_messages,
             "pending_tool_call": None,
             "queued_tool_calls": [],
-            "tool_step_seq": 0,
+            "tool_step_seq": reconstructed_step_seq,
             "pending_approval_id": None,
             "pending_clarification": None,
             "tool_retry_count": 0,
             "last_tool_result": None,
-            "stored_output_refs": [],
+            "stored_output_refs": list(working_state.stored_output_refs),
             "tool_output_refs_by_call_id": {},
+            "task_working_state": working_state.to_dict(),
             "pending_step_verification": None,
             "step_verifications": [],
             "verification_recovery_attempts": 0,
             "goal_verification_recovery_attempts": 0,
-            "blocked_non_idempotent_tools": [],
+            "blocked_non_idempotent_tools": list(working_state.blocked_non_idempotent_tool_ids()),
             "verification_summary": None,
             "budget": budget.to_dict(),
             "steps_used": 0,
