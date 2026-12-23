@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from orbi.config import OrbiSettings
 from orbi.logging_config import configure_logging, log_event, register_log_secrets
+from orbi.modules.mod14_windows.filesystem import GovernedFilesystemInspector
 from orbi.modules.mod14_windows.native_win32 import NativeWindowsController
 from orbi.modules.mod14_windows.security import (
     MAX_COMPANION_REQUEST_BYTES,
@@ -48,6 +49,9 @@ class _ListWindowsReq(BaseModel):
     model_config = ConfigDict(extra="forbid")
     app_name: str | None = Field(default=None, max_length=128)
     title_contains: str | None = Field(default=None, max_length=200)
+    include_hidden: bool = Field(default=False)
+    include_minimized: bool = Field(default=True)
+    automation_only: bool = Field(default=False)
 
 
 class _InspectWindowReq(BaseModel):
@@ -60,7 +64,33 @@ class _LaunchAppReq(BaseModel):
     app_name: str = Field(..., min_length=1, max_length=128)
     file_path: str | None = Field(default=None, max_length=512)
     extra_args: list[str] = Field(default_factory=list, max_length=4)
-    wait_timeout_seconds: float = Field(default=8.0, ge=1.0, le=20.0)
+    wait_timeout_seconds: float = Field(default=10.0, ge=1.0, le=20.0)
+
+
+class _FsListDirectoryReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    root: str = Field(default="downloads", min_length=1, max_length=64)
+    relative_path: str | None = Field(default=None, max_length=512)
+    sort_by: str = Field(default="modified_desc", min_length=1, max_length=32)
+    entry_type: str = Field(default="all", min_length=1, max_length=32)
+    extension: str | None = Field(default=None, max_length=32)
+    name_contains: str | None = Field(default=None, max_length=160)
+    limit: int = Field(default=25, ge=1, le=100)
+
+
+class _FsGetMetadataReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    root: str = Field(default="downloads", min_length=1, max_length=64)
+    relative_path: str = Field(..., min_length=1, max_length=512)
+
+
+class _FsGetLatestFileReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    root: str = Field(default="downloads", min_length=1, max_length=64)
+    relative_path: str | None = Field(default=None, max_length=512)
+    extension: str | None = Field(default=None, max_length=32)
+    include_directories: bool = Field(default=False)
+    limit: int = Field(default=1, ge=1, le=20)
 
 
 class _WindowHandleReq(BaseModel):
@@ -126,12 +156,17 @@ class WindowsCompanionService:
         vision_min_confidence: float = DEFAULT_VISION_MIN_CONFIDENCE,
         vision_snapshot_ttl_seconds: float = DEFAULT_VISION_SNAPSHOT_TTL_SECONDS,
         vision_retention_dir: str | None = None,
+        fs_approved_roots: dict[str, Path | str] | None = None,
     ) -> None:
         validate_companion_secret(secret)
         self.authenticator = CompanionRequestAuthenticator(secret)
         self.policy = policy
         self.kill_switch = KillSwitchState()
         self.native = NativeWindowsController(policy=policy, kill_switch=self.kill_switch)
+        self.fs = GovernedFilesystemInspector(
+            kill_switch=self.kill_switch,
+            approved_roots=fs_approved_roots,
+        )
         self.uia = WindowsUIAEngine(
             native=self.native,
             kill_switch=self.kill_switch,
@@ -376,6 +411,9 @@ def create_companion_app(service: WindowsCompanionService) -> FastAPI:
                 user_id=c.user_id,
                 app_name=p.app_name,
                 title_contains=p.title_contains,
+                include_hidden=p.include_hidden,
+                include_minimized=p.include_minimized,
+                automation_only=p.automation_only,
             ),
         )
 
@@ -569,6 +607,50 @@ def create_companion_app(service: WindowsCompanionService) -> FastAPI:
                 hwnd=p.hwnd,
                 snapshot_id=p.snapshot_id,
                 target_id=p.target_id,
+            ),
+        )
+
+    @app.post("/v1/fs/list")
+    async def fs_list_directory(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_list_directory",
+            _FsListDirectoryReq,
+            lambda _c, p: service.fs.list_directory(
+                root=p.root,
+                relative_path=p.relative_path,
+                sort_by=p.sort_by,
+                entry_type=p.entry_type,
+                extension=p.extension,
+                name_contains=p.name_contains,
+                limit=p.limit,
+            ),
+        )
+
+    @app.post("/v1/fs/metadata")
+    async def fs_get_file_metadata(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_get_file_metadata",
+            _FsGetMetadataReq,
+            lambda _c, p: service.fs.get_file_metadata(
+                root=p.root,
+                relative_path=p.relative_path,
+            ),
+        )
+
+    @app.post("/v1/fs/latest")
+    async def fs_get_latest_file(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_get_latest_file",
+            _FsGetLatestFileReq,
+            lambda _c, p: service.fs.get_latest_file(
+                root=p.root,
+                relative_path=p.relative_path,
+                extension=p.extension,
+                include_directories=p.include_directories,
+                limit=p.limit,
             ),
         )
 

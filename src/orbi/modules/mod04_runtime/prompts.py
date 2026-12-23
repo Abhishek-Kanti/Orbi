@@ -296,6 +296,9 @@ def build_conversation_context_guidance_section(
         "- Prior user, assistant, and tool messages in this prompt represent recent conversational "
         "context shared across channels attached to this logical conversation. Use them naturally "
         "to resolve follow-up questions, pronouns, and ongoing discussion.",
+        "- Resolve unambiguous references to recent messages (such as 'write that again', 'use the "
+        "same text', 'do that again', or 'replace X with Y') directly from the recent conversation "
+        "history instead of asking redundant clarification questions.",
     ]
     if has_conversation_summary:
         lines.append(
@@ -369,8 +372,8 @@ def build_desktop_guidance_section(
 
     lines: list[str] = [
         "- You have authorized Windows desktop automation via governed MOD-14 `desktop.*` tools (`Native -> UIA -> Vision`).",
-        "- NEVER claim you cannot access or control local Windows applications when `desktop.*` tools are authorized.",
-        "- Workflow: (1) Native: `desktop.list_windows`, `desktop.launch_app` (e.g. `app_name=\"notepad.exe\"`), `desktop.activate_window`; "
+        "- NEVER claim you cannot access or control local Windows applications when `desktop.*` tools are authorized or available in `[Available Tool Families]`.",
+        "- Workflow: (1) Native: `desktop.list_windows`, `desktop.launch_app` (supports registered apps: Notepad, Calculator, File Explorer, Task Manager, Microsoft Edge, Visual Studio Code), `desktop.activate_window`; "
         "(2) UIA: `desktop.inspect_controls(hwnd=...)` (filter `control_type=\"Document\"` or `\"Edit\"` for editors) -> `desktop.set_control_value` / `desktop.click_control` / `desktop.select_item` / `desktop.read_control`; "
         "(3) Vision (`desktop.inspect_visual_target` -> `desktop.click_visual_target`) ONLY if UIA cannot see a custom control.",
     ]
@@ -386,10 +389,40 @@ def build_desktop_guidance_section(
         lines.append(
             "- NEVER silently substitute `notes.add_note` (or memory tools) for a Windows desktop request such as Notepad."
         )
-    lines.append(
-        "- NEVER claim success unless a `desktop.*` tool output verified it. On errors (`COMPANION_UNAVAILABLE`, `COMPANION_KILL_SWITCH_ACTIVE`, `DESKTOP_APP_NOT_ALLOWED`, `DESKTOP_SET_VALUE_VERIFICATION_FAILED`, `APPROVAL_REQUIRED`), report the exact reason honestly."
+    lines.extend(
+        [
+            "- Reconcile before retrying: if a launch or desktop write returns an uncertain or timeout error, call `desktop.list_windows` first to inspect actual open windows rather than blindly relaunching.",
+            "- Report window discovery accurately: distinguish visible vs minimized vs inaccessible windows, and NEVER claim zero windows are open if enumeration failed or windows were inaccessible/filtered.",
+            "- NEVER claim success unless a `desktop.*` tool output verified it. On errors (`COMPANION_UNAVAILABLE`, `COMPANION_KILL_SWITCH_ACTIVE`, `DESKTOP_APP_NOT_ALLOWED`, `DESKTOP_APP_ELEVATION_REQUIRED`, `DESKTOP_WINDOW_INACCESSIBLE`, `DESKTOP_LAUNCH_WINDOW_TIMEOUT`, `DESKTOP_SET_VALUE_VERIFICATION_FAILED`, `APPROVAL_REQUIRED`), distinguish temporary/operational errors from unsupported capabilities and report the exact reason honestly.",
+        ]
     )
     return PromptSection(
         title="Desktop Automation Guidance",
         content="\n".join(lines),
+    )
+
+
+def build_filesystem_guidance_section(
+    *,
+    authorized_fs_tool_ids: Sequence[str],
+) -> PromptSection | None:
+    """Build conditional runtime guidance when governed ``fs.*`` read-only tools are authorized."""
+    fs_ids = tuple(
+        sorted({str(tid).strip() for tid in authorized_fs_tool_ids if str(tid).startswith("fs.")})
+    )
+    if not fs_ids:
+        return None
+    return PromptSection(
+        title="Filesystem Inspection Guidance",
+        content=(
+            "- You have governed read-only local filesystem metadata tools (`fs.list_directory`, "
+            "`fs.get_file_metadata`, `fs.get_latest_file`) scoped strictly to approved user directories "
+            "(`downloads`, `documents`, `desktop`).\n"
+            "- Use `fs.get_latest_file(root=\"downloads\")` for most-recently-modified file queries "
+            "and `fs.list_directory` for sorted listings; never claim you lack filesystem access "
+            "when `fs.*` tools are authorized or listed in `[Available Tool Families]`.\n"
+            "- These tools return metadata only (never file contents) and fail closed on paths "
+            "outside approved roots or unsafe symlinks; if an operation fails, report the exact "
+            "error honestly instead of guessing."
+        ),
     )

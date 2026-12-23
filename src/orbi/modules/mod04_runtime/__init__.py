@@ -4,8 +4,10 @@ from orbi.modules.mod04_runtime.checkpointer import OrbiPostgresCheckpointer
 from orbi.modules.mod04_runtime.context_budget import (
     BudgetedContextResult,
     ContextComposition,
+    estimate_input_tokens_with_safety_margin,
     estimate_tool_declarations_tokens,
     measure_context_composition,
+    measure_system_prompt_sections,
     prepare_budgeted_context,
 )
 from orbi.modules.mod04_runtime.context_manager import (
@@ -68,6 +70,7 @@ from orbi.modules.mod04_runtime.model_adapter import (
     ModelResponseError,
     ModelTimeoutError,
     StubModelAdapter,
+    cohere_tools_support_strict_mode,
     create_model_adapter,
     resolve_cohere_api_key,
     resolve_gemini_api_key,
@@ -100,6 +103,7 @@ from orbi.modules.mod04_runtime.prompts import (
     PromptSection,
     build_conversation_context_guidance_section,
     build_desktop_guidance_section,
+    build_filesystem_guidance_section,
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
 )
@@ -203,6 +207,10 @@ __all__ = [
     "build_agent_state_graph",
     "build_conversation_context_guidance_section",
     "build_desktop_guidance_section",
+    "build_filesystem_guidance_section",
+    "cohere_tools_support_strict_mode",
+    "estimate_input_tokens_with_safety_margin",
+    "measure_system_prompt_sections",
     "build_interaction_request_choice_tool_spec",
     "build_interactive_choice_guidance_section",
     "build_memory_guidance_section",

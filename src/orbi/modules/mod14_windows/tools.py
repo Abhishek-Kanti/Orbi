@@ -45,6 +45,10 @@ DESKTOP_INSPECT_VISUAL_TARGET_ID = "desktop.inspect_visual_target"
 DESKTOP_CLICK_VISUAL_TARGET_ID = "desktop.click_visual_target"
 DESKTOP_KILL_SWITCH_ID = "desktop.kill_switch"
 
+FS_LIST_DIRECTORY_ID = "fs.list_directory"
+FS_GET_FILE_METADATA_ID = "fs.get_file_metadata"
+FS_GET_LATEST_FILE_ID = "fs.get_latest_file"
+
 ALL_DESKTOP_TOOL_IDS: tuple[str, ...] = (
     DESKTOP_LIST_WINDOWS_ID,
     DESKTOP_INSPECT_WINDOW_ID,
@@ -62,10 +66,23 @@ ALL_DESKTOP_TOOL_IDS: tuple[str, ...] = (
     DESKTOP_KILL_SWITCH_ID,
 )
 
+ALL_FS_TOOL_IDS: tuple[str, ...] = (
+    FS_LIST_DIRECTORY_ID,
+    FS_GET_FILE_METADATA_ID,
+    FS_GET_LATEST_FILE_ID,
+)
+
+ALL_COMPANION_TOOL_IDS: tuple[str, ...] = ALL_DESKTOP_TOOL_IDS + ALL_FS_TOOL_IDS
+
 
 def default_desktop_resource_for_user(user_id: UUID) -> str:
     """Return canonical per-user desktop resource ID for MOD-08 / OpenFGA Stage-2 checks."""
     return f"desktop_user_{user_id.hex}"
+
+
+def default_fs_resource_for_user(user_id: UUID) -> str:
+    """Return canonical per-user governed filesystem resource ID for MOD-08 / OpenFGA checks."""
+    return f"fs_user_{user_id.hex}"
 
 
 _WINDOW_SCHEMA: dict[str, Any] = {
@@ -80,6 +97,13 @@ _WINDOW_SCHEMA: dict[str, Any] = {
         "is_foreground": {"type": "boolean"},
         "is_minimized": {"type": "boolean"},
         "is_enabled": {"type": "boolean"},
+        "is_visible": {"type": "boolean"},
+        "is_cloaked": {"type": "boolean"},
+        "window_state": {"type": "string"},
+        "accessible": {"type": "boolean"},
+        "inaccessible_reason": {"type": "string"},
+        "host_process_name": {"type": "string"},
+        "automation_allowed": {"type": "boolean"},
     },
     "required": ["hwnd", "pid", "title", "process_name"],
 }
@@ -107,9 +131,12 @@ _CONTROL_TARGET_PROPS: dict[str, Any] = {
 def build_desktop_list_windows_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_LIST_WINDOWS_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Desktop List Windows",
-        description="Enumerate visible running Windows applications permitted by the companion allowlist.",
+        description=(
+            "Enumerate top-level running Windows applications with visibility state "
+            "(visible/minimized/hidden), accessibility, and automation_allowed flags."
+        ),
         adapter_type=AdapterType.WINDOWS_COMPANION,
         isolation_zone=IsolationZone.ZONE_3_WINDOWS,
         sensitivity_tier=SensitivityTier.READ_ONLY,
@@ -121,6 +148,9 @@ def build_desktop_list_windows_definition() -> ToolDefinition:
             "properties": {
                 "app_name": {"type": "string", "minLength": 1, "maxLength": 128},
                 "title_contains": {"type": "string", "minLength": 1, "maxLength": 200},
+                "include_hidden": {"type": "boolean"},
+                "include_minimized": {"type": "boolean"},
+                "automation_only": {"type": "boolean"},
             },
             "additionalProperties": False,
         },
@@ -130,7 +160,12 @@ def build_desktop_list_windows_definition() -> ToolDefinition:
                 "tier": {"type": "string"},
                 "windows": {"type": "array"},
                 "count": {"type": "integer"},
+                "visible_count": {"type": "integer"},
+                "minimized_count": {"type": "integer"},
+                "hidden_count": {"type": "integer"},
+                "inaccessible_count": {"type": "integer"},
                 "filtered_out_count": {"type": "integer"},
+                "enumeration_complete": {"type": "boolean"},
                 "allowed_apps": {"type": "array"},
             },
             "required": ["tier", "windows", "count"],
@@ -142,7 +177,7 @@ def build_desktop_list_windows_definition() -> ToolDefinition:
 def build_desktop_inspect_window_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_INSPECT_WINDOW_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Desktop Inspect Window",
         description="Inspect native metadata for an authorized window (or active foreground window).",
         adapter_type=AdapterType.WINDOWS_COMPANION,
@@ -173,10 +208,11 @@ def build_desktop_inspect_window_definition() -> ToolDefinition:
 def build_desktop_launch_app_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_LAUNCH_APP_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Desktop Launch App",
         description=(
-            "Launch an allowlisted local Windows application (optional file inside allowlisted folder). "
+            "Launch an allowlisted Windows app (e.g. Notepad, Calculator, File Explorer, "
+            "Task Manager, Microsoft Edge, VS Code) and wait until its window is ready. "
             "Requires human approval under ADR-004."
         ),
         adapter_type=AdapterType.WINDOWS_COMPANION,
@@ -201,6 +237,8 @@ def build_desktop_launch_app_definition() -> ToolDefinition:
                 "tier": {"type": "string"},
                 "launched": {"type": "boolean"},
                 "launched_pid": {"type": "integer"},
+                "readiness_status": {"type": "string"},
+                "reused_existing_window": {"type": "boolean"},
                 "window": _WINDOW_SCHEMA,
             },
             "required": ["tier", "launched", "launched_pid", "window"],
@@ -212,7 +250,7 @@ def build_desktop_launch_app_definition() -> ToolDefinition:
 def build_desktop_activate_window_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_ACTIVATE_WINDOW_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Desktop Activate Window",
         description="Restore and bring an authorized running application window to the foreground.",
         adapter_type=AdapterType.WINDOWS_COMPANION,
@@ -282,7 +320,7 @@ def build_desktop_close_window_definition() -> ToolDefinition:
 def build_desktop_inspect_controls_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_INSPECT_CONTROLS_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Desktop Inspect UIA Controls",
         description=(
             "Inspect accessible Windows UI Automation (UIA) controls in an authorized window and "
@@ -517,7 +555,7 @@ def build_desktop_select_item_definition() -> ToolDefinition:
 def build_desktop_inspect_visual_target_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_INSPECT_VISUAL_TARGET_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Desktop Inspect Visual Target (Vision Fallback)",
         description=(
             "Tier 3 Vision fallback ONLY when Native and UIA cannot locate a custom-rendered control. "
@@ -635,6 +673,154 @@ def build_desktop_click_visual_target_definition() -> ToolDefinition:
     )
 
 
+def build_fs_list_directory_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_LIST_DIRECTORY_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem List Directory",
+        description=(
+            "List compact file and folder metadata inside an approved user directory "
+            "(downloads, documents, desktop) sorted by modification time, name, or size."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "root": {
+                    "type": "string",
+                    "enum": ["downloads", "documents", "desktop"],
+                    "description": "Approved user directory root.",
+                },
+                "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "sort_by": {
+                    "type": "string",
+                    "enum": ["modified_desc", "modified_asc", "name_asc", "name_desc", "size_desc"],
+                },
+                "entry_type": {"type": "string", "enum": ["all", "file", "directory"]},
+                "extension": {"type": "string", "minLength": 1, "maxLength": 32},
+                "name_contains": {"type": "string", "minLength": 1, "maxLength": 160},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "root": {"type": "string"},
+                "relative_path": {"type": "string"},
+                "sort_by": {"type": "string"},
+                "entries": {"type": "array"},
+                "count": {"type": "integer"},
+                "total_matched": {"type": "integer"},
+                "scanned_count": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "inaccessible_count": {"type": "integer"},
+                "skipped_unsafe_symlinks": {"type": "integer"},
+                "approved_roots": {"type": "array"},
+            },
+            "required": ["tier", "root", "entries", "count"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_fs_get_file_metadata_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_GET_FILE_METADATA_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Get File Metadata",
+        description=(
+            "Read compact metadata (name, size, timestamps, type; never file contents) for a "
+            "file or folder inside an approved user root (downloads, documents, desktop)."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "root": {
+                    "type": "string",
+                    "enum": ["downloads", "documents", "desktop"],
+                },
+                "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+            },
+            "required": ["root", "relative_path"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "root": {"type": "string"},
+                "entry": {"type": "object"},
+            },
+            "required": ["tier", "root", "entry"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_fs_get_latest_file_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_GET_LATEST_FILE_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Get Latest File",
+        description=(
+            "Return metadata for the most recently modified file(s) inside an approved user "
+            "directory (downloads, documents, desktop)."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "root": {
+                    "type": "string",
+                    "enum": ["downloads", "documents", "desktop"],
+                },
+                "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "extension": {"type": "string", "minLength": 1, "maxLength": 32},
+                "include_directories": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+            },
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "root": {"type": "string"},
+                "relative_path": {"type": "string"},
+                "found": {"type": "boolean"},
+                "latest": {"type": ["object", "null"]},
+                "entries": {"type": "array"},
+                "count": {"type": "integer"},
+                "total_matched": {"type": "integer"},
+                "inaccessible_count": {"type": "integer"},
+                "skipped_unsafe_symlinks": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "approved_roots": {"type": "array"},
+            },
+            "required": ["tier", "root", "found", "entries", "count"],
+            "additionalProperties": False,
+        },
+    )
+
+
 def build_desktop_kill_switch_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_KILL_SWITCH_ID,
@@ -725,6 +911,9 @@ def register_windows_companion_tools(
         build_desktop_inspect_visual_target_definition(),
         build_desktop_click_visual_target_definition(),
         build_desktop_kill_switch_definition(),
+        build_fs_list_directory_definition(),
+        build_fs_get_file_metadata_definition(),
+        build_fs_get_latest_file_definition(),
     )
     registered: dict[str, ToolDefinition] = {}
     for definition in definitions:
@@ -742,6 +931,9 @@ def register_windows_companion_tools(
                 user_id=ctx.actor_user_id,
                 app_name=str(args["app_name"]) if args.get("app_name") else None,
                 title_contains=str(args["title_contains"]) if args.get("title_contains") else None,
+                include_hidden=bool(args.get("include_hidden", False)),
+                include_minimized=bool(args.get("include_minimized", True)),
+                automation_only=bool(args.get("automation_only", False)),
             ),
             allow_retry=True,
         ),
@@ -765,7 +957,7 @@ def register_windows_companion_tools(
                 user_id=ctx.actor_user_id,
                 app_name=str(args["app_name"]),
                 file_path=str(args["file_path"]) if args.get("file_path") else None,
-                wait_timeout_seconds=float(args.get("wait_timeout_seconds", 8.0)),
+                wait_timeout_seconds=float(args.get("wait_timeout_seconds", 10.0)),
             ),
             allow_retry=False,
         ),
@@ -898,6 +1090,50 @@ def register_windows_companion_tools(
                 tenant_id=ctx.tenant_id,
                 user_id=ctx.actor_user_id,
                 reason=str(args.get("reason") or "Emergency kill-switch engaged"),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        FS_LIST_DIRECTORY_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_list_directory(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                root=str(args.get("root") or "downloads"),
+                relative_path=str(args["relative_path"]) if args.get("relative_path") else None,
+                sort_by=str(args.get("sort_by") or "modified_desc"),
+                entry_type=str(args.get("entry_type") or "all"),
+                extension=str(args["extension"]) if args.get("extension") else None,
+                name_contains=str(args["name_contains"]) if args.get("name_contains") else None,
+                limit=int(args.get("limit", 25)),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        FS_GET_FILE_METADATA_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_get_file_metadata(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                root=str(args["root"]),
+                relative_path=str(args["relative_path"]),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        FS_GET_LATEST_FILE_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_get_latest_file(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                root=str(args.get("root") or "downloads"),
+                relative_path=str(args["relative_path"]) if args.get("relative_path") else None,
+                extension=str(args["extension"]) if args.get("extension") else None,
+                include_directories=bool(args.get("include_directories", False)),
+                limit=int(args.get("limit", 1)),
             ),
             allow_retry=True,
         ),

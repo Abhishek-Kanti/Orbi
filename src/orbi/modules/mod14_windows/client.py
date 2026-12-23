@@ -179,8 +179,15 @@ class WindowsCompanionClient:
         user_id: UUID,
         app_name: str | None = None,
         title_contains: str | None = None,
+        include_hidden: bool = False,
+        include_minimized: bool = True,
+        automation_only: bool = False,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {}
+        payload: dict[str, Any] = {
+            "include_hidden": bool(include_hidden),
+            "include_minimized": bool(include_minimized),
+            "automation_only": bool(automation_only),
+        }
         if app_name is not None:
             payload["app_name"] = app_name
         if title_contains is not None:
@@ -219,7 +226,7 @@ class WindowsCompanionClient:
         app_name: str,
         file_path: str | None = None,
         extra_args: list[str] | None = None,
-        wait_timeout_seconds: float = 8.0,
+        wait_timeout_seconds: float = 10.0,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "app_name": app_name,
@@ -490,6 +497,83 @@ class WindowsCompanionClient:
                 "snapshot_id": str(snapshot_id),
                 "target_id": str(target_id),
             },
+        )
+
+    def fs_list_directory(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        root: str = "downloads",
+        relative_path: str | None = None,
+        sort_by: str = "modified_desc",
+        entry_type: str = "all",
+        extension: str | None = None,
+        name_contains: str | None = None,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "root": str(root or "downloads"),
+            "sort_by": str(sort_by or "modified_desc"),
+            "entry_type": str(entry_type or "all"),
+            "limit": int(limit),
+        }
+        if relative_path is not None:
+            payload["relative_path"] = relative_path
+        if extension is not None:
+            payload["extension"] = extension
+        if name_contains is not None:
+            payload["name_contains"] = name_contains
+        return self._request(
+            method="POST",
+            path="/v1/fs/list",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def fs_get_file_metadata(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        root: str,
+        relative_path: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/fs/metadata",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={"root": str(root), "relative_path": str(relative_path)},
+        )
+
+    def fs_get_latest_file(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        root: str = "downloads",
+        relative_path: str | None = None,
+        extension: str | None = None,
+        include_directories: bool = False,
+        limit: int = 1,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "root": str(root or "downloads"),
+            "include_directories": bool(include_directories),
+            "limit": int(limit),
+        }
+        if relative_path is not None:
+            payload["relative_path"] = relative_path
+        if extension is not None:
+            payload["extension"] = extension
+        return self._request(
+            method="POST",
+            path="/v1/fs/latest",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
         )
 
     def engage_kill_switch(

@@ -35,8 +35,10 @@ from orbi.modules.mod13_browser import (
 )
 from orbi.modules.mod14_windows import (
     ALL_DESKTOP_TOOL_IDS,
+    ALL_FS_TOOL_IDS,
     WindowsCompanionClient,
     default_desktop_resource_for_user,
+    default_fs_resource_for_user,
     register_windows_companion_tools,
 )
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
@@ -387,8 +389,9 @@ def provision_user_desktop_access(
     actor: str = "system:owner_bootstrap",
     correlation_id: UUID | None = None,
 ) -> str:
-    """Provision per-user desktop resource and OpenFGA tuples for all MOD-14 desktop tools."""
+    """Provision per-user desktop & filesystem resources and OpenFGA tuples for MOD-14 tools."""
     desktop_res = default_desktop_resource_for_user(user_id)
+    fs_res = default_fs_resource_for_user(user_id)
     tuples: list[TupleKey] = [
         TupleKey(
             user=f"tenant:{tenant_id}",
@@ -400,8 +403,18 @@ def provision_user_desktop_access(
             relation="owner",
             object=f"resource:{desktop_res}",
         ),
+        TupleKey(
+            user=f"tenant:{tenant_id}",
+            relation="tenant",
+            object=f"resource:{fs_res}",
+        ),
+        TupleKey(
+            user=f"user:{user_id}",
+            relation="owner",
+            object=f"resource:{fs_res}",
+        ),
     ]
-    for tid in ALL_DESKTOP_TOOL_IDS:
+    for tid in (*ALL_DESKTOP_TOOL_IDS, *ALL_FS_TOOL_IDS):
         tuples.extend(
             [
                 TupleKey(user=f"agent:{agent_id}", relation="allowed_agent", object=f"tool:{tid}"),
@@ -573,6 +586,7 @@ def bootstrap_initial_owner(
             correlation_id=corr_id,
         )
         configured_tool_ids.extend(ALL_DESKTOP_TOOL_IDS)
+        configured_tool_ids.extend(ALL_FS_TOOL_IDS)
 
     agent_registry.register_agent(
         AgentDefinition(

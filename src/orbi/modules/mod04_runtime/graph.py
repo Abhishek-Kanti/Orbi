@@ -31,6 +31,7 @@ from orbi.modules.mod03_tasks import (
 )
 from orbi.modules.mod04_runtime.checkpointer import OrbiPostgresCheckpointer
 from orbi.modules.mod04_runtime.context_budget import (
+    estimate_input_tokens_with_safety_margin,
     estimate_tool_declarations_tokens,
     prepare_budgeted_context,
 )
@@ -62,6 +63,7 @@ from orbi.modules.mod04_runtime.prompts import (
     PromptSection,
     build_conversation_context_guidance_section,
     build_desktop_guidance_section,
+    build_filesystem_guidance_section,
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
 )
@@ -866,6 +868,13 @@ def build_agent_state_graph(
             )
             if desktop_section is not None:
                 dynamic_sections.append(desktop_section)
+            fs_section = build_filesystem_guidance_section(
+                authorized_fs_tool_ids=tuple(
+                    tid for tid in authorized_by_id if tid.startswith("fs.")
+                ),
+            )
+            if fs_section is not None:
+                dynamic_sections.append(fs_section)
             if directory_section is not None:
                 dynamic_sections.append(directory_section)
             for sec in raw_startup_sections:
@@ -954,6 +963,116 @@ def build_agent_state_graph(
             )
 
         model_messages = budgeted_ctx.messages
+        est_input_with_margin = estimate_input_tokens_with_safety_margin(
+            budgeted_ctx.after_composition.total_input_tokens
+        )
+        # Pre-flight token-budget gate: reject or gracefully synthesize a tool-free final wrap-up
+        # BEFORE sending a request that would exceed max_tokens_per_call or cumulative max_tokens.
+        if (
+            budget.max_tokens_per_call is not None
+            and est_input_with_margin > budget.max_tokens_per_call
+        ):
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "agent.context.budget_rejected_preflight",
+                (
+                    f"Pre-flight request estimate ({est_input_with_margin} tokens) exceeds "
+                    f"per-call budget ({budget.max_tokens_per_call})"
+                ),
+                module="MOD-04",
+                task_id=task_id,
+                correlation_id=corr_id,
+                metadata={
+                    "reason": "BUDGET_EXCEEDED_CALL_TOKENS",
+                    "estimated_input_with_margin": est_input_with_margin,
+                    "max_tokens_per_call": budget.max_tokens_per_call,
+                    **budgeted_ctx.to_log_dict(),
+                },
+            )
+            return {
+                "halt_reason": "BUDGET_EXCEEDED_CALL_TOKENS",
+                "halt_message": (
+                    f"Pre-flight request estimate ({est_input_with_margin} tokens) exceeds "
+                    f"single-call token budget ({budget.max_tokens_per_call})"
+                ),
+                "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+                "next_route": "stop",
+                "steps_executed": steps_executed,
+            }
+
+        if total_used > 0 and (total_used + est_input_with_margin) > budget.max_tokens:
+            # If we already executed at least one step and dropping tool schemas leaves room for
+            # a concise text-only synthesis reply, perform a bounded tool-free wrap-up instead of failing.
+            no_tool_est = estimate_input_tokens_with_safety_margin(
+                max(0, budgeted_ctx.after_composition.total_input_tokens - est_tool_schema_tokens)
+            )
+            wrapup_completion_reserve = 256
+            if (
+                steps_used > 0
+                and authorized_specs
+                and (total_used + no_tool_est + wrapup_completion_reserve) <= budget.max_tokens
+            ):
+                log_event(
+                    _LOGGER,
+                    logging.INFO,
+                    "agent.context.budget_wrapup_mode",
+                    (
+                        f"Remaining task budget ({remaining_task_budget} tokens) cannot fit full "
+                        f"tool schemas ({est_tool_schema_tokens} tokens); switching to tool-free final wrap-up"
+                    ),
+                    module="MOD-04",
+                    task_id=task_id,
+                    correlation_id=corr_id,
+                    metadata={
+                        "remaining_task_budget_tokens": remaining_task_budget,
+                        "estimated_with_tools": est_input_with_margin,
+                        "estimated_without_tools": no_tool_est,
+                    },
+                )
+                authorized_specs = ()
+                model_messages = (
+                    *model_messages,
+                    ModelMessage(
+                        role=ModelRole.USER,
+                        content=(
+                            "[Budget Notice] Remaining token budget is tight. Provide a concise, "
+                            "truthful final response summarizing only verified tool results so far "
+                            "without calling additional tools."
+                        ),
+                    ),
+                )
+            else:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "agent.context.budget_rejected_preflight",
+                    (
+                        f"Pre-flight request estimate ({est_input_with_margin} tokens) would exceed "
+                        f"remaining task budget ({remaining_task_budget}/{budget.max_tokens})"
+                    ),
+                    module="MOD-04",
+                    task_id=task_id,
+                    correlation_id=corr_id,
+                    metadata={
+                        "reason": "BUDGET_EXCEEDED_TOKENS",
+                        "total_tokens_used": total_used,
+                        "remaining_task_budget_tokens": remaining_task_budget,
+                        "estimated_input_with_margin": est_input_with_margin,
+                        **budgeted_ctx.to_log_dict(),
+                    },
+                )
+                return {
+                    "halt_reason": "BUDGET_EXCEEDED_TOKENS",
+                    "halt_message": (
+                        f"Pre-flight request estimate ({est_input_with_margin} tokens) would exceed "
+                        f"remaining task token budget ({remaining_task_budget}/{budget.max_tokens})"
+                    ),
+                    "elapsed_execution_seconds": _compute_elapsed(state, cfg),
+                    "next_route": "stop",
+                    "steps_executed": steps_executed,
+                }
+
         request = ModelGenerateRequest(
             messages=model_messages,
             authorized_tools=authorized_specs,

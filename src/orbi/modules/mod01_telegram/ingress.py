@@ -29,7 +29,12 @@ from orbi.modules.mod03_tasks import (
 )
 from orbi.modules.mod09_authz import AuthorizationService
 from orbi.modules.mod13_browser import ALL_BROWSER_TOOL_IDS, default_browser_resource_for_user
-from orbi.modules.mod14_windows import ALL_DESKTOP_TOOL_IDS, default_desktop_resource_for_user
+from orbi.modules.mod14_windows import (
+    ALL_DESKTOP_TOOL_IDS,
+    ALL_FS_TOOL_IDS,
+    default_desktop_resource_for_user,
+    default_fs_resource_for_user,
+)
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.modules.mod18_delivery import ContentFormat, DeliveryService
 from orbi.tools import (
@@ -444,8 +449,11 @@ class TelegramIngressService:
                     tool_target_resources[b_tid] = browser_res
             if self._windows_companion_enabled:
                 desktop_res = default_desktop_resource_for_user(binding.user_id)
+                fs_res = default_fs_resource_for_user(binding.user_id)
                 for d_tid in ALL_DESKTOP_TOOL_IDS:
                     tool_target_resources[d_tid] = desktop_res
+                for f_tid in ALL_FS_TOOL_IDS:
+                    tool_target_resources[f_tid] = fs_res
 
             resolved_conversation_id: UUID | None = None
             if self._conversation_memory_enabled:

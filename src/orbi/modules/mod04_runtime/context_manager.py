@@ -49,6 +49,7 @@ from orbi.modules.mod04_runtime.prompts import (
     PromptSection,
     build_conversation_context_guidance_section,
     build_desktop_guidance_section,
+    build_filesystem_guidance_section,
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
 )
@@ -926,6 +927,13 @@ class ContextManager:
         )
         if desktop_section is not None:
             dynamic_sections.append(desktop_section)
+        fs_section = build_filesystem_guidance_section(
+            authorized_fs_tool_ids=tuple(
+                sorted(tid for tid in authorized_set if tid.startswith("fs."))
+            ),
+        )
+        if fs_section is not None:
+            dynamic_sections.append(fs_section)
         if tool_family_directory_section is not None:
             dynamic_sections.append(tool_family_directory_section)
         # Canonical deterministic order: guidance + tool family directory -> startup preferences ->

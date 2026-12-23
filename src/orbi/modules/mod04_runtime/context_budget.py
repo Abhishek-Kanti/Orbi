@@ -89,9 +89,10 @@ class ContextComposition:
     active_assistant_tokens: int
     active_tool_result_tokens: int
     total_input_tokens: int
+    system_section_tokens: dict[str, int] | None = None
 
-    def to_log_dict(self) -> dict[str, int]:
-        return {
+    def to_log_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "estimated_system_prompt_tokens": self.system_prompt_tokens,
             "estimated_tool_schema_tokens": self.tool_schema_tokens,
             "estimated_conversation_context_tokens": self.conversation_history_tokens,
@@ -100,6 +101,57 @@ class ContextComposition:
             "estimated_tool_result_tokens": self.active_tool_result_tokens,
             "estimated_total_input_tokens": self.total_input_tokens,
         }
+        if self.system_section_tokens:
+            out["estimated_system_section_tokens"] = dict(self.system_section_tokens)
+        return out
+
+
+_SYSTEM_SECTION_HEADER_MAP: dict[str, str] = {
+    "[1. System Role]": "system_core",
+    "[2. Memory Guidance]": "guidance",
+    "[Conversation Context Guidance]": "guidance",
+    "[Interactive Choice Guidance]": "guidance",
+    "[Desktop Automation Guidance]": "guidance",
+    "[Filesystem Inspection Guidance]": "guidance",
+    "[Available Tool Families]": "tool_directory",
+    "[User Preferences & Profile (Persistent Memory)]": "startup_preferences",
+    "[Relevant Persistent Memories]": "task_memories",
+    "[Conversation Summary]": "conversation_summary",
+    "[Task Working State]": "working_state",
+}
+
+
+def measure_system_prompt_sections(system_text: str) -> dict[str, int]:
+    """Break down estimated tokens across canonical system prompt sections (metadata only)."""
+    if not system_text or not system_text.strip():
+        return {}
+    buckets: dict[str, int] = {}
+    current_bucket = "system_core"
+    current_lines: list[str] = []
+
+    def _flush() -> None:
+        if not current_lines:
+            return
+        tok = estimate_text_tokens("\n".join(current_lines))
+        buckets[current_bucket] = buckets.get(current_bucket, 0) + tok
+        current_lines.clear()
+
+    for line in system_text.splitlines():
+        stripped = line.strip()
+        if stripped in _SYSTEM_SECTION_HEADER_MAP:
+            _flush()
+            current_bucket = _SYSTEM_SECTION_HEADER_MAP[stripped]
+        current_lines.append(line)
+    _flush()
+    return buckets
+
+
+def estimate_input_tokens_with_safety_margin(estimated_tokens: int) -> int:
+    """Apply a conservative BPE-tokenizer safety margin (~12% + 64) for pre-flight budget gates."""
+    base = max(0, int(estimated_tokens))
+    if base == 0:
+        return 0
+    return int(base * 1.12) + 64
 
 
 @dataclass(frozen=True)
@@ -154,12 +206,15 @@ def measure_context_composition(
     user_tok = 0
     asst_tok = 0
     tool_tok = 0
+    sys_sections: dict[str, int] = {}
 
     history_end = max(1, min(int(turn_history_start_index), len(messages)))
     for idx, msg in enumerate(messages):
         tok = estimate_model_message_tokens(msg)
         if msg.role == ModelRole.SYSTEM:
             sys_tok += tok
+            for k, v in measure_system_prompt_sections(msg.content).items():
+                sys_sections[k] = sys_sections.get(k, 0) + v
         elif idx < history_end:
             conv_tok += tok
         elif msg.role == ModelRole.USER:
@@ -178,6 +233,7 @@ def measure_context_composition(
         active_assistant_tokens=asst_tok,
         active_tool_result_tokens=tool_tok,
         total_input_tokens=total,
+        system_section_tokens=sys_sections or None,
     )
 
 

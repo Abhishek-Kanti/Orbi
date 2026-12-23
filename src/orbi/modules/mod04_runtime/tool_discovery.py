@@ -35,12 +35,22 @@ _KNOWN_FAMILY_DESCRIPTIONS: dict[str, str] = {
     "notes": "Personal notes and scratchpad lists",
     "memory": "MOD-10 long-term personal memory search and curation",
     "desktop": "Windows desktop Native/UIA/Vision automation via Windows Companion",
+    "fs": "Governed read-only local filesystem metadata inspection (Downloads, Documents, Desktop)",
     "browser": "Playwright web browser navigation, extraction, screenshots, and form actions",
 }
 
 _GOAL_PREACTIVATE_PATTERNS: dict[str, re.Pattern[str]] = {
     "desktop": re.compile(
-        r"\b(notepad|desktop|windows|window|uia|companion|gui|win32|calc\.exe|explorer\.exe|launch app|visual button|canvas)\b",
+        r"\b(notepad|calculator|calc(?:\.exe)?|task\s*manager|taskmgr(?:\.exe)?|"
+        r"file\s*explorer|explorer(?:\.exe)?|microsoft\s*edge|msedge|vs\s*code|vscode|"
+        r"docker\s*desktop|antigravity|desktop|windows|window|currently\s+open|"
+        r"running\s+apps?|open\s+apps?|close\s+window|uia|companion|gui|win32|"
+        r"launch\s+app|visual\s+button|canvas)\b",
+        re.IGNORECASE,
+    ),
+    "fs": re.compile(
+        r"\b(downloads?|documents?|desktop\s+folder|most\s+recent\s+file|latest\s+file|"
+        r"newest\s+file|recent\s+files?|files?\s+in|list\s+files|folder|directory|file\s+metadata)\b",
         re.IGNORECASE,
     ),
     "browser": re.compile(
@@ -206,20 +216,18 @@ def build_tool_family_directory_section(
 
     lines: list[str] = [
         "Additional authorized tool families are deferred to keep context compact. "
-        f"Call `{RUNTIME_DISCOVER_TOOLS_ACTION}(families=[...])` only when needed; "
-        "newly enabled tool schemas become available on the next step (never reload already enabled families):"
+        "Do NOT call deferred tools directly before enabling their family; "
+        f"call `{RUNTIME_DISCOVER_TOOLS_ACTION}(families=[...])` first so their schemas become "
+        "available on the next step (never reload already enabled families):"
     ]
     for fam in deferred_keys:
         tools = tuple(authorized_by_family[fam])
         summary = _KNOWN_FAMILY_DESCRIPTIONS.get(fam)
-        sample_names = [t.tool_id for t in tools[:5]]
-        suffix = ", ..." if len(tools) > 5 else ""
-        tool_list_str = ", ".join(sample_names) + suffix
         if summary:
-            lines.append(f"- {fam} ({len(tools)} tools): {summary} [{tool_list_str}]")
+            lines.append(f"- {fam} ({len(tools)} tools): {summary}")
         else:
             first_desc = tools[0].description.strip()[:90] if tools else fam
-            lines.append(f"- {fam} ({len(tools)} tools): {first_desc} [{tool_list_str}]")
+            lines.append(f"- {fam} ({len(tools)} tools): {first_desc}")
 
     return PromptSection(
         title="Available Tool Families",

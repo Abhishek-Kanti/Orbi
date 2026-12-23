@@ -5,11 +5,19 @@ from orbi.modules.mod14_windows.client import (
     CompanionUnavailableError,
     WindowsCompanionClient,
 )
+from orbi.modules.mod14_windows.filesystem import (
+    APPROVED_ROOT_NAMES,
+    GovernedFilesystemInspector,
+    default_approved_fs_roots,
+)
 from orbi.modules.mod14_windows.native_win32 import (
     NativeWindowInfo,
     NativeWindowsController,
+    enumerate_top_level_windows,
+    enumerate_visible_top_level_windows,
 )
 from orbi.modules.mod14_windows.security import (
+    COMMON_APP_REGISTRY,
     DEFAULT_ALLOWED_APPS,
     DEFAULT_SENSITIVE_TITLE_PATTERNS,
     HARD_DENIED_PROCESSES,
@@ -21,8 +29,11 @@ from orbi.modules.mod14_windows.security import (
     CompanionRequestAuthenticator,
     CompanionSecurityError,
     KillSwitchState,
+    RegisteredAppSpec,
+    normalize_app_key,
     parse_allowed_apps,
     parse_allowed_folders,
+    resolve_registered_app_path,
     sign_companion_request,
     validate_companion_secret,
     validate_loopback_base_url,
@@ -34,7 +45,9 @@ from orbi.modules.mod14_windows.server import (
     run_companion_server,
 )
 from orbi.modules.mod14_windows.tools import (
+    ALL_COMPANION_TOOL_IDS,
     ALL_DESKTOP_TOOL_IDS,
+    ALL_FS_TOOL_IDS,
     DESKTOP_ACTIVATE_WINDOW_ID,
     DESKTOP_CLICK_CONTROL_ID,
     DESKTOP_CLICK_VISUAL_TARGET_ID,
@@ -49,7 +62,11 @@ from orbi.modules.mod14_windows.tools import (
     DESKTOP_READ_CONTROL_ID,
     DESKTOP_SELECT_ITEM_ID,
     DESKTOP_SET_CONTROL_VALUE_ID,
+    FS_GET_FILE_METADATA_ID,
+    FS_GET_LATEST_FILE_ID,
+    FS_LIST_DIRECTORY_ID,
     default_desktop_resource_for_user,
+    default_fs_resource_for_user,
     register_windows_companion_tools,
 )
 from orbi.modules.mod14_windows.uia_engine import WindowsUIAEngine
@@ -70,8 +87,12 @@ from orbi.modules.mod14_windows.vision_engine import (
 )
 
 __all__ = [
+    "ALL_COMPANION_TOOL_IDS",
     "ALL_DESKTOP_TOOL_IDS",
+    "ALL_FS_TOOL_IDS",
+    "APPROVED_ROOT_NAMES",
     "AuthenticatedCaller",
+    "COMMON_APP_REGISTRY",
     "CompanionKillSwitchError",
     "CompanionOperationError",
     "CompanionPolicy",
@@ -98,7 +119,11 @@ __all__ = [
     "DESKTOP_SELECT_ITEM_ID",
     "DESKTOP_SET_CONTROL_VALUE_ID",
     "DisabledVisionBackend",
+    "FS_GET_FILE_METADATA_ID",
+    "FS_GET_LATEST_FILE_ID",
+    "FS_LIST_DIRECTORY_ID",
     "GeminiVisionBackend",
+    "GovernedFilesystemInspector",
     "HARD_DENIED_PROCESSES",
     "KillSwitchState",
     "LocalColorRegionVisionBackend",
@@ -107,6 +132,7 @@ __all__ = [
     "NativeWindowsController",
     "OllamaVisionBackend",
     "OpenAICompatibleVisionBackend",
+    "RegisteredAppSpec",
     "VisionPerceptionBackend",
     "VisionPerceptionResponse",
     "VisualBBox",
@@ -117,7 +143,13 @@ __all__ = [
     "WindowsVisionEngine",
     "build_vision_backend",
     "create_companion_app",
+    "default_approved_fs_roots",
     "default_desktop_resource_for_user",
+    "default_fs_resource_for_user",
+    "enumerate_top_level_windows",
+    "enumerate_visible_top_level_windows",
+    "normalize_app_key",
+    "resolve_registered_app_path",
     "parse_allowed_apps",
     "parse_allowed_folders",
     "register_windows_companion_tools",

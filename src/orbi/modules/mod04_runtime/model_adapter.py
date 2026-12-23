@@ -300,8 +300,8 @@ _SCHEMA_STRIP_KEYS: frozenset[str] = frozenset(
         "title",
     }
 )
-_MAX_PROVIDER_TOOL_DESC_CHARS = 160
-_MAX_PROVIDER_PROP_DESC_CHARS = 64
+_MAX_PROVIDER_TOOL_DESC_CHARS = 120
+_MAX_PROVIDER_PROP_DESC_CHARS = 48
 
 
 def _compact_desc(text: Any, *, max_chars: int) -> str:
@@ -347,10 +347,22 @@ def _build_normalized_tool_function_spec(spec: ToolSchemaSpec) -> dict[str, Any]
     if not isinstance(schema, dict):
         schema = {"type": "object", "properties": {}}
     schema.setdefault("type", "object")
-    props = dict(schema.get("properties") or {})
-    if spec.include_target_resource and "target_resource" not in props:
-        props["target_resource"] = {"type": "string"}
+    raw_props = dict(schema.get("properties") or {})
+    if spec.include_target_resource and "target_resource" not in raw_props:
+        raw_props["target_resource"] = {"type": "string"}
+    # Deterministic property ordering improves provider prefix-cache stability.
+    props = {k: raw_props[k] for k in sorted(raw_props.keys())}
     schema["properties"] = props
+    if "required" in schema:
+        raw_req = schema.get("required")
+        if isinstance(raw_req, list):
+            valid_req = list(dict.fromkeys(str(r) for r in raw_req if str(r) in props))
+            if valid_req:
+                schema["required"] = valid_req
+            else:
+                schema.pop("required", None)
+        else:
+            schema.pop("required", None)
     return {
         "name": to_provider_tool_name(spec.tool_id),
         "description": f"[{spec.sensitivity_tier}] {_compact_desc(spec.description, max_chars=_MAX_PROVIDER_TOOL_DESC_CHARS)}",
@@ -437,7 +449,7 @@ def _record_cohere_response_cached_tokens(resp: Any) -> None:
     """Capture Cohere V2 ``response.usage.cached_tokens`` when explicitly exposed by the API."""
     usage = getattr(resp, "usage", None)
     raw_cached = getattr(usage, "cached_tokens", None) if usage is not None else None
-    if isinstance(raw_cached, int) and not isinstance(raw_cached, bool) and raw_cached >= 0:
+    if isinstance(raw_cached, (int, float)) and not isinstance(raw_cached, bool) and raw_cached >= 0:
         _COHERE_USAGE_TLS.last_cached_tokens = int(raw_cached)
     else:
         _COHERE_USAGE_TLS.last_cached_tokens = None
@@ -521,6 +533,42 @@ def _build_cohere_v2_tools(authorized_tools: Sequence[ToolSchemaSpec]) -> list[A
             )
         )
     return cohere_tools
+
+
+def cohere_tools_support_strict_mode(authorized_tools: Sequence[ToolSchemaSpec]) -> bool:
+    """Return True iff every bound tool satisfies Cohere V2's ``strict_tools=True`` contract.
+
+    Empirically verified against Cohere V2 (``command-a-plus-05-2026``): Cohere rejects
+    ``strict_tools=True`` with HTTP 400 when any tool's ``object`` parameters schema has
+    zero ``required`` fields (such as optional-only listing/search tools).
+    """
+    if not authorized_tools:
+        return False
+    for spec in authorized_tools:
+        fn = _build_normalized_tool_function_spec(spec)
+        params = fn.get("parameters")
+        if not isinstance(params, Mapping):
+            return False
+        req = params.get("required")
+        if not isinstance(req, list) or len(req) == 0:
+            return False
+    return True
+
+
+def _is_cohere_hallucinated_tool_calls_error(exc: BaseException) -> bool:
+    """Return True when Cohere V2 rejects a response with HTTP 422 HALLUCINATED_ALL_TOOL_CALLS."""
+    for cur in _iter_exception_chain(exc):
+        status = getattr(cur, "status_code", None)
+        body = getattr(cur, "body", None)
+        if isinstance(body, Mapping) and str(body.get("error_type") or "").upper() == "HALLUCINATED_ALL_TOOL_CALLS":
+            return True
+        detail = f"{_format_provider_error_detail(cur)} {cur}".lower()
+        if (status is None or int(status) == 422) and (
+            "hallucinated_all_tool_calls" in detail
+            or "all generated tool calls were hallucinated" in detail
+        ):
+            return True
+    return False
 
 
 def _is_cohere_thinking_required_error(exc: BaseException) -> bool:
@@ -731,13 +779,15 @@ def _extract_token_usage_details(
             continue
         if cached_tokens is None:
             for key in ("cached_tokens", "cached_content_token_count", "cache_read_input_tokens"):
-                if container.get(key) is not None:
-                    cached_tokens = int(container[key])
+                val = container.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                    cached_tokens = int(val)
                     break
         if reasoning_tokens is None:
             for key in ("reasoning_tokens", "thoughts_token_count"):
-                if container.get(key) is not None:
-                    reasoning_tokens = int(container[key])
+                val = container.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                    reasoning_tokens = int(val)
                     break
 
     return cached_tokens, reasoning_tokens
@@ -1092,6 +1142,7 @@ class LangChainChatModelAdapter:
         task_id: Any,
         corr_id: Any,
         allow_cohere_thinking_fallback: bool = False,
+        allow_cohere_hallucinated_retry: bool = False,
     ) -> tuple[Any, int]:
         effective_max_retries = self._max_retries if self._retry_in_adapter else 0
         attempt = 0
@@ -1100,6 +1151,8 @@ class LangChainChatModelAdapter:
                 return runnable.invoke(lc_messages), attempt
             except Exception as exc:
                 if allow_cohere_thinking_fallback and _is_cohere_thinking_required_error(exc):
+                    raise
+                if allow_cohere_hallucinated_retry and _is_cohere_hallucinated_tool_calls_error(exc):
                     raise
                 duration_ms = (time.monotonic() - started) * 1000.0
                 (
@@ -1190,7 +1243,8 @@ class LangChainChatModelAdapter:
         cohere_extraction_disabled_attempted = False
         cohere_bind_kwargs: dict[str, Any] = {}
         raw_max_out = request.metadata.get("max_output_tokens")
-        if self._provider_name == "cohere" and _is_cohere_chat_model(self._chat_model):
+        is_cohere_model = self._provider_name == "cohere" and _is_cohere_chat_model(self._chat_model)
+        if is_cohere_model:
             if tool_decls:
                 cohere_bind_kwargs["tools"] = _build_cohere_v2_tools(request.authorized_tools)
             if request.model_profile == "memory_extraction":
@@ -1209,6 +1263,7 @@ class LangChainChatModelAdapter:
         elif tool_decls:
             runnable = self._chat_model.bind_tools(tool_decls)
 
+        allow_hallucinated_retry = bool(self._provider_name == "cohere" and tool_decls)
         _pop_cohere_response_cached_tokens()
         try:
             ai_message, retries_used = self._invoke_with_retries(
@@ -1218,6 +1273,7 @@ class LangChainChatModelAdapter:
                 task_id=task_id,
                 corr_id=corr_id,
                 allow_cohere_thinking_fallback=cohere_extraction_disabled_attempted,
+                allow_cohere_hallucinated_retry=allow_hallucinated_retry,
             )
         except Exception as exc:
             if cohere_extraction_disabled_attempted and _is_cohere_thinking_required_error(exc):
@@ -1252,6 +1308,60 @@ class LangChainChatModelAdapter:
                     task_id=task_id,
                     corr_id=corr_id,
                 )
+            elif allow_hallucinated_retry and _is_cohere_hallucinated_tool_calls_error(exc):
+                declared_provider_names = sorted(provider_to_canonical.keys())
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "model.cohere.hallucinated_tool_call_retry",
+                    (
+                        f"Cohere returned HTTP 422 HALLUCINATED_ALL_TOOL_CALLS; performing single "
+                        f"bounded corrective retry with {len(declared_provider_names)} declared tools"
+                    ),
+                    module="MOD-04",
+                    task_id=task_id,
+                    correlation_id=corr_id,
+                    metadata={
+                        "provider": self._provider_name,
+                        "model_name": self._model_name,
+                        "declared_tool_count": len(declared_provider_names),
+                    },
+                )
+                correction_msg = HumanMessage(
+                    content=(
+                        "[Protocol Correction] Your previous tool call used an undeclared tool name "
+                        "and was rejected. You MUST ONLY call tools from this exact declared list "
+                        f"(use exact double-underscore names): {', '.join(declared_provider_names)}. "
+                        "If you need a deferred tool family, call runtime__discover_tools first. "
+                        "If no declared tool applies, reply directly in plain text without calling a tool."
+                    )
+                )
+                retry_messages = [*lc_messages, correction_msg]
+                try:
+                    ai_message, retries_used = self._invoke_with_retries(
+                        runnable=runnable,
+                        lc_messages=retry_messages,
+                        started=started,
+                        task_id=task_id,
+                        corr_id=corr_id,
+                        allow_cohere_hallucinated_retry=True,
+                    )
+                    retries_used += 1
+                except Exception as retry_exc:
+                    if _is_cohere_hallucinated_tool_calls_error(retry_exc):
+                        raise ModelResponseError(
+                            (
+                                f"Provider {self._provider_name!r} model {self._model_name!r} "
+                                "repeatedly generated undeclared/hallucinated tool calls (HTTP 422)"
+                            ),
+                            provider=self._provider_name,
+                            model_name=self._model_name,
+                            error_code="MODEL_HALLUCINATED_TOOL_CALLS",
+                            api_status_code="422",
+                            ambiguous=True,
+                            retryable=False,
+                        ) from retry_exc
+                    raise
             else:
                 raise
 
@@ -1324,10 +1434,14 @@ class LangChainChatModelAdapter:
                         model_name=self._model_name,
                         ambiguous=True,
                     )
-                canonical_tool_id = provider_to_canonical.get(
-                    raw_name,
-                    raw_name.replace("__", ".") if "__" in raw_name else raw_name,
-                )
+                if raw_name in provider_to_canonical:
+                    canonical_tool_id = provider_to_canonical[raw_name]
+                elif raw_name in specs_by_canonical:
+                    canonical_tool_id = raw_name
+                else:
+                    # Preserve unknown tool names accurately without remapping to arbitrary tools
+                    # so MOD-08 rejects them fail-closed as UnknownOrDisabledToolError.
+                    canonical_tool_id = raw_name.replace("__", ".") if "__" in raw_name else raw_name
                 args = _parse_tool_call_args(
                     raw_tc.get("args"),
                     provider_name=self._provider_name,

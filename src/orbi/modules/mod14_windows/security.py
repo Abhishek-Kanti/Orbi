@@ -35,7 +35,6 @@ HARD_DENIED_PROCESSES: frozenset[str] = frozenset(
         "credentialuibroker.exe",
         "logonui.exe",
         "mstsc.exe",
-        "taskmgr.exe",
         "bash.exe",
         "wsl.exe",
         "1password.exe",
@@ -75,11 +74,136 @@ DEFAULT_SENSITIVE_TITLE_PATTERNS: tuple[str, ...] = (
     "banking",
 )
 
-# Safe default allowlisted Windows apps when the user has not customized the app allowlist.
-DEFAULT_ALLOWED_APPS: dict[str, str] = {
-    "notepad.exe": r"C:\Windows\System32\notepad.exe",
-    "calc.exe": r"C:\Windows\System32\calc.exe",
+@dataclass(frozen=True)
+class RegisteredAppSpec:
+    """Controlled Windows application registry entry with safe fixed candidate paths."""
+
+    canonical_exe: str
+    display_name: str
+    aliases: tuple[str, ...]
+    candidate_paths: tuple[str, ...]
+    runtime_process_names: tuple[str, ...] = ()
+    expected_window_classes: tuple[str, ...] = ()
+    sensitive_launch: bool = False
+    is_uwp_hosted: bool = False
+    use_shell_execute: bool = False
+
+    @property
+    def all_runtime_processes(self) -> frozenset[str]:
+        return frozenset({self.canonical_exe.lower(), *(p.lower() for p in self.runtime_process_names)})
+
+
+def _build_common_app_registry() -> dict[str, RegisteredAppSpec]:
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    vscode_paths: list[str] = []
+    if local_app_data:
+        vscode_paths.append(str(Path(local_app_data) / "Programs" / "Microsoft VS Code" / "Code.exe"))
+    vscode_paths.extend(
+        [
+            r"C:\Program Files\Microsoft VS Code\Code.exe",
+            r"C:\Program Files (x86)\Microsoft VS Code\Code.exe",
+        ]
+    )
+    entries = (
+        RegisteredAppSpec(
+            canonical_exe="notepad.exe",
+            display_name="Notepad",
+            aliases=("notepad", "notepad.exe", "windows notepad"),
+            candidate_paths=(r"C:\Windows\System32\notepad.exe",),
+            runtime_process_names=("notepad.exe",),
+        ),
+        RegisteredAppSpec(
+            canonical_exe="calc.exe",
+            display_name="Calculator",
+            aliases=("calc", "calc.exe", "calculator", "windows calculator", "calculatorapp.exe"),
+            candidate_paths=(r"C:\Windows\System32\calc.exe",),
+            runtime_process_names=("calc.exe", "calculatorapp.exe"),
+            expected_window_classes=("ApplicationFrameWindow",),
+            is_uwp_hosted=True,
+        ),
+        RegisteredAppSpec(
+            canonical_exe="explorer.exe",
+            display_name="File Explorer",
+            aliases=("explorer", "explorer.exe", "file explorer", "windows explorer"),
+            candidate_paths=(r"C:\Windows\explorer.exe",),
+            runtime_process_names=("explorer.exe",),
+            expected_window_classes=("CabinetWClass", "ExploreWClass"),
+        ),
+        RegisteredAppSpec(
+            canonical_exe="taskmgr.exe",
+            display_name="Task Manager",
+            aliases=("taskmgr", "taskmgr.exe", "task manager", "windows task manager"),
+            candidate_paths=(r"C:\Windows\System32\Taskmgr.exe",),
+            runtime_process_names=("taskmgr.exe",),
+            expected_window_classes=("TaskManagerWindow",),
+            sensitive_launch=True,
+            use_shell_execute=True,
+        ),
+        RegisteredAppSpec(
+            canonical_exe="msedge.exe",
+            display_name="Microsoft Edge",
+            aliases=("edge", "msedge", "msedge.exe", "microsoft edge"),
+            candidate_paths=(
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ),
+            runtime_process_names=("msedge.exe",),
+        ),
+        RegisteredAppSpec(
+            canonical_exe="code.exe",
+            display_name="Visual Studio Code",
+            aliases=("code", "code.exe", "vscode", "vs code", "visual studio code"),
+            candidate_paths=tuple(vscode_paths),
+            runtime_process_names=("code.exe",),
+        ),
+    )
+    return {entry.canonical_exe: entry for entry in entries}
+
+
+COMMON_APP_REGISTRY: dict[str, RegisteredAppSpec] = _build_common_app_registry()
+_COMMON_APP_ALIASES: dict[str, str] = {
+    alias.lower(): spec.canonical_exe
+    for spec in COMMON_APP_REGISTRY.values()
+    for alias in (spec.canonical_exe, spec.display_name, *spec.aliases)
 }
+
+
+def resolve_registered_app_path(exe_name: str) -> str | None:
+    """Resolve the first verified on-disk candidate executable path for a registered common app."""
+    spec = COMMON_APP_REGISTRY.get(exe_name.strip().lower())
+    if spec is None:
+        return None
+    for cand in spec.candidate_paths:
+        try:
+            p = Path(cand)
+            if p.is_absolute() and p.is_file():
+                return str(p.resolve())
+        except OSError:
+            continue
+    return spec.candidate_paths[0] if spec.candidate_paths else None
+
+
+def _build_default_allowed_apps() -> dict[str, str]:
+    defaults: dict[str, str] = {
+        "notepad.exe": r"C:\Windows\System32\notepad.exe",
+        "calc.exe": r"C:\Windows\System32\calc.exe",
+    }
+    for exe_name, spec in COMMON_APP_REGISTRY.items():
+        if exe_name in defaults:
+            continue
+        for cand in spec.candidate_paths:
+            try:
+                p = Path(cand)
+                if p.is_absolute() and p.is_file():
+                    defaults[exe_name] = str(p.resolve())
+                    break
+            except OSError:
+                continue
+    return defaults
+
+
+# Safe default allowlisted Windows apps resolved from the controlled common app registry.
+DEFAULT_ALLOWED_APPS: dict[str, str] = _build_default_allowed_apps()
 
 HEADER_TIMESTAMP = "X-Orbi-Companion-Timestamp"
 HEADER_NONCE = "X-Orbi-Companion-Nonce"
@@ -404,6 +528,22 @@ class KillSwitchState:
             }
 
 
+def normalize_app_key(raw_name: str) -> str:
+    """Resolve a user-friendly alias or basename into a canonical lowercase ``*.exe`` key."""
+    cleaned = str(raw_name or "").strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if lowered in _COMMON_APP_ALIASES:
+        return _COMMON_APP_ALIASES[lowered]
+    base = Path(cleaned).name.strip().lower()
+    if base in _COMMON_APP_ALIASES:
+        return _COMMON_APP_ALIASES[base]
+    if base and not base.endswith(".exe"):
+        base = f"{base}.exe"
+    return _COMMON_APP_ALIASES.get(base, base)
+
+
 def parse_allowed_apps(raw: str | Mapping[str, str] | Iterable[str] | None) -> dict[str, str]:
     """Parse allowlisted apps into ``{normalized_exe_name: resolved_or_alias_path}``."""
     if raw is None:
@@ -421,16 +561,14 @@ def parse_allowed_apps(raw: str | Mapping[str, str] | Iterable[str] | None) -> d
                 k, v = part.split("=", 1)
                 items.append((k.strip(), v.strip()))
             else:
-                items.append((Path(part).name, part))
+                items.append((part, part))
     else:
-        items = [(Path(str(x).strip()).name, str(x).strip()) for x in raw if str(x).strip()]
+        items = [(str(x).strip(), str(x).strip()) for x in raw if str(x).strip()]
 
     for name_raw, path_raw in items:
-        exe_name = Path(name_raw).name.strip().lower()
+        exe_name = normalize_app_key(name_raw)
         if not exe_name:
             continue
-        if not exe_name.endswith(".exe"):
-            exe_name = f"{exe_name}.exe"
         if exe_name in HARD_DENIED_PROCESSES:
             raise CompanionSecurityError(
                 f"Process {exe_name!r} is hard-denied and cannot be allowlisted",
@@ -438,9 +576,10 @@ def parse_allowed_apps(raw: str | Mapping[str, str] | Iterable[str] | None) -> d
                 status_code=403,
             )
         target_path = path_raw.strip()
-        if not target_path or target_path.lower() == exe_name:
-            # Resolve known system default if only basename was provided.
-            target_path = DEFAULT_ALLOWED_APPS.get(exe_name, exe_name)
+        if not target_path or not Path(target_path).is_absolute():
+            # Resolve known system/common registry path when only alias or basename was provided.
+            resolved_common = DEFAULT_ALLOWED_APPS.get(exe_name) or resolve_registered_app_path(exe_name)
+            target_path = resolved_common or exe_name
         result[exe_name] = target_path
     return result
 
@@ -541,25 +680,50 @@ class CompanionPolicy:
                 return True, f"Window title matches sensitive denylist pattern {pat!r}"
         return False, None
 
+    def _matching_allowed_key(self, process_name: str) -> str | None:
+        """Map a live runtime process name (including UWP equivalents) to its allowlist key."""
+        proc = Path(process_name or "").name.strip().lower()
+        if not proc or proc in HARD_DENIED_PROCESSES:
+            return None
+        if proc in self._allowed_apps:
+            return proc
+        for allowed_key in self._allowed_apps:
+            spec = COMMON_APP_REGISTRY.get(allowed_key)
+            if spec is not None and proc in spec.all_runtime_processes:
+                return allowed_key
+        return None
+
+    def get_app_spec(self, exe_key: str) -> RegisteredAppSpec | None:
+        return COMMON_APP_REGISTRY.get(normalize_app_key(exe_key))
+
     def is_process_allowed(self, *, process_name: str, executable_path: str | None = None) -> bool:
         """Return True iff the process is explicitly allowlisted and NOT hard-denied."""
         proc = Path(process_name or "").name.strip().lower()
         if not proc or proc in HARD_DENIED_PROCESSES:
             return False
-        if proc not in self._allowed_apps:
+        matched_key = self._matching_allowed_key(proc)
+        if matched_key is None:
             return False
-        configured = self._allowed_apps[proc]
+        configured = self._allowed_apps[matched_key]
         if executable_path:
             try:
                 actual = Path(executable_path).resolve()
                 expected = Path(configured).resolve() if Path(configured).is_absolute() else None
                 if expected is not None and os.path.normcase(str(actual)) == os.path.normcase(str(expected)):
                     return True
-                # Allow modern Windows Store / SystemApps packaged versions of allowlisted OS apps
-                # (e.g., Windows 11 Notepad.exe under C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_...)
-                # or executables inside allowlisted folders.
+                # Allow modern Windows Store / SystemApps packaged versions of registered OS apps
+                # (e.g., Windows 11 Notepad.exe / CalculatorApp.exe under WindowsApps) or trusted
+                # candidate paths from COMMON_APP_REGISTRY.
                 actual_norm = os.path.normcase(str(actual))
-                if proc in DEFAULT_ALLOWED_APPS and (
+                spec = COMMON_APP_REGISTRY.get(matched_key)
+                if spec is not None:
+                    for cand in spec.candidate_paths:
+                        try:
+                            if os.path.normcase(str(Path(cand).resolve())) == actual_norm:
+                                return True
+                        except Exception:
+                            continue
+                if matched_key in COMMON_APP_REGISTRY and (
                     actual_norm.startswith(os.path.normcase(r"C:\Windows") + os.sep)
                     or actual_norm.startswith(os.path.normcase(r"C:\Program Files\WindowsApps") + os.sep)
                 ):
@@ -604,15 +768,19 @@ class CompanionPolicy:
     ) -> tuple[str, list[str], Path | None]:
         """Validate and resolve a safe ``subprocess.Popen(..., shell=False)`` argv for an allowlisted app."""
         cleaned = str(app_name or "").strip()
-        if not cleaned or any(ch in cleaned for ch in ("\x00", "\r", "\n", "|", "&", ";", "`")):
+        if (
+            not cleaned
+            or any(ch in cleaned for ch in ("\x00", "\r", "\n", "|", "&", ";", "`", "$", "<", ">"))
+            or "\\" in cleaned
+            or "/" in cleaned
+            or ":" in cleaned
+        ):
             raise CompanionSecurityError(
-                "Invalid application name",
+                "Invalid application name; supply an allowlisted application name (not an arbitrary path)",
                 error_code="DESKTOP_APP_NOT_ALLOWED",
                 status_code=403,
             )
-        exe_key = Path(cleaned).name.lower()
-        if not exe_key.endswith(".exe"):
-            exe_key = f"{exe_key}.exe"
+        exe_key = normalize_app_key(cleaned)
         if exe_key in HARD_DENIED_PROCESSES:
             raise CompanionSecurityError(
                 f"Application {exe_key!r} is hard-denied",
@@ -621,7 +789,8 @@ class CompanionPolicy:
             )
         if exe_key not in self._allowed_apps:
             raise CompanionSecurityError(
-                f"Application {app_name!r} is not in the companion application allowlist",
+                f"Application {app_name!r} is not in the companion application allowlist "
+                f"(allowed: {', '.join(self.allowed_app_names)})",
                 error_code="DESKTOP_APP_NOT_ALLOWED",
                 status_code=403,
             )
@@ -642,8 +811,8 @@ class CompanionPolicy:
                 status_code=404,
             )
 
-        # Non-default apps must reside inside an allowlisted folder unless explicitly trusted by config.
-        if exe_key not in DEFAULT_ALLOWED_APPS and self._allowed_folders:
+        # Non-registered apps must reside inside an allowlisted folder unless explicitly trusted by config.
+        if exe_key not in COMMON_APP_REGISTRY and self._allowed_folders:
             if not self.is_path_in_allowed_folders(resolved_exe) and not self._allow_python_test_harness_scripts:
                 raise CompanionSecurityError(
                     f"Executable {str(resolved_exe)!r} is outside configured allowed folders",

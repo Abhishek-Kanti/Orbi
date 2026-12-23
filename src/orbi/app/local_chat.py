@@ -24,7 +24,12 @@ from orbi.modules.mod03_tasks import (
 )
 from orbi.modules.mod09_authz import AuthorizationService
 from orbi.modules.mod13_browser import ALL_BROWSER_TOOL_IDS, default_browser_resource_for_user
-from orbi.modules.mod14_windows import ALL_DESKTOP_TOOL_IDS, default_desktop_resource_for_user
+from orbi.modules.mod14_windows import (
+    ALL_DESKTOP_TOOL_IDS,
+    ALL_FS_TOOL_IDS,
+    default_desktop_resource_for_user,
+    default_fs_resource_for_user,
+)
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
 from orbi.modules.mod18_delivery import DeliveryReceipt, DeliveryService
 from orbi.tools import (
@@ -290,8 +295,11 @@ class LocalChatService:
                     self._owner.desktop_resource_id
                     or default_desktop_resource_for_user(self._owner.owner_user_id)
                 )
+                fs_res = default_fs_resource_for_user(self._owner.owner_user_id)
                 for d_tid in ALL_DESKTOP_TOOL_IDS:
                     tool_target_resources[d_tid] = desktop_res
+                for f_tid in ALL_FS_TOOL_IDS:
+                    tool_target_resources[f_tid] = fs_res
 
             with self._pools.app_connection() as conn:
                 resolved_conversation_id: UUID | None = None
