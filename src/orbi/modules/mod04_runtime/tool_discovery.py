@@ -35,7 +35,7 @@ _KNOWN_FAMILY_DESCRIPTIONS: dict[str, str] = {
     "notes": "Personal notes and scratchpad lists",
     "memory": "MOD-10 long-term personal memory search and curation",
     "desktop": "Windows desktop Native/UIA/Vision automation and window management via Windows Companion",
-    "fs": "Governed read-only local filesystem metadata inspection (Downloads, Documents, Desktop)",
+    "fs": "Governed local filesystem inspection, search, text reading, safe copy/move/rename, and Recycle Bin delete/restore (Downloads, Documents, Desktop)",
     "process": "Governed Windows process inspection, CPU/memory metrics, waiting, and safe termination",
     "screen": "Governed desktop, window, and region screenshot capture with owner-scoped artifact refs",
     "browser": "Playwright web browser navigation, extraction, screenshots, and form actions",
@@ -52,8 +52,12 @@ _GOAL_PREACTIVATE_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "fs": re.compile(
-        r"\b(downloads?|documents?|desktop\s+folder|most\s+recent\s+file|latest\s+file|"
-        r"newest\s+file|recent\s+files?|files?\s+in|list\s+files|folder|directory|file\s+metadata)\b",
+        r"\b(downloads?|documents?|desktop\s+folder|most\s+recent(?:ly)?\s+(?:modified\s+)?file|"
+        r"latest\s+file|newest\s+file|recent\s+files?|files?\s+in|list\s+files|folder|directory|"
+        r"file\s+metadata|search\s+(?:for\s+)?files?|find\s+files?|read\s+(?:the\s+)?file|"
+        r"copy\s+(?:the\s+)?(?:file|folder|directory)|move\s+(?:the\s+)?(?:file|folder|directory)|"
+        r"rename\s+(?:the\s+)?(?:file|folder|directory)|delete\s+(?:the\s+)?(?:file|folder|directory)|"
+        r"recycle\s*bin|restore\s+(?:the\s+)?(?:file|folder|directory))\b",
         re.IGNORECASE,
     ),
     "process": re.compile(

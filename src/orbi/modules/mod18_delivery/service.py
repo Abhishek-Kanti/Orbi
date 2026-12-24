@@ -288,18 +288,35 @@ class DeliveryService:
             or ""
         ).strip()
         if not prompt_text and interaction.interaction_type == InteractionType.APPROVAL:
-            tool_id = str(payload.get("tool_id") or "").strip()
-            tool_version = str(payload.get("tool_version") or "").strip()
-            tier = str(payload.get("sensitivity_tier") or "").strip()
-            target = str(payload.get("target_resource") or "").strip()
-            if tool_id:
-                label = f"{tool_id}@{tool_version}" if tool_version else tool_id
-                detail_parts = [f"Approve executing `{label}`"]
-                if tier:
-                    detail_parts.append(f"({tier})")
-                if target:
-                    detail_parts.append(f"on `{target}`")
-                prompt_text = " ".join(detail_parts) + "?"
+            raw_preview = payload.get("action_preview")
+            if isinstance(raw_preview, Mapping):
+                op_label = str(raw_preview.get("operation_label") or raw_preview.get("operation") or "Action")
+                lines = [f"Operation: **{op_label}**"]
+                if raw_preview.get("name"):
+                    lines.append(f"Name: `{raw_preview['name']}`")
+                if raw_preview.get("source_display_path"):
+                    lines.append(f"Path: `{raw_preview['source_display_path']}`")
+                if raw_preview.get("target_display_path"):
+                    lines.append(f"Destination: `{raw_preview['target_display_path']}`")
+                if raw_preview.get("size_human"):
+                    lines.append(f"Size: {raw_preview['size_human']}")
+                raw_warns = raw_preview.get("warnings")
+                if isinstance(raw_warns, list) and raw_warns:
+                    lines.append("Warnings: " + " ".join(str(w) for w in raw_warns[:4]))
+                prompt_text = "\n".join(lines)
+            else:
+                tool_id = str(payload.get("tool_id") or "").strip()
+                tool_version = str(payload.get("tool_version") or "").strip()
+                tier = str(payload.get("sensitivity_tier") or "").strip()
+                target = str(payload.get("target_resource") or "").strip()
+                if tool_id:
+                    label = f"{tool_id}@{tool_version}" if tool_version else tool_id
+                    detail_parts = [f"Approve executing `{label}`"]
+                    if tier:
+                        detail_parts.append(f"({tier})")
+                    if target:
+                        detail_parts.append(f"on `{target}`")
+                    prompt_text = " ".join(detail_parts) + "?"
         if not title and interaction.interaction_type == InteractionType.APPROVAL:
             title = "Approval Required"
         sections: list[str] = []

@@ -81,7 +81,23 @@ class _FsListDirectoryReq(BaseModel):
     entry_type: str = Field(default="all", min_length=1, max_length=32)
     extension: str | None = Field(default=None, max_length=32)
     name_contains: str | None = Field(default=None, max_length=160)
+    offset: int = Field(default=0, ge=0, le=10000)
     limit: int = Field(default=25, ge=1, le=100)
+
+
+class _FsSearchReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    root: str = Field(default="downloads", min_length=1, max_length=64)
+    relative_path: str | None = Field(default=None, max_length=512)
+    name_contains: str | None = Field(default=None, max_length=160)
+    exact_name: str | None = Field(default=None, max_length=255)
+    extension: str | None = Field(default=None, max_length=32)
+    entry_type: str = Field(default="all", min_length=1, max_length=32)
+    modified_after: str | None = Field(default=None, max_length=64)
+    modified_before: str | None = Field(default=None, max_length=64)
+    max_depth: int = Field(default=4, ge=0, le=8)
+    limit: int = Field(default=50, ge=1, le=100)
+    timeout_seconds: float = Field(default=5.0, ge=0.2, le=10.0)
 
 
 class _FsGetMetadataReq(BaseModel):
@@ -97,6 +113,76 @@ class _FsGetLatestFileReq(BaseModel):
     extension: str | None = Field(default=None, max_length=32)
     include_directories: bool = Field(default=False)
     limit: int = Field(default=1, ge=1, le=20)
+
+
+class _FsReadFileReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    root: str = Field(..., min_length=1, max_length=64)
+    relative_path: str = Field(..., min_length=1, max_length=512)
+    max_bytes: int = Field(default=16384, ge=256, le=32768)
+    max_chars: int = Field(default=24000, ge=256, le=24000)
+
+
+class _FsReadFileRangeReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    root: str = Field(..., min_length=1, max_length=64)
+    relative_path: str = Field(..., min_length=1, max_length=512)
+    offset_bytes: int | None = Field(default=None, ge=0)
+    max_bytes: int = Field(default=16384, ge=256, le=65536)
+    start_line: int | None = Field(default=None, ge=1)
+    max_lines: int = Field(default=120, ge=1, le=400)
+    expected_target_fingerprint: str | None = Field(default=None, min_length=16, max_length=128)
+    expected_content_sha256: str | None = Field(default=None, min_length=16, max_length=128)
+
+
+class _FsPreviewReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    operation: str = Field(..., min_length=1, max_length=64)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class _FsCopyMoveReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_root: str = Field(..., min_length=1, max_length=64)
+    source_relative_path: str = Field(..., min_length=1, max_length=512)
+    destination_root: str | None = Field(default=None, min_length=1, max_length=64)
+    destination_relative_path: str = Field(..., min_length=1, max_length=512)
+    overwrite: bool = Field(default=False)
+    expected_target_fingerprint: str | None = Field(default=None, min_length=16, max_length=128)
+    expected_destination_fingerprint: str | None = Field(default=None, min_length=16, max_length=128)
+
+
+class _FsRenameReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    root: str = Field(..., min_length=1, max_length=64)
+    relative_path: str = Field(..., min_length=1, max_length=512)
+    new_name: str = Field(..., min_length=1, max_length=255)
+    overwrite: bool = Field(default=False)
+    expected_target_fingerprint: str | None = Field(default=None, min_length=16, max_length=128)
+    expected_destination_fingerprint: str | None = Field(default=None, min_length=16, max_length=128)
+
+
+class _FsDeleteFileReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    root: str = Field(..., min_length=1, max_length=64)
+    relative_path: str = Field(..., min_length=1, max_length=512)
+    expected_target_fingerprint: str = Field(..., min_length=16, max_length=128)
+
+
+class _FsDeleteDirectoryReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    root: str = Field(..., min_length=1, max_length=64)
+    relative_path: str = Field(..., min_length=1, max_length=512)
+    recursive: bool = Field(default=False)
+    expected_target_fingerprint: str = Field(..., min_length=16, max_length=128)
+
+
+class _FsRestoreReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    recycle_record_id: str | None = Field(default=None, min_length=1, max_length=64)
+    root: str | None = Field(default=None, min_length=1, max_length=64)
+    relative_path: str | None = Field(default=None, min_length=1, max_length=512)
+    expected_target_fingerprint: str | None = Field(default=None, min_length=16, max_length=128)
 
 
 class _WindowHandleReq(BaseModel):
@@ -478,6 +564,14 @@ def create_companion_app(service: WindowsCompanionService) -> FastAPI:
             audit_meta["sha256"] = art.get("sha256")
         if "pid" in result:
             audit_meta["pid"] = result["pid"]
+        if "operation" in result:
+            audit_meta["operation"] = result["operation"]
+        if "recycle_record_id" in result:
+            audit_meta["recycle_record_id"] = result["recycle_record_id"]
+        if isinstance(result.get("file_ref"), dict):
+            audit_meta["root"] = result["file_ref"].get("root")
+            audit_meta["relative_path"] = result["file_ref"].get("relative_path")
+            audit_meta["returned_bytes"] = result.get("returned_bytes")
         log_event(
             _LOGGER,
             logging.INFO,
@@ -805,7 +899,29 @@ def create_companion_app(service: WindowsCompanionService) -> FastAPI:
                 entry_type=p.entry_type,
                 extension=p.extension,
                 name_contains=p.name_contains,
+                offset=p.offset,
                 limit=p.limit,
+            ),
+        )
+
+    @app.post("/v1/fs/search")
+    async def fs_search(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_search",
+            _FsSearchReq,
+            lambda _c, p: service.fs.search(
+                root=p.root,
+                relative_path=p.relative_path,
+                name_contains=p.name_contains,
+                exact_name=p.exact_name,
+                extension=p.extension,
+                entry_type=p.entry_type,
+                modified_after=p.modified_after,
+                modified_before=p.modified_before,
+                max_depth=p.max_depth,
+                limit=p.limit,
+                timeout_seconds=p.timeout_seconds,
             ),
         )
 
@@ -833,6 +949,149 @@ def create_companion_app(service: WindowsCompanionService) -> FastAPI:
                 extension=p.extension,
                 include_directories=p.include_directories,
                 limit=p.limit,
+            ),
+        )
+
+    @app.post("/v1/fs/read")
+    async def fs_read_file(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_read_file",
+            _FsReadFileReq,
+            lambda _c, p: service.fs.read_file(
+                root=p.root,
+                relative_path=p.relative_path,
+                max_bytes=p.max_bytes,
+                max_chars=p.max_chars,
+            ),
+        )
+
+    @app.post("/v1/fs/read-range")
+    async def fs_read_file_range(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_read_file_range",
+            _FsReadFileRangeReq,
+            lambda _c, p: service.fs.read_file_range(
+                root=p.root,
+                relative_path=p.relative_path,
+                offset_bytes=p.offset_bytes,
+                max_bytes=p.max_bytes,
+                start_line=p.start_line,
+                max_lines=p.max_lines,
+                expected_target_fingerprint=p.expected_target_fingerprint,
+                expected_content_sha256=p.expected_content_sha256,
+            ),
+        )
+
+    @app.post("/v1/fs/preview")
+    async def fs_preview_operation(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_preview_operation",
+            _FsPreviewReq,
+            lambda c, p: service.fs.preview_operation(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                operation=p.operation,
+                arguments=p.arguments,
+            ),
+        )
+
+    @app.post("/v1/fs/copy")
+    async def fs_copy(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_copy",
+            _FsCopyMoveReq,
+            lambda _c, p: service.fs.copy_entry(
+                source_root=p.source_root,
+                source_relative_path=p.source_relative_path,
+                destination_root=p.destination_root,
+                destination_relative_path=p.destination_relative_path,
+                overwrite=p.overwrite,
+                expected_target_fingerprint=p.expected_target_fingerprint,
+                expected_destination_fingerprint=p.expected_destination_fingerprint,
+            ),
+        )
+
+    @app.post("/v1/fs/move")
+    async def fs_move(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_move",
+            _FsCopyMoveReq,
+            lambda _c, p: service.fs.move_entry(
+                source_root=p.source_root,
+                source_relative_path=p.source_relative_path,
+                destination_root=p.destination_root,
+                destination_relative_path=p.destination_relative_path,
+                overwrite=p.overwrite,
+                expected_target_fingerprint=p.expected_target_fingerprint,
+                expected_destination_fingerprint=p.expected_destination_fingerprint,
+            ),
+        )
+
+    @app.post("/v1/fs/rename")
+    async def fs_rename(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_rename",
+            _FsRenameReq,
+            lambda _c, p: service.fs.rename_entry(
+                root=p.root,
+                relative_path=p.relative_path,
+                new_name=p.new_name,
+                overwrite=p.overwrite,
+                expected_target_fingerprint=p.expected_target_fingerprint,
+                expected_destination_fingerprint=p.expected_destination_fingerprint,
+            ),
+        )
+
+    @app.post("/v1/fs/delete-file")
+    async def fs_delete_file(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_delete_file",
+            _FsDeleteFileReq,
+            lambda c, p: service.fs.delete_file(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                root=p.root,
+                relative_path=p.relative_path,
+                expected_target_fingerprint=p.expected_target_fingerprint,
+            ),
+        )
+
+    @app.post("/v1/fs/delete-directory")
+    async def fs_delete_directory(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_delete_directory",
+            _FsDeleteDirectoryReq,
+            lambda c, p: service.fs.delete_directory(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                root=p.root,
+                relative_path=p.relative_path,
+                recursive=p.recursive,
+                expected_target_fingerprint=p.expected_target_fingerprint,
+            ),
+        )
+
+    @app.post("/v1/fs/restore")
+    async def fs_restore_from_recycle_bin(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "fs_restore_from_recycle_bin",
+            _FsRestoreReq,
+            lambda c, p: service.fs.restore_from_recycle_bin(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                recycle_record_id=p.recycle_record_id,
+                root=p.root,
+                relative_path=p.relative_path,
+                expected_target_fingerprint=p.expected_target_fingerprint,
             ),
         )
 
@@ -1061,6 +1320,7 @@ def run_companion_server(
     vision_min_confidence: float = DEFAULT_VISION_MIN_CONFIDENCE,
     vision_snapshot_ttl_seconds: float = DEFAULT_VISION_SNAPSHOT_TTL_SECONDS,
     vision_retention_dir: str | None = None,
+    fs_approved_roots: dict[str, Path | str] | None = None,
 ) -> None:
     """Validate localhost bind and launch the standalone uvicorn companion server."""
     import uvicorn
@@ -1087,6 +1347,7 @@ def run_companion_server(
         vision_min_confidence=vision_min_confidence,
         vision_snapshot_ttl_seconds=vision_snapshot_ttl_seconds,
         vision_retention_dir=vision_retention_dir,
+        fs_approved_roots=fs_approved_roots,
     )
     app = create_companion_app(service)
     log_event(
@@ -1218,7 +1479,23 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    parser.add_argument(
+        "--fs-roots-override",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args(argv)
+
+    fs_roots_map: dict[str, Path | str] | None = None
+    if args.fs_roots_override:
+        parsed_roots: dict[str, Path | str] = {}
+        for item in str(args.fs_roots_override).split(";"):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k.strip() and v.strip():
+                    parsed_roots[k.strip().lower()] = v.strip()
+        if parsed_roots:
+            fs_roots_map = parsed_roots
 
     vision_api_key = env.get("ORBI_WINDOWS_VISION_API_KEY", "").strip() or None
     secrets_to_mask = tuple(s for s in (args.secret, vision_api_key) if s)
@@ -1245,6 +1522,7 @@ def main(argv: list[str] | None = None) -> int:
             vision_min_confidence=args.vision_min_confidence,
             vision_snapshot_ttl_seconds=args.vision_snapshot_ttl,
             vision_retention_dir=args.vision_retention_dir,
+            fs_approved_roots=fs_roots_map,
         )
     except CompanionSecurityError as exc:
         print(f"ERROR [{exc.error_code}]: {exc}", file=sys.stderr)

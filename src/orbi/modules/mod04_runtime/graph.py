@@ -1743,18 +1743,124 @@ def build_agent_state_graph(
             )
 
         canonical_target = format_ref("resource", target_res)
-        sanitized_args = redact_audit_details(arguments)
+        action_preview: dict[str, Any] | None = None
+        bound_arguments: dict[str, Any] = dict(arguments)
+
+        # On LangGraph interrupt resume, reuse the exact preview & bound_arguments already persisted
+        # in PostgreSQL so a target mutation between preview and approval is caught at execution time
+        # instead of silently re-fingerprinting the mutated target.
+        existing_inter = task_manager.get_interaction_by_logical_key(
+            task_id=task_id,
+            logical_interaction_key=logical_key,
+        )
+        if existing_inter is not None and isinstance(existing_inter.prompt_payload, Mapping):
+            persisted_preview = existing_inter.prompt_payload.get("action_preview")
+            persisted_bound = existing_inter.prompt_payload.get("bound_arguments")
+            if isinstance(persisted_preview, Mapping):
+                action_preview = dict(persisted_preview)
+            if isinstance(persisted_bound, Mapping):
+                bound_arguments = dict(persisted_bound)
+        elif gateway.has_preview_provider(tool_def.tool_id):
+            preview_intent = ToolCallIntent(
+                tenant_id=UUID(state["tenant_id"]),
+                actor_user_id=owner_user_id,
+                agent_id=state["agent_id"],
+                instance_id=state["instance_id"],
+                task_id=task_id,
+                execution_id=UUID(state["execution_id"]),
+                logical_step_id=logical_step_id,
+                tool_id=tool_def.tool_id,
+                arguments=arguments,
+                target_resource=target_res,
+                worker_id=worker_id,
+                claim_epoch=claim_epoch,
+                correlation_id=corr_id,
+            )
+            try:
+                preview_res = gateway.prepare_approval_preview(preview_intent)
+            except (
+                AuthorizationDeniedError,
+                AuthorizationUnavailableError,
+                InvalidToolArgumentsError,
+                UnknownOrDisabledToolError,
+                TerminalToolError,
+                SafeRetryableToolError,
+            ) as exc:
+                messages_out = list(state.get("messages") or [])
+                messages_out.append(
+                    ModelMessage(
+                        role=ModelRole.TOOL,
+                        content=json.dumps(
+                            {
+                                "error": getattr(exc, "error_code", type(exc).__name__),
+                                "tool_id": tool_def.tool_id,
+                                "detail": str(exc),
+                                "preview_failed": True,
+                            }
+                        ),
+                        tool_call_id=str(pending["call_id"]),
+                        tool_name=tool_def.tool_id,
+                        provenance="internal_trusted",
+                    ).to_dict()
+                )
+                return _drain_next_queued_tool_or_reason(
+                    state,
+                    cfg,
+                    messages_out=messages_out,
+                    steps_executed=list(state.get("steps_executed") or []),
+                )
+            if isinstance(preview_res, Mapping):
+                if isinstance(preview_res.get("preview"), Mapping):
+                    action_preview = dict(preview_res["preview"])
+                if isinstance(preview_res.get("bound_arguments"), Mapping):
+                    bound_arguments = dict(preview_res["bound_arguments"])
+
+        sanitized_args = redact_audit_details(bound_arguments)
         args_preview = json.dumps(sanitized_args, sort_keys=True, default=str)
         if len(args_preview) > 500:
             args_preview = args_preview[:497] + "..."
-        prompt_summary = (
-            f"Approve executing `{tool_def.tool_id}@{tool_def.tool_version}` "
-            f"({tool_def.sensitivity_tier.value}) on `{canonical_target}`?\n"
-            f"Arguments: `{args_preview}`"
-        )
-        prompt_payload = {
+        if action_preview is not None:
+            op_label = str(action_preview.get("operation_label") or tool_def.display_name or tool_def.tool_id)
+            src_disp = str(action_preview.get("source_display_path") or "")
+            dst_disp = str(action_preview.get("target_display_path") or "")
+            summary_lines = [f"Please confirm **{op_label}**:"]
+            if action_preview.get("name"):
+                summary_lines.append(f"- **Name:** `{action_preview['name']}`")
+            if src_disp:
+                summary_lines.append(f"- **Path:** `{src_disp}`")
+            if dst_disp:
+                summary_lines.append(f"- **Destination:** `{dst_disp}`")
+            if action_preview.get("entry_type"):
+                summary_lines.append(f"- **Type:** {action_preview['entry_type']}")
+            if action_preview.get("size_human"):
+                size_detail = f"{action_preview['size_human']} ({int(action_preview.get('size_bytes') or 0):,} bytes)"
+                if action_preview.get("entry_type") == "directory":
+                    item_cnt = int(action_preview.get("estimated_item_count") or 0)
+                    trunc_note = "+" if action_preview.get("scan_truncated") else ""
+                    size_detail = f"{item_cnt}{trunc_note} item(s), {size_detail}"
+                summary_lines.append(f"- **Size:** {size_detail}")
+            if action_preview.get("modified_at"):
+                summary_lines.append(f"- **Modified:** `{action_preview['modified_at']}`")
+            raw_warnings = action_preview.get("warnings")
+            if isinstance(raw_warnings, list) and raw_warnings:
+                summary_lines.append("- **Warnings:** " + " ".join(str(w) for w in raw_warnings[:4]))
+            prompt_summary = "\n".join(summary_lines)
+            approve_label = "Confirm"
+            reject_label = "Cancel"
+            title_text = f"Confirm Action: {op_label}"
+        else:
+            prompt_summary = (
+                f"Approve executing `{tool_def.tool_id}@{tool_def.tool_version}` "
+                f"({tool_def.sensitivity_tier.value}) on `{canonical_target}`?\n"
+                f"Arguments: `{args_preview}`"
+            )
+            approve_label = "Approve"
+            reject_label = "Reject"
+            title_text = f"Approval Required: {tool_def.display_name or tool_def.tool_id}"
+
+        prompt_payload: dict[str, Any] = {
             "presentation_kind": PresentationKind.APPROVAL.value,
-            "title": f"Approval Required: {tool_def.display_name or tool_def.tool_id}",
+            "title": title_text,
             "prompt": prompt_summary,
             "tool_id": tool_def.tool_id,
             "tool_version": tool_def.tool_version,
@@ -1765,18 +1871,21 @@ def build_agent_state_graph(
             "options": [
                 {
                     "option_id": "approve",
-                    "label": "Approve",
+                    "label": approve_label,
                     "decision": "APPROVE",
                     "style": "primary",
                 },
                 {
                     "option_id": "reject",
-                    "label": "Reject",
+                    "label": reject_label,
                     "decision": "REJECT",
                     "style": "danger",
                 },
             ],
         }
+        if action_preview is not None:
+            prompt_payload["action_preview"] = action_preview
+            prompt_payload["bound_arguments"] = bound_arguments
         _check_lease_alive(cfg)
         prep = task_manager.prepare_suspension(
             task_id=task_id,
@@ -1791,7 +1900,7 @@ def build_agent_state_graph(
                 tool_id=tool_def.tool_id,
                 tool_version=tool_def.tool_version,
                 target_resource=format_ref("resource", target_res),
-                arguments=arguments,
+                arguments=bound_arguments,
                 automation_generation=cfg.get("automation_generation"),
             ),
             correlation_id=corr_id,
@@ -1816,7 +1925,10 @@ def build_agent_state_graph(
                 if prep.approval is not None
                 else str(cfg.get("approved_approval_id") or "")
             )
+            updated_pending = dict(pending)
+            updated_pending["arguments"] = bound_arguments
             return {
+                "pending_tool_call": updated_pending,
                 "pending_approval_id": resolved_approval_id or None,
                 "next_route": "execute_tool",
                 "steps_executed": steps_executed,

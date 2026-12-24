@@ -172,6 +172,7 @@ class ToolExecutionGateway:
         self._tool_output_max_bytes = max(16384, int(tool_output_max_bytes))
         self._adapters: dict[str, ToolAdapter] = {}
         self._reconciliation_probes: dict[str, ReconciliationProbe] = {}
+        self._preview_providers: dict[str, ToolAdapter] = {}
 
     def register_adapter(self, tool_id: str, adapter: ToolAdapter) -> None:
         """Bind a concrete execution adapter for a registered ``tool_id``."""
@@ -179,6 +180,113 @@ class ToolExecutionGateway:
         if not cleaned:
             raise ValueError("tool_id must not be empty")
         self._adapters[cleaned] = adapter
+
+    def register_preview_provider(self, tool_id: str, provider: ToolAdapter) -> None:
+        """Bind a read-only preview provider used before ADR-004 approval prompts."""
+        cleaned = tool_id.strip()
+        if not cleaned:
+            raise ValueError("tool_id must not be empty")
+        self._preview_providers[cleaned] = provider
+
+    def has_preview_provider(self, tool_id: str) -> bool:
+        """Return True if ``tool_id`` has a registered preview-first approval provider."""
+        return tool_id.strip() in self._preview_providers
+
+    def prepare_approval_preview(self, intent: ToolCallIntent) -> dict[str, Any] | None:
+        """Authorize and generate a zero-side-effect preview + target-bound arguments before approval."""
+        provider = self._preview_providers.get(intent.tool_id)
+        if provider is None:
+            return None
+
+        now = _as_utc(self._clock())
+        correlation_id = intent.correlation_id or uuid4()
+        tool = self._tool_registry.get_tool_definition(
+            intent.tool_id,
+            version=intent.tool_version,
+            include_disabled=False,
+        )
+        if tool is None:
+            raise UnknownOrDisabledToolError(
+                f"Tool {intent.tool_id!r} (version={intent.tool_version!r}) is unknown or disabled"
+            )
+        try:
+            canonical_target_resource = format_ref("resource", intent.target_resource)
+            tool.validate_arguments(intent.arguments)
+        except (ValueError, TypeError, jsonschema.ValidationError) as exc:
+            raise InvalidToolArgumentsError(
+                f"Invalid arguments or target_resource for {tool.tool_id}: {exc}"
+            ) from exc
+
+        pre_snapshot = self._task_state.get_task_snapshot(intent.task_id)
+        self._validate_task_snapshot(
+            intent=intent,
+            correlation_id=correlation_id,
+            snapshot=pre_snapshot,
+            now=now,
+        )
+
+        authz_result = self._authz_service.authorize_tool_execution(
+            tenant_id=intent.tenant_id,
+            user_id=intent.actor_user_id,
+            agent_id=intent.agent_id,
+            instance_id=intent.instance_id,
+            tool=tool,
+            target_resource_id=canonical_target_resource,
+            correlation_id=correlation_id,
+        )
+        if not authz_result.allowed:
+            if authz_result.failed_closed:
+                raise AuthorizationUnavailableError(
+                    f"OpenFGA failed closed for preview of {tool.tool_id}: {authz_result.reason}"
+                )
+            raise AuthorizationDeniedError(
+                f"OpenFGA denied preview of {tool.tool_id} on {canonical_target_resource}: "
+                f"{authz_result.failed_checks}"
+            )
+
+        ctx = ToolExecutionContext(
+            tenant_id=intent.tenant_id,
+            actor_user_id=intent.actor_user_id,
+            agent_id=intent.agent_id,
+            instance_id=intent.instance_id,
+            task_id=intent.task_id,
+            execution_id=intent.execution_id,
+            logical_step_id=f"{intent.logical_step_id}:preview",
+            tool_id=tool.tool_id,
+            tool_version=tool.tool_version,
+            target_resource=canonical_target_resource,
+            action_idempotency_key=f"preview:{intent.task_id}:{intent.execution_id}:{intent.logical_step_id}",
+            correlation_id=correlation_id,
+        )
+        result = provider(ctx, dict(intent.arguments))
+        if not isinstance(result, Mapping) or not isinstance(result.get("preview"), Mapping):
+            raise TerminalToolError(
+                f"Preview provider for {tool.tool_id} returned malformed preview payload",
+                error_code="PREVIEW_INVALID_RESPONSE",
+            )
+        bound_args = dict(result.get("bound_arguments") or intent.arguments)
+        try:
+            tool.validate_arguments(bound_args)
+        except (ValueError, TypeError, jsonschema.ValidationError) as exc:
+            raise InvalidToolArgumentsError(
+                f"Preview bound_arguments failed schema validation for {tool.tool_id}: {exc}"
+            ) from exc
+
+        preview_dict = dict(result["preview"])
+        self._audit(
+            intent=intent,
+            correlation_id=correlation_id,
+            event_type="gateway.tool.preview_prepared",
+            outcome=AuditOutcome.SUCCESS,
+            actor=intent.worker_id,
+            details={
+                "tool_id": tool.tool_id,
+                "tool_version": tool.tool_version,
+                "operation": preview_dict.get("operation"),
+                "target_fingerprint": preview_dict.get("target_fingerprint"),
+            },
+        )
+        return {"preview": preview_dict, "bound_arguments": bound_args}
 
     def register_reconciliation_probe(
         self,

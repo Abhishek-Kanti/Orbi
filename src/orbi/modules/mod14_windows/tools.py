@@ -51,8 +51,17 @@ DESKTOP_CLICK_VISUAL_TARGET_ID = "desktop.click_visual_target"
 DESKTOP_KILL_SWITCH_ID = "desktop.kill_switch"
 
 FS_LIST_DIRECTORY_ID = "fs.list_directory"
+FS_SEARCH_ID = "fs.search"
 FS_GET_FILE_METADATA_ID = "fs.get_file_metadata"
 FS_GET_LATEST_FILE_ID = "fs.get_latest_file"
+FS_READ_FILE_ID = "fs.read_file"
+FS_READ_FILE_RANGE_ID = "fs.read_file_range"
+FS_COPY_ID = "fs.copy"
+FS_MOVE_ID = "fs.move"
+FS_RENAME_ID = "fs.rename"
+FS_DELETE_FILE_ID = "fs.delete_file"
+FS_DELETE_DIRECTORY_ID = "fs.delete_directory"
+FS_RESTORE_FROM_RECYCLE_BIN_ID = "fs.restore_from_recycle_bin"
 
 PROCESS_LIST_ID = "process.list"
 PROCESS_INSPECT_ID = "process.inspect"
@@ -90,8 +99,17 @@ ALL_DESKTOP_TOOL_IDS: tuple[str, ...] = (
 
 ALL_FS_TOOL_IDS: tuple[str, ...] = (
     FS_LIST_DIRECTORY_ID,
+    FS_SEARCH_ID,
     FS_GET_FILE_METADATA_ID,
     FS_GET_LATEST_FILE_ID,
+    FS_READ_FILE_ID,
+    FS_READ_FILE_RANGE_ID,
+    FS_COPY_ID,
+    FS_MOVE_ID,
+    FS_RENAME_ID,
+    FS_DELETE_FILE_ID,
+    FS_DELETE_DIRECTORY_ID,
+    FS_RESTORE_FROM_RECYCLE_BIN_ID,
 )
 
 ALL_PROCESS_TOOL_IDS: tuple[str, ...] = (
@@ -922,10 +940,10 @@ def build_desktop_click_visual_target_definition() -> ToolDefinition:
 def build_fs_list_directory_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=FS_LIST_DIRECTORY_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Filesystem List Directory",
         description=(
-            "List compact file and folder metadata inside an approved user directory "
+            "List compact, paginated file and folder metadata inside an approved user directory "
             "(downloads, documents, desktop) sorted by modification time, name, or size."
         ),
         adapter_type=AdapterType.WINDOWS_COMPANION,
@@ -950,6 +968,7 @@ def build_fs_list_directory_definition() -> ToolDefinition:
                 "entry_type": {"type": "string", "enum": ["all", "file", "directory"]},
                 "extension": {"type": "string", "minLength": 1, "maxLength": 32},
                 "name_contains": {"type": "string", "minLength": 1, "maxLength": 160},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 10000},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
             },
             "additionalProperties": False,
@@ -964,8 +983,13 @@ def build_fs_list_directory_definition() -> ToolDefinition:
                 "entries": {"type": "array"},
                 "count": {"type": "integer"},
                 "total_matched": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "has_more": {"type": "boolean"},
+                "next_offset": {"type": ["integer", "null"]},
                 "scanned_count": {"type": "integer"},
                 "truncated": {"type": "boolean"},
+                "partial_results": {"type": "boolean"},
                 "inaccessible_count": {"type": "integer"},
                 "skipped_unsafe_symlinks": {"type": "integer"},
                 "approved_roots": {"type": "array"},
@@ -976,14 +1000,72 @@ def build_fs_list_directory_definition() -> ToolDefinition:
     )
 
 
+def build_fs_search_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_SEARCH_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Search",
+        description=(
+            "Bounded recursive search by filename/substring, extension, and modified-time range "
+            "inside an approved user root (downloads, documents, desktop)."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "name_contains": {"type": "string", "minLength": 1, "maxLength": 160},
+                "exact_name": {"type": "string", "minLength": 1, "maxLength": 255},
+                "extension": {"type": "string", "minLength": 1, "maxLength": 32},
+                "entry_type": {"type": "string", "enum": ["all", "file", "directory"]},
+                "modified_after": {"type": "string", "minLength": 4, "maxLength": 64},
+                "modified_before": {"type": "string", "minLength": 4, "maxLength": 64},
+                "max_depth": {"type": "integer", "minimum": 0, "maximum": 8},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "timeout_seconds": {"type": "number", "minimum": 0.2, "maximum": 10.0},
+            },
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "root": {"type": "string"},
+                "relative_path": {"type": "string"},
+                "entries": {"type": "array"},
+                "count": {"type": "integer"},
+                "total_matched": {"type": "integer"},
+                "max_depth": {"type": "integer"},
+                "scanned_entries": {"type": "integer"},
+                "scanned_dirs": {"type": "integer"},
+                "timed_out": {"type": "boolean"},
+                "truncated": {"type": "boolean"},
+                "partial_results": {"type": "boolean"},
+                "inaccessible_dirs": {"type": "integer"},
+                "inaccessible_count": {"type": "integer"},
+                "skipped_unsafe_symlinks": {"type": "integer"},
+                "elapsed_ms": {"type": "number"},
+            },
+            "required": ["tier", "root", "entries", "count", "truncated"],
+            "additionalProperties": False,
+        },
+    )
+
+
 def build_fs_get_file_metadata_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=FS_GET_FILE_METADATA_ID,
-        tool_version="1.0.0",
+        tool_version="1.1.0",
         display_name="Filesystem Get File Metadata",
         description=(
-            "Read compact metadata (name, size, timestamps, type; never file contents) for a "
-            "file or folder inside an approved user root (downloads, documents, desktop)."
+            "Read compact metadata (name, size, timestamps, attributes, target fingerprint; never file contents) "
+            "for a file or folder inside an approved user root (downloads, documents, desktop)."
         ),
         adapter_type=AdapterType.WINDOWS_COMPANION,
         isolation_zone=IsolationZone.ZONE_3_WINDOWS,
@@ -1062,6 +1144,394 @@ def build_fs_get_latest_file_definition() -> ToolDefinition:
                 "approved_roots": {"type": "array"},
             },
             "required": ["tier", "root", "found", "entries", "count"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_fs_read_file_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_READ_FILE_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Read Text File",
+        description=(
+            "Read a bounded text file (TXT, Markdown, JSON, CSV, source code) inside an approved root. "
+            "Returns a compact preview and file_ref with target_fingerprint for large files; rejects binary files."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "max_bytes": {"type": "integer", "minimum": 256, "maximum": 32768},
+                "max_chars": {"type": "integer", "minimum": 256, "maximum": 24000},
+            },
+            "required": ["root", "relative_path"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "file_ref": {"type": "object"},
+                "encoding_used": {"type": "string"},
+                "encoding_fallback_used": {"type": "boolean"},
+                "content": {"type": "string"},
+                "offset_bytes": {"type": "integer"},
+                "returned_bytes": {"type": "integer"},
+                "returned_chars": {"type": "integer"},
+                "total_bytes": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "is_preview": {"type": "boolean"},
+                "next_offset_bytes": {"type": ["integer", "null"]},
+            },
+            "required": ["tier", "file_ref", "encoding_used", "content", "truncated"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_fs_read_file_range_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_READ_FILE_RANGE_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Read Text File Range",
+        description=(
+            "Read a bounded byte or line chunk from a text file inside an approved root without loading "
+            "the full file. Pass expected_target_fingerprint to detect file modifications since preview."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "offset_bytes": {"type": "integer", "minimum": 0},
+                "max_bytes": {"type": "integer", "minimum": 256, "maximum": 65536},
+                "start_line": {"type": "integer", "minimum": 1},
+                "max_lines": {"type": "integer", "minimum": 1, "maximum": 400},
+                "expected_target_fingerprint": {"type": "string", "minLength": 16, "maxLength": 128},
+                "expected_content_sha256": {"type": "string", "minLength": 16, "maxLength": 128},
+            },
+            "required": ["root", "relative_path"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "mode": {"type": "string"},
+                "file_ref": {"type": "object"},
+                "encoding_used": {"type": "string"},
+                "encoding_fallback_used": {"type": "boolean"},
+                "offset_bytes": {"type": "integer"},
+                "returned_bytes": {"type": "integer"},
+                "total_bytes": {"type": "integer"},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
+                "returned_lines": {"type": "integer"},
+                "returned_chars": {"type": "integer"},
+                "content": {"type": "string"},
+                "has_more": {"type": "boolean"},
+                "next_offset_bytes": {"type": ["integer", "null"]},
+                "next_start_line": {"type": ["integer", "null"]},
+            },
+            "required": ["tier", "mode", "file_ref", "content", "has_more"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_fs_copy_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_COPY_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Copy",
+        description=(
+            "Copy a file or directory inside approved roots without accidental overwrite by default. "
+            "Requires preview-first ADR-004 human approval."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.SENSITIVE_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=False,
+        external_idempotency_mode=ExternalIdempotencyMode.NON_IDEMPOTENT_NO_RECONCILE,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "source_root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "source_relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "destination_root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "destination_relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "overwrite": {"type": "boolean"},
+                "expected_target_fingerprint": {"type": "string", "minLength": 16, "maxLength": 128},
+                "expected_destination_fingerprint": {"type": "string", "minLength": 16, "maxLength": 128},
+            },
+            "required": ["source_root", "source_relative_path", "destination_relative_path"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "operation": {"type": "string"},
+                "copied": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "overwrote_existing": {"type": "boolean"},
+                "source_root": {"type": "string"},
+                "source_relative_path": {"type": "string"},
+                "source_fingerprint": {"type": "string"},
+                "destination": {"type": "object"},
+            },
+            "required": ["tier", "operation", "copied", "verified", "destination"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_fs_move_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_MOVE_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Move",
+        description=(
+            "Move a file or directory between approved roots safely (including cross-volume moves) "
+            "without silent overwrite. Requires preview-first ADR-004 human approval."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.SENSITIVE_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=False,
+        external_idempotency_mode=ExternalIdempotencyMode.NON_IDEMPOTENT_NO_RECONCILE,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "source_root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "source_relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "destination_root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "destination_relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "overwrite": {"type": "boolean"},
+                "expected_target_fingerprint": {"type": "string", "minLength": 16, "maxLength": 128},
+                "expected_destination_fingerprint": {"type": "string", "minLength": 16, "maxLength": 128},
+            },
+            "required": ["source_root", "source_relative_path", "destination_relative_path"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "operation": {"type": "string"},
+                "moved": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "cross_volume": {"type": "boolean"},
+                "overwrote_existing": {"type": "boolean"},
+                "source_root": {"type": "string"},
+                "source_relative_path": {"type": "string"},
+                "source_fingerprint": {"type": "string"},
+                "destination": {"type": "object"},
+            },
+            "required": ["tier", "operation", "moved", "verified", "destination"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_fs_rename_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_RENAME_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Rename",
+        description=(
+            "Rename a file or directory in-place inside an approved root with strict Windows filename "
+            "validation. Requires preview-first ADR-004 human approval."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.SENSITIVE_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=False,
+        external_idempotency_mode=ExternalIdempotencyMode.NON_IDEMPOTENT_NO_RECONCILE,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "new_name": {"type": "string", "minLength": 1, "maxLength": 255},
+                "overwrite": {"type": "boolean"},
+                "expected_target_fingerprint": {"type": "string", "minLength": 16, "maxLength": 128},
+                "expected_destination_fingerprint": {"type": "string", "minLength": 16, "maxLength": 128},
+            },
+            "required": ["root", "relative_path", "new_name"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "operation": {"type": "string"},
+                "renamed": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "overwrote_existing": {"type": "boolean"},
+                "root": {"type": "string"},
+                "previous_relative_path": {"type": "string"},
+                "source_fingerprint": {"type": "string"},
+                "destination": {"type": "object"},
+            },
+            "required": ["tier", "operation", "renamed", "verified", "destination"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_fs_delete_file_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_DELETE_FILE_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Delete File (Recycle Bin)",
+        description=(
+            "Move a single file inside an approved root to the Windows Recycle Bin (never permanently "
+            "erased). Requires preview-first ADR-004 human approval and live target fingerprint revalidation."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.SENSITIVE_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=False,
+        external_idempotency_mode=ExternalIdempotencyMode.NON_IDEMPOTENT_NO_RECONCILE,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "expected_target_fingerprint": {"type": "string", "minLength": 16, "maxLength": 128},
+            },
+            "required": ["root", "relative_path"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "operation": {"type": "string"},
+                "deleted": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "recycled": {"type": "boolean"},
+                "permanently_deleted": {"type": "boolean"},
+                "root": {"type": "string"},
+                "relative_path": {"type": "string"},
+                "name": {"type": "string"},
+                "size_bytes": {"type": "integer"},
+                "recycle_record_id": {"type": "string"},
+                "deleted_at": {"type": "string"},
+                "verified_target_fingerprint": {"type": "string"},
+            },
+            "required": ["tier", "operation", "deleted", "verified", "recycled", "recycle_record_id"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_fs_delete_directory_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_DELETE_DIRECTORY_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Delete Directory (Recycle Bin)",
+        description=(
+            "Recursively move a directory inside an approved root to the Windows Recycle Bin. "
+            "Requires explicit recursive=True, preview-first ADR-004 human approval, and target revalidation."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.SENSITIVE_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=False,
+        external_idempotency_mode=ExternalIdempotencyMode.NON_IDEMPOTENT_NO_RECONCILE,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "recursive": {"type": "boolean"},
+                "expected_target_fingerprint": {"type": "string", "minLength": 16, "maxLength": 128},
+            },
+            "required": ["root", "relative_path", "recursive"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "operation": {"type": "string"},
+                "deleted": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "recycled": {"type": "boolean"},
+                "permanently_deleted": {"type": "boolean"},
+                "recursive": {"type": "boolean"},
+                "root": {"type": "string"},
+                "relative_path": {"type": "string"},
+                "name": {"type": "string"},
+                "deleted_item_count": {"type": "integer"},
+                "deleted_total_bytes": {"type": "integer"},
+                "recycle_record_id": {"type": "string"},
+                "deleted_at": {"type": "string"},
+                "verified_target_fingerprint": {"type": "string"},
+            },
+            "required": ["tier", "operation", "deleted", "verified", "recycled", "recycle_record_id"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_fs_restore_from_recycle_bin_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=FS_RESTORE_FROM_RECYCLE_BIN_ID,
+        tool_version="1.0.0",
+        display_name="Filesystem Restore From Recycle Bin",
+        description=(
+            "Restore a previously deleted file or directory from the Windows Recycle Bin to its "
+            "original approved-root path without overwriting existing files. Requires ADR-004 approval."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.SENSITIVE_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=False,
+        external_idempotency_mode=ExternalIdempotencyMode.NON_IDEMPOTENT_NO_RECONCILE,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "recycle_record_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "root": {"type": "string", "enum": ["downloads", "documents", "desktop"]},
+                "relative_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                "expected_target_fingerprint": {"type": "string", "minLength": 16, "maxLength": 128},
+            },
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "operation": {"type": "string"},
+                "restored": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "recycle_record_id": {"type": "string"},
+                "restored_entry": {"type": "object"},
+            },
+            "required": ["tier", "operation", "restored", "verified", "restored_entry"],
             "additionalProperties": False,
         },
     )
@@ -1516,7 +1986,7 @@ def register_windows_companion_tools(
     actor: str = "system:windows_companion_tools",
     correlation_id: UUID | None = None,
 ) -> dict[str, ToolDefinition]:
-    """Register all 32 MOD-14 desktop, filesystem, process, and screen tools in MOD-07 and bind their HTTP adapters into MOD-08."""
+    """Register all 41 MOD-14 desktop, filesystem, process, and screen tools in MOD-07 and bind their HTTP adapters into MOD-08."""
     definitions = (
         build_desktop_list_windows_definition(),
         build_desktop_inspect_window_definition(),
@@ -1538,8 +2008,17 @@ def register_windows_companion_tools(
         build_desktop_click_visual_target_definition(),
         build_desktop_kill_switch_definition(),
         build_fs_list_directory_definition(),
+        build_fs_search_definition(),
         build_fs_get_file_metadata_definition(),
         build_fs_get_latest_file_definition(),
+        build_fs_read_file_definition(),
+        build_fs_read_file_range_definition(),
+        build_fs_copy_definition(),
+        build_fs_move_definition(),
+        build_fs_rename_definition(),
+        build_fs_delete_file_definition(),
+        build_fs_delete_directory_definition(),
+        build_fs_restore_from_recycle_bin_definition(),
         build_process_list_definition(),
         build_process_inspect_definition(),
         build_process_find_by_name_definition(),
@@ -1801,7 +2280,29 @@ def register_windows_companion_tools(
                 entry_type=str(args.get("entry_type") or "all"),
                 extension=str(args["extension"]) if args.get("extension") else None,
                 name_contains=str(args["name_contains"]) if args.get("name_contains") else None,
+                offset=int(args.get("offset", 0)),
                 limit=int(args.get("limit", 25)),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        FS_SEARCH_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_search(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                root=str(args.get("root") or "downloads"),
+                relative_path=str(args["relative_path"]) if args.get("relative_path") else None,
+                name_contains=str(args["name_contains"]) if args.get("name_contains") else None,
+                exact_name=str(args["exact_name"]) if args.get("exact_name") else None,
+                extension=str(args["extension"]) if args.get("extension") else None,
+                entry_type=str(args.get("entry_type") or "all"),
+                modified_after=str(args["modified_after"]) if args.get("modified_after") else None,
+                modified_before=str(args["modified_before"]) if args.get("modified_before") else None,
+                max_depth=int(args.get("max_depth", 4)),
+                limit=int(args.get("limit", 50)),
+                timeout_seconds=float(args.get("timeout_seconds", 5.0)),
             ),
             allow_retry=True,
         ),
@@ -1833,6 +2334,187 @@ def register_windows_companion_tools(
             allow_retry=True,
         ),
     )
+    gateway.register_adapter(
+        FS_READ_FILE_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_read_file(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                root=str(args["root"]),
+                relative_path=str(args["relative_path"]),
+                max_bytes=int(args.get("max_bytes", 16384)),
+                max_chars=int(args.get("max_chars", 24000)),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        FS_READ_FILE_RANGE_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_read_file_range(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                root=str(args["root"]),
+                relative_path=str(args["relative_path"]),
+                offset_bytes=int(args["offset_bytes"]) if args.get("offset_bytes") is not None else None,
+                max_bytes=int(args.get("max_bytes", 16384)),
+                start_line=int(args["start_line"]) if args.get("start_line") is not None else None,
+                max_lines=int(args.get("max_lines", 120)),
+                expected_target_fingerprint=(
+                    str(args["expected_target_fingerprint"])
+                    if args.get("expected_target_fingerprint")
+                    else None
+                ),
+                expected_content_sha256=(
+                    str(args["expected_content_sha256"])
+                    if args.get("expected_content_sha256")
+                    else None
+                ),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        FS_COPY_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_copy(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                source_root=str(args["source_root"]),
+                source_relative_path=str(args["source_relative_path"]),
+                destination_root=str(args["destination_root"]) if args.get("destination_root") else None,
+                destination_relative_path=str(args["destination_relative_path"]),
+                overwrite=bool(args.get("overwrite", False)),
+                expected_target_fingerprint=(
+                    str(args["expected_target_fingerprint"])
+                    if args.get("expected_target_fingerprint")
+                    else None
+                ),
+                expected_destination_fingerprint=(
+                    str(args["expected_destination_fingerprint"])
+                    if args.get("expected_destination_fingerprint")
+                    else None
+                ),
+            ),
+            allow_retry=False,
+        ),
+    )
+    gateway.register_adapter(
+        FS_MOVE_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_move(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                source_root=str(args["source_root"]),
+                source_relative_path=str(args["source_relative_path"]),
+                destination_root=str(args["destination_root"]) if args.get("destination_root") else None,
+                destination_relative_path=str(args["destination_relative_path"]),
+                overwrite=bool(args.get("overwrite", False)),
+                expected_target_fingerprint=(
+                    str(args["expected_target_fingerprint"])
+                    if args.get("expected_target_fingerprint")
+                    else None
+                ),
+                expected_destination_fingerprint=(
+                    str(args["expected_destination_fingerprint"])
+                    if args.get("expected_destination_fingerprint")
+                    else None
+                ),
+            ),
+            allow_retry=False,
+        ),
+    )
+    gateway.register_adapter(
+        FS_RENAME_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_rename(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                root=str(args["root"]),
+                relative_path=str(args["relative_path"]),
+                new_name=str(args["new_name"]),
+                overwrite=bool(args.get("overwrite", False)),
+                expected_target_fingerprint=(
+                    str(args["expected_target_fingerprint"])
+                    if args.get("expected_target_fingerprint")
+                    else None
+                ),
+                expected_destination_fingerprint=(
+                    str(args["expected_destination_fingerprint"])
+                    if args.get("expected_destination_fingerprint")
+                    else None
+                ),
+            ),
+            allow_retry=False,
+        ),
+    )
+    gateway.register_adapter(
+        FS_DELETE_FILE_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_delete_file(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                root=str(args["root"]),
+                relative_path=str(args["relative_path"]),
+                expected_target_fingerprint=str(args.get("expected_target_fingerprint") or ""),
+            ),
+            allow_retry=False,
+        ),
+    )
+    gateway.register_adapter(
+        FS_DELETE_DIRECTORY_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_delete_directory(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                root=str(args["root"]),
+                relative_path=str(args["relative_path"]),
+                recursive=bool(args.get("recursive", False)),
+                expected_target_fingerprint=str(args.get("expected_target_fingerprint") or ""),
+            ),
+            allow_retry=False,
+        ),
+    )
+    gateway.register_adapter(
+        FS_RESTORE_FROM_RECYCLE_BIN_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.fs_restore_from_recycle_bin(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                recycle_record_id=str(args["recycle_record_id"]) if args.get("recycle_record_id") else None,
+                root=str(args["root"]) if args.get("root") else None,
+                relative_path=str(args["relative_path"]) if args.get("relative_path") else None,
+                expected_target_fingerprint=(
+                    str(args["expected_target_fingerprint"])
+                    if args.get("expected_target_fingerprint")
+                    else None
+                ),
+            ),
+            allow_retry=False,
+        ),
+    )
+    # Register read-only preview providers for all mutating/destructive fs.* tools so MOD-04/MOD-08
+    # enforces preview-first ADR-004 approval with live target-fingerprint binding.
+    for fs_preview_tid in (
+        FS_COPY_ID,
+        FS_MOVE_ID,
+        FS_RENAME_ID,
+        FS_DELETE_FILE_ID,
+        FS_DELETE_DIRECTORY_ID,
+        FS_RESTORE_FROM_RECYCLE_BIN_ID,
+    ):
+        gateway.register_preview_provider(
+            fs_preview_tid,
+            _wrap_companion_call(
+                lambda ctx, args, _op=fs_preview_tid: companion_client.fs_preview_operation(
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.actor_user_id,
+                    operation=_op,
+                    arguments=args,
+                ),
+                allow_retry=True,
+            ),
+        )
     gateway.register_adapter(
         PROCESS_LIST_ID,
         _wrap_companion_call(

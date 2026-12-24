@@ -571,12 +571,14 @@ class WindowsCompanionClient:
         entry_type: str = "all",
         extension: str | None = None,
         name_contains: str | None = None,
+        offset: int = 0,
         limit: int = 25,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "root": str(root or "downloads"),
             "sort_by": str(sort_by or "modified_desc"),
             "entry_type": str(entry_type or "all"),
+            "offset": int(offset),
             "limit": int(limit),
         }
         if relative_path is not None:
@@ -588,6 +590,50 @@ class WindowsCompanionClient:
         return self._request(
             method="POST",
             path="/v1/fs/list",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def fs_search(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        root: str = "downloads",
+        relative_path: str | None = None,
+        name_contains: str | None = None,
+        exact_name: str | None = None,
+        extension: str | None = None,
+        entry_type: str = "all",
+        modified_after: str | None = None,
+        modified_before: str | None = None,
+        max_depth: int = 4,
+        limit: int = 50,
+        timeout_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "root": str(root or "downloads"),
+            "entry_type": str(entry_type or "all"),
+            "max_depth": int(max_depth),
+            "limit": int(limit),
+            "timeout_seconds": float(timeout_seconds),
+        }
+        if relative_path is not None:
+            payload["relative_path"] = relative_path
+        if name_contains is not None:
+            payload["name_contains"] = name_contains
+        if exact_name is not None:
+            payload["exact_name"] = exact_name
+        if extension is not None:
+            payload["extension"] = extension
+        if modified_after is not None:
+            payload["modified_after"] = modified_after
+        if modified_before is not None:
+            payload["modified_before"] = modified_before
+        return self._request(
+            method="POST",
+            path="/v1/fs/search",
             tenant_id=tenant_id,
             user_id=user_id,
             payload=payload,
@@ -632,6 +678,248 @@ class WindowsCompanionClient:
         return self._request(
             method="POST",
             path="/v1/fs/latest",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def fs_read_file(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        root: str,
+        relative_path: str,
+        max_bytes: int = 16384,
+        max_chars: int = 24000,
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/fs/read",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={
+                "root": str(root),
+                "relative_path": str(relative_path),
+                "max_bytes": int(max_bytes),
+                "max_chars": int(max_chars),
+            },
+        )
+
+    def fs_read_file_range(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        root: str,
+        relative_path: str,
+        offset_bytes: int | None = None,
+        max_bytes: int = 16384,
+        start_line: int | None = None,
+        max_lines: int = 120,
+        expected_target_fingerprint: str | None = None,
+        expected_content_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "root": str(root),
+            "relative_path": str(relative_path),
+            "max_bytes": int(max_bytes),
+            "max_lines": int(max_lines),
+        }
+        if offset_bytes is not None:
+            payload["offset_bytes"] = int(offset_bytes)
+        if start_line is not None:
+            payload["start_line"] = int(start_line)
+        if expected_target_fingerprint is not None:
+            payload["expected_target_fingerprint"] = str(expected_target_fingerprint)
+        if expected_content_sha256 is not None:
+            payload["expected_content_sha256"] = str(expected_content_sha256)
+        return self._request(
+            method="POST",
+            path="/v1/fs/read-range",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def fs_preview_operation(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        operation: str,
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/fs/preview",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={"operation": str(operation), "arguments": dict(arguments)},
+        )
+
+    def fs_copy(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        source_root: str,
+        source_relative_path: str,
+        destination_relative_path: str,
+        destination_root: str | None = None,
+        overwrite: bool = False,
+        expected_target_fingerprint: str | None = None,
+        expected_destination_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "source_root": str(source_root),
+            "source_relative_path": str(source_relative_path),
+            "destination_relative_path": str(destination_relative_path),
+            "overwrite": bool(overwrite),
+        }
+        if destination_root is not None:
+            payload["destination_root"] = str(destination_root)
+        if expected_target_fingerprint is not None:
+            payload["expected_target_fingerprint"] = str(expected_target_fingerprint)
+        if expected_destination_fingerprint is not None:
+            payload["expected_destination_fingerprint"] = str(expected_destination_fingerprint)
+        return self._request(
+            method="POST",
+            path="/v1/fs/copy",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def fs_move(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        source_root: str,
+        source_relative_path: str,
+        destination_relative_path: str,
+        destination_root: str | None = None,
+        overwrite: bool = False,
+        expected_target_fingerprint: str | None = None,
+        expected_destination_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "source_root": str(source_root),
+            "source_relative_path": str(source_relative_path),
+            "destination_relative_path": str(destination_relative_path),
+            "overwrite": bool(overwrite),
+        }
+        if destination_root is not None:
+            payload["destination_root"] = str(destination_root)
+        if expected_target_fingerprint is not None:
+            payload["expected_target_fingerprint"] = str(expected_target_fingerprint)
+        if expected_destination_fingerprint is not None:
+            payload["expected_destination_fingerprint"] = str(expected_destination_fingerprint)
+        return self._request(
+            method="POST",
+            path="/v1/fs/move",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def fs_rename(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        root: str,
+        relative_path: str,
+        new_name: str,
+        overwrite: bool = False,
+        expected_target_fingerprint: str | None = None,
+        expected_destination_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "root": str(root),
+            "relative_path": str(relative_path),
+            "new_name": str(new_name),
+            "overwrite": bool(overwrite),
+        }
+        if expected_target_fingerprint is not None:
+            payload["expected_target_fingerprint"] = str(expected_target_fingerprint)
+        if expected_destination_fingerprint is not None:
+            payload["expected_destination_fingerprint"] = str(expected_destination_fingerprint)
+        return self._request(
+            method="POST",
+            path="/v1/fs/rename",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def fs_delete_file(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        root: str,
+        relative_path: str,
+        expected_target_fingerprint: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/fs/delete-file",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={
+                "root": str(root),
+                "relative_path": str(relative_path),
+                "expected_target_fingerprint": str(expected_target_fingerprint),
+            },
+        )
+
+    def fs_delete_directory(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        root: str,
+        relative_path: str,
+        recursive: bool,
+        expected_target_fingerprint: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/fs/delete-directory",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={
+                "root": str(root),
+                "relative_path": str(relative_path),
+                "recursive": bool(recursive),
+                "expected_target_fingerprint": str(expected_target_fingerprint),
+            },
+        )
+
+    def fs_restore_from_recycle_bin(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        recycle_record_id: str | None = None,
+        root: str | None = None,
+        relative_path: str | None = None,
+        expected_target_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if recycle_record_id is not None:
+            payload["recycle_record_id"] = str(recycle_record_id)
+        if root is not None:
+            payload["root"] = str(root)
+        if relative_path is not None:
+            payload["relative_path"] = str(relative_path)
+        if expected_target_fingerprint is not None:
+            payload["expected_target_fingerprint"] = str(expected_target_fingerprint)
+        return self._request(
+            method="POST",
+            path="/v1/fs/restore",
             tenant_id=tenant_id,
             user_id=user_id,
             payload=payload,

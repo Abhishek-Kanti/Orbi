@@ -406,7 +406,7 @@ def build_filesystem_guidance_section(
     *,
     authorized_fs_tool_ids: Sequence[str],
 ) -> PromptSection | None:
-    """Build conditional runtime guidance when governed ``fs.*`` read-only tools are authorized."""
+    """Build conditional runtime guidance when governed ``fs.*`` tools are authorized."""
     fs_ids = tuple(
         sorted({str(tid).strip() for tid in authorized_fs_tool_ids if str(tid).startswith("fs.")})
     )
@@ -415,15 +415,19 @@ def build_filesystem_guidance_section(
     return PromptSection(
         title="Filesystem Inspection Guidance",
         content=(
-            "- You have governed read-only local filesystem metadata tools (`fs.list_directory`, "
-            "`fs.get_file_metadata`, `fs.get_latest_file`) scoped strictly to approved user directories "
+            "- You have governed local filesystem tools (`fs.list_directory`, `fs.search`, "
+            "`fs.get_file_metadata`, `fs.get_latest_file`, `fs.read_file`, `fs.read_file_range`, "
+            "`fs.copy`, `fs.move`, `fs.rename`, `fs.delete_file`, `fs.delete_directory`, "
+            "`fs.restore_from_recycle_bin`) scoped strictly to approved user directories "
             "(`downloads`, `documents`, `desktop`).\n"
-            "- Use `fs.get_latest_file(root=\"downloads\")` for most-recently-modified file queries "
-            "and `fs.list_directory` for sorted listings; never claim you lack filesystem access "
-            "when `fs.*` tools are authorized or listed in `[Available Tool Families]`.\n"
-            "- These tools return metadata only (never file contents) and fail closed on paths "
-            "outside approved roots or unsafe symlinks; if an operation fails, report the exact "
-            "error honestly instead of guessing."
+            "- Use `fs.get_latest_file(root=\"downloads\")` for most-recently-modified file queries, "
+            "`fs.search` for bounded recursive search, and `fs.read_file` / `fs.read_file_range` "
+            "for bounded text reads (passing `expected_target_fingerprint` on follow-up chunks).\n"
+            "- Mutating and destructive tools (`fs.copy`, `fs.move`, `fs.rename`, `fs.delete_file`, "
+            "`fs.delete_directory` with `recursive=True`, `fs.restore_from_recycle_bin`) require "
+            "preview-first ADR-004 human confirmation; deletion moves items to the Windows Recycle Bin "
+            "rather than permanently erasing them. Never claim you lack filesystem access when `fs.*` "
+            "tools are authorized, and report errors honestly instead of guessing."
         ),
     )
 
