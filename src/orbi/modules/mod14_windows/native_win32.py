@@ -22,8 +22,20 @@ from orbi.modules.mod14_windows.security import (
 )
 
 _WM_CLOSE = 0x0010
+_SW_MAXIMIZE = 3
 _SW_SHOW = 5
+_SW_MINIMIZE = 6
 _SW_RESTORE = 9
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+_MIN_WINDOW_DIM_PX = 100
+_GEOMETRY_TOLERANCE_PX = 24
 _VK_MENU = 0x12
 _KEYEVENTF_KEYUP = 0x0002
 _GW_OWNER = 4
@@ -65,6 +77,7 @@ class NativeWindowInfo:
     is_foreground: bool
     is_minimized: bool
     is_enabled: bool
+    is_maximized: bool = False
     is_visible: bool = True
     is_cloaked: bool = False
     window_state: str = "visible"
@@ -82,6 +95,7 @@ class NativeWindowInfo:
             "rect": dict(self.rect),
             "is_foreground": self.is_foreground,
             "is_minimized": self.is_minimized,
+            "is_maximized": self.is_maximized,
             "is_enabled": self.is_enabled,
             "is_visible": self.is_visible,
             "is_cloaked": self.is_cloaked,
@@ -242,6 +256,7 @@ def _read_window_info(hwnd: int, *, foreground_hwnd: int | None = None) -> Nativ
 
     is_visible = bool(user32.IsWindowVisible(hwnd))
     is_minimized = bool(user32.IsIconic(hwnd))
+    is_maximized = bool(user32.IsZoomed(hwnd))
     is_cloaked = _is_window_cloaked(int(hwnd)) if is_visible else False
     if not is_visible:
         window_state = "hidden"
@@ -263,6 +278,7 @@ def _read_window_info(hwnd: int, *, foreground_hwnd: int | None = None) -> Nativ
         rect=rect,
         is_foreground=(int(hwnd) == fg),
         is_minimized=is_minimized,
+        is_maximized=is_maximized,
         is_enabled=bool(user32.IsWindowEnabled(hwnd)),
         is_visible=is_visible,
         is_cloaked=is_cloaked,
@@ -789,6 +805,315 @@ class NativeWindowsController:
         return {
             "tier": "NATIVE",
             "activated": True,
+            "window": updated.to_dict(automation_allowed=True),
+        }
+
+    def _virtual_screen_bounds(self) -> dict[str, int]:
+        user32 = ctypes.windll.user32
+        left = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+        top = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+        width = max(1, int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN)))
+        height = max(1, int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN)))
+        return {
+            "left": left,
+            "top": top,
+            "right": left + width,
+            "bottom": top + height,
+            "width": width,
+            "height": height,
+        }
+
+    def _assert_window_manipulable(self, info: NativeWindowInfo) -> None:
+        if not info.is_visible or info.is_cloaked:
+            raise CompanionOperationError(
+                f"Window handle {info.hwnd} ({info.title!r}) is {info.window_state} and cannot be manipulated",
+                error_code="DESKTOP_WINDOW_NOT_VISIBLE",
+                status_code=409,
+            )
+
+    def minimize_window(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        hwnd: int,
+    ) -> dict[str, Any]:
+        """Minimize an authorized visible window and verify resulting iconic state."""
+        info = self.resolve_authorized_window(tenant_id=tenant_id, user_id=user_id, hwnd=hwnd)
+        self._assert_window_manipulable(info)
+        user32 = ctypes.windll.user32
+        user32.ShowWindow(info.hwnd, _SW_MINIMIZE)
+
+        deadline = time.monotonic() + 1.2
+        updated = _read_window_info(info.hwnd)
+        while updated is not None and not updated.is_minimized and time.monotonic() < deadline:
+            time.sleep(0.05)
+            updated = _read_window_info(info.hwnd)
+
+        if updated is None:
+            return {
+                "tier": "NATIVE",
+                "minimized": False,
+                "verified": False,
+                "verification_status": "UNCERTAIN",
+                "reason": "Window closed or became unreachable during minimize verification",
+                "window": info.to_dict(automation_allowed=True),
+            }
+        verified = bool(updated.is_minimized)
+        return {
+            "tier": "NATIVE",
+            "minimized": verified,
+            "verified": verified,
+            "verification_status": "VERIFIED" if verified else "PARTIAL",
+            "window": updated.to_dict(automation_allowed=True),
+        }
+
+    def maximize_window(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        hwnd: int,
+    ) -> dict[str, Any]:
+        """Maximize an authorized window and verify resulting zoomed state."""
+        info = self.resolve_authorized_window(tenant_id=tenant_id, user_id=user_id, hwnd=hwnd)
+        self._assert_window_manipulable(info)
+        user32 = ctypes.windll.user32
+        if info.is_minimized:
+            user32.ShowWindow(info.hwnd, _SW_RESTORE)
+            time.sleep(0.06)
+        user32.ShowWindow(info.hwnd, _SW_MAXIMIZE)
+
+        deadline = time.monotonic() + 1.2
+        updated = _read_window_info(info.hwnd)
+        while (
+            updated is not None
+            and (not updated.is_maximized or updated.is_minimized)
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+            updated = _read_window_info(info.hwnd)
+
+        if updated is None:
+            return {
+                "tier": "NATIVE",
+                "maximized": False,
+                "verified": False,
+                "verification_status": "UNCERTAIN",
+                "reason": "Window closed or became unreachable during maximize verification",
+                "window": info.to_dict(automation_allowed=True),
+            }
+        verified = bool(updated.is_maximized and not updated.is_minimized)
+        return {
+            "tier": "NATIVE",
+            "maximized": verified,
+            "verified": verified,
+            "verification_status": "VERIFIED" if verified else "PARTIAL",
+            "window": updated.to_dict(automation_allowed=True),
+        }
+
+    def restore_window(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        hwnd: int,
+    ) -> dict[str, Any]:
+        """Restore a minimized or maximized authorized window to normal bounds and verify."""
+        info = self.resolve_authorized_window(tenant_id=tenant_id, user_id=user_id, hwnd=hwnd)
+        self._assert_window_manipulable(info)
+        user32 = ctypes.windll.user32
+        user32.ShowWindow(info.hwnd, _SW_RESTORE)
+
+        deadline = time.monotonic() + 1.2
+        updated = _read_window_info(info.hwnd)
+        while (
+            updated is not None
+            and (updated.is_minimized or updated.is_maximized)
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+            updated = _read_window_info(info.hwnd)
+
+        if updated is None:
+            return {
+                "tier": "NATIVE",
+                "restored": False,
+                "verified": False,
+                "verification_status": "UNCERTAIN",
+                "reason": "Window closed or became unreachable during restore verification",
+                "window": info.to_dict(automation_allowed=True),
+            }
+        verified = bool(not updated.is_minimized and not updated.is_maximized)
+        return {
+            "tier": "NATIVE",
+            "restored": verified,
+            "verified": verified,
+            "verification_status": "VERIFIED" if verified else "PARTIAL",
+            "window": updated.to_dict(automation_allowed=True),
+        }
+
+    def move_window(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        hwnd: int,
+        x: int,
+        y: int,
+    ) -> dict[str, Any]:
+        """Move an authorized non-minimized window to validated screen coordinates and verify."""
+        info = self.resolve_authorized_window(tenant_id=tenant_id, user_id=user_id, hwnd=hwnd)
+        self._assert_window_manipulable(info)
+        if info.is_minimized:
+            raise CompanionOperationError(
+                f"Window handle {info.hwnd} is minimized; call desktop.restore_window before moving",
+                error_code="DESKTOP_WINDOW_MINIMIZED",
+                status_code=409,
+            )
+
+        bounds = self._virtual_screen_bounds()
+        tx, ty = int(x), int(y)
+        # Keep the window origin strictly inside the visible virtual screen (prevent off-screen smuggling).
+        if tx < bounds["left"] - 64 or tx > bounds["right"] - 64 or ty < bounds["top"] - 64 or ty > bounds["bottom"] - 64:
+            raise CompanionOperationError(
+                (
+                    f"Target position ({tx}, {ty}) is outside valid virtual screen bounds "
+                    f"[{bounds['left']}..{bounds['right']}, {bounds['top']}..{bounds['bottom']}]"
+                ),
+                error_code="DESKTOP_INVALID_WINDOW_GEOMETRY",
+                status_code=400,
+            )
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        if info.is_maximized:
+            user32.ShowWindow(info.hwnd, _SW_RESTORE)
+            time.sleep(0.06)
+
+        ctypes.set_last_error(0)
+        ok = bool(
+            user32.SetWindowPos(
+                info.hwnd,
+                0,
+                tx,
+                ty,
+                0,
+                0,
+                _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE,
+            )
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            raise CompanionOperationError(
+                f"Win32 SetWindowPos move failed for hwnd={info.hwnd} (error={err})",
+                error_code="DESKTOP_WINDOW_MOVE_FAILED",
+                status_code=500,
+            )
+
+        time.sleep(0.08)
+        updated = _read_window_info(info.hwnd)
+        if updated is None:
+            return {
+                "tier": "NATIVE",
+                "moved": False,
+                "verified": False,
+                "verification_status": "UNCERTAIN",
+                "requested": {"x": tx, "y": ty},
+                "window": info.to_dict(automation_allowed=True),
+            }
+        dx = abs(int(updated.rect["left"]) - tx)
+        dy = abs(int(updated.rect["top"]) - ty)
+        verified = dx <= _GEOMETRY_TOLERANCE_PX and dy <= _GEOMETRY_TOLERANCE_PX
+        return {
+            "tier": "NATIVE",
+            "moved": True,
+            "verified": verified,
+            "verification_status": "VERIFIED" if verified else "PARTIAL",
+            "requested": {"x": tx, "y": ty},
+            "window": updated.to_dict(automation_allowed=True),
+        }
+
+    def resize_window(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        hwnd: int,
+        width: int,
+        height: int,
+    ) -> dict[str, Any]:
+        """Resize an authorized non-minimized window to validated dimensions and verify."""
+        info = self.resolve_authorized_window(tenant_id=tenant_id, user_id=user_id, hwnd=hwnd)
+        self._assert_window_manipulable(info)
+        if info.is_minimized:
+            raise CompanionOperationError(
+                f"Window handle {info.hwnd} is minimized; call desktop.restore_window before resizing",
+                error_code="DESKTOP_WINDOW_MINIMIZED",
+                status_code=409,
+            )
+
+        bounds = self._virtual_screen_bounds()
+        tw, th = int(width), int(height)
+        if (
+            tw < _MIN_WINDOW_DIM_PX
+            or th < _MIN_WINDOW_DIM_PX
+            or tw > bounds["width"]
+            or th > bounds["height"]
+        ):
+            raise CompanionOperationError(
+                (
+                    f"Target dimensions ({tw}x{th}) outside valid bounds "
+                    f"[{_MIN_WINDOW_DIM_PX}..{bounds['width']}] x [{_MIN_WINDOW_DIM_PX}..{bounds['height']}]"
+                ),
+                error_code="DESKTOP_INVALID_WINDOW_GEOMETRY",
+                status_code=400,
+            )
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        if info.is_maximized:
+            user32.ShowWindow(info.hwnd, _SW_RESTORE)
+            time.sleep(0.06)
+
+        ctypes.set_last_error(0)
+        ok = bool(
+            user32.SetWindowPos(
+                info.hwnd,
+                0,
+                0,
+                0,
+                tw,
+                th,
+                _SWP_NOMOVE | _SWP_NOZORDER | _SWP_NOACTIVATE,
+            )
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            raise CompanionOperationError(
+                f"Win32 SetWindowPos resize failed for hwnd={info.hwnd} (error={err})",
+                error_code="DESKTOP_WINDOW_RESIZE_FAILED",
+                status_code=500,
+            )
+
+        time.sleep(0.08)
+        updated = _read_window_info(info.hwnd)
+        if updated is None:
+            return {
+                "tier": "NATIVE",
+                "resized": False,
+                "verified": False,
+                "verification_status": "UNCERTAIN",
+                "requested": {"width": tw, "height": th},
+                "window": info.to_dict(automation_allowed=True),
+            }
+        dw = abs(int(updated.rect["width"]) - tw)
+        dh = abs(int(updated.rect["height"]) - th)
+        verified = dw <= _GEOMETRY_TOLERANCE_PX and dh <= _GEOMETRY_TOLERANCE_PX
+        return {
+            "tier": "NATIVE",
+            "resized": True,
+            "verified": verified,
+            "verification_status": "VERIFIED" if verified else "PARTIAL",
+            "requested": {"width": tw, "height": th},
             "window": updated.to_dict(automation_allowed=True),
         }
 

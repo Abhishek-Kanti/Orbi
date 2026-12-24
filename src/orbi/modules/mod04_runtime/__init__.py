@@ -106,6 +106,8 @@ from orbi.modules.mod04_runtime.prompts import (
     build_filesystem_guidance_section,
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
+    build_process_guidance_section,
+    build_screen_guidance_section,
 )
 from orbi.modules.mod04_runtime.runtime import AgentRuntime
 from orbi.modules.mod04_runtime.tool_discovery import (
@@ -208,6 +210,8 @@ __all__ = [
     "build_conversation_context_guidance_section",
     "build_desktop_guidance_section",
     "build_filesystem_guidance_section",
+    "build_process_guidance_section",
+    "build_screen_guidance_section",
     "cohere_tools_support_strict_mode",
     "estimate_input_tokens_with_safety_margin",
     "measure_system_prompt_sections",

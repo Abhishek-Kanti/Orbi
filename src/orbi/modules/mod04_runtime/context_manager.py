@@ -52,6 +52,8 @@ from orbi.modules.mod04_runtime.prompts import (
     build_filesystem_guidance_section,
     build_interactive_choice_guidance_section,
     build_memory_guidance_section,
+    build_process_guidance_section,
+    build_screen_guidance_section,
 )
 from orbi.modules.mod04_runtime.tool_outputs import RUNTIME_READ_TOOL_OUTPUT_ACTION
 from orbi.modules.mod06_agent_registry import AgentDefinition
@@ -934,6 +936,20 @@ class ContextManager:
         )
         if fs_section is not None:
             dynamic_sections.append(fs_section)
+        proc_section = build_process_guidance_section(
+            authorized_process_tool_ids=tuple(
+                sorted(tid for tid in authorized_set if tid.startswith("process."))
+            ),
+        )
+        if proc_section is not None:
+            dynamic_sections.append(proc_section)
+        scr_section = build_screen_guidance_section(
+            authorized_screen_tool_ids=tuple(
+                sorted(tid for tid in authorized_set if tid.startswith("screen."))
+            ),
+        )
+        if scr_section is not None:
+            dynamic_sections.append(scr_section)
         if tool_family_directory_section is not None:
             dynamic_sections.append(tool_family_directory_section)
         # Canonical deterministic order: guidance + tool family directory -> startup preferences ->

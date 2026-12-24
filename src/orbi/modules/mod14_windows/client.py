@@ -253,6 +253,67 @@ class WindowsCompanionClient:
             payload={"hwnd": int(hwnd)},
         )
 
+    def minimize_window(self, *, tenant_id: UUID, user_id: UUID, hwnd: int) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/windows/minimize",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={"hwnd": int(hwnd)},
+        )
+
+    def maximize_window(self, *, tenant_id: UUID, user_id: UUID, hwnd: int) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/windows/maximize",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={"hwnd": int(hwnd)},
+        )
+
+    def restore_window(self, *, tenant_id: UUID, user_id: UUID, hwnd: int) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/windows/restore",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={"hwnd": int(hwnd)},
+        )
+
+    def move_window(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        hwnd: int,
+        x: int,
+        y: int,
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/windows/move",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={"hwnd": int(hwnd), "x": int(x), "y": int(y)},
+        )
+
+    def resize_window(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        hwnd: int,
+        width: int,
+        height: int,
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/windows/resize",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={"hwnd": int(hwnd), "width": int(width), "height": int(height)},
+        )
+
     def close_window(
         self,
         *,
@@ -575,6 +636,262 @@ class WindowsCompanionClient:
             user_id=user_id,
             payload=payload,
         )
+
+    def process_list(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        name_contains: str | None = None,
+        status: str | None = None,
+        offset: int = 0,
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"offset": int(offset), "limit": int(limit)}
+        if name_contains is not None:
+            payload["name_contains"] = name_contains
+        if status is not None:
+            payload["status"] = status
+        return self._request(
+            method="POST",
+            path="/v1/process/list",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def process_inspect(self, *, tenant_id: UUID, user_id: UUID, pid: int) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/process/inspect",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={"pid": int(pid)},
+        )
+
+    def process_find_by_name(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        name: str,
+        match_mode: str = "contains",
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/process/find",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={"name": str(name), "match_mode": str(match_mode), "limit": int(limit)},
+        )
+
+    def process_get_metrics(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        pid: int,
+        sample_interval_ms: int = 200,
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/process/metrics",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={"pid": int(pid), "sample_interval_ms": int(sample_interval_ms)},
+        )
+
+    def process_wait(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        condition: str,
+        pid: int | None = None,
+        process_name: str | None = None,
+        expected_create_time_filetime: str | int | None = None,
+        timeout_seconds: float = 10.0,
+        poll_interval_ms: int = 150,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "condition": str(condition),
+            "timeout_seconds": float(timeout_seconds),
+            "poll_interval_ms": int(poll_interval_ms),
+        }
+        if pid is not None:
+            payload["pid"] = int(pid)
+        if process_name is not None:
+            payload["process_name"] = str(process_name)
+        if expected_create_time_filetime is not None:
+            payload["expected_create_time_filetime"] = str(expected_create_time_filetime)
+        return self._request(
+            method="POST",
+            path="/v1/process/wait",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def process_terminate(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        pid: int,
+        expected_process_name: str,
+        expected_create_time_filetime: str | int | None = None,
+        force: bool = False,
+        confirm_force: bool = False,
+        graceful_timeout_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "pid": int(pid),
+            "expected_process_name": str(expected_process_name),
+            "force": bool(force),
+            "confirm_force": bool(confirm_force),
+            "graceful_timeout_seconds": float(graceful_timeout_seconds),
+        }
+        if expected_create_time_filetime is not None:
+            payload["expected_create_time_filetime"] = str(expected_create_time_filetime)
+        return self._request(
+            method="POST",
+            path="/v1/process/terminate",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def screen_get_monitors(self, *, tenant_id: UUID, user_id: UUID) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/screen/monitors",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={},
+        )
+
+    def screen_capture(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        monitor_index: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if monitor_index is not None:
+            payload["monitor_index"] = int(monitor_index)
+        return self._request(
+            method="POST",
+            path="/v1/screen/capture",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def screen_capture_window(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        hwnd: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if hwnd is not None:
+            payload["hwnd"] = int(hwnd)
+        return self._request(
+            method="POST",
+            path="/v1/screen/capture-window",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload,
+        )
+
+    def screen_capture_region(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        left: int,
+        top: int,
+        width: int,
+        height: int,
+    ) -> dict[str, Any]:
+        return self._request(
+            method="POST",
+            path="/v1/screen/capture-region",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload={
+                "left": int(left),
+                "top": int(top),
+                "width": int(width),
+                "height": int(height),
+            },
+        )
+
+    def fetch_screen_artifact(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        artifact_id: str,
+    ) -> tuple[bytes, dict[str, str]]:
+        """Authenticated owner-scoped binary retrieval of a stored screenshot artifact."""
+        path = f"/v1/screen/artifacts/{str(artifact_id).strip()}"
+        headers = sign_companion_request(
+            secret=self._secret,
+            method="GET",
+            path=path,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            body=b"",
+        )
+        try:
+            with self._new_http_client() as client:
+                resp = client.get(path, headers=headers)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise CompanionUnavailableError(
+                f"Windows Companion unreachable at {self._base_url}: {type(exc).__name__}"
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise CompanionUncertainOutcomeError(
+                f"Windows Companion artifact request timed out ({path})",
+                error_code="DESKTOP_ACTION_TIMEOUT",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise CompanionUnavailableError(
+                f"Windows Companion unreachable at {self._base_url}: {type(exc).__name__}"
+            ) from exc
+
+        if resp.status_code == 200:
+            meta_headers = {
+                "content_type": resp.headers.get("content-type", "image/png"),
+                "artifact_id": resp.headers.get("x-orbi-artifact-id", str(artifact_id)),
+                "sha256": resp.headers.get("x-orbi-artifact-sha256", ""),
+                "width": resp.headers.get("x-orbi-artifact-width", ""),
+                "height": resp.headers.get("x-orbi-artifact-height", ""),
+            }
+            return resp.content, meta_headers
+
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {"message": resp.text[:300]}
+        detail = data.get("detail") if isinstance(data, dict) and isinstance(data.get("detail"), dict) else data
+        err_code = str(
+            (detail.get("error_code") if isinstance(detail, dict) else None)
+            or f"COMPANION_HTTP_{resp.status_code}"
+        )
+        err_msg = str(
+            (detail.get("message") if isinstance(detail, dict) else None)
+            or f"Companion returned HTTP {resp.status_code}"
+        )
+        if resp.status_code == 423 or err_code == "COMPANION_KILL_SWITCH_ACTIVE":
+            raise CompanionKillSwitchError(err_msg)
+        if resp.status_code in (401, 403):
+            raise CompanionSecurityError(err_msg, error_code=err_code, status_code=resp.status_code)
+        raise CompanionOperationError(err_msg, error_code=err_code, status_code=resp.status_code)
 
     def engage_kill_switch(
         self,

@@ -426,3 +426,48 @@ def build_filesystem_guidance_section(
             "error honestly instead of guessing."
         ),
     )
+
+
+def build_process_guidance_section(
+    *,
+    authorized_process_tool_ids: Sequence[str],
+) -> PromptSection | None:
+    """Build conditional runtime guidance when governed ``process.*`` tools are authorized."""
+    proc_ids = tuple(
+        sorted({str(tid).strip() for tid in authorized_process_tool_ids if str(tid).startswith("process.")})
+    )
+    if not proc_ids:
+        return None
+    return PromptSection(
+        title="Process Management Guidance",
+        content=(
+            "- You have governed Windows process tools (`process.list`, `process.inspect`, "
+            "`process.find_by_name`, `process.get_metrics`, `process.wait`, `process.terminate`).\n"
+            "- Always inspect or find the exact process first to verify `pid`, `process_name`, and "
+            "`create_time_filetime` before calling `process.terminate`.\n"
+            "- `process.terminate` attempts graceful termination first and requires ADR-004 human "
+            "approval; critical OS, security, and Companion processes are protected and cannot be terminated."
+        ),
+    )
+
+
+def build_screen_guidance_section(
+    *,
+    authorized_screen_tool_ids: Sequence[str],
+) -> PromptSection | None:
+    """Build conditional runtime guidance when governed ``screen.*`` tools are authorized."""
+    scr_ids = tuple(
+        sorted({str(tid).strip() for tid in authorized_screen_tool_ids if str(tid).startswith("screen.")})
+    )
+    if not scr_ids:
+        return None
+    return PromptSection(
+        title="Screen Capture Guidance",
+        content=(
+            "- You have governed screenshot tools (`screen.get_monitors`, `screen.capture`, "
+            "`screen.capture_window`, `screen.capture_region`).\n"
+            "- Captures return compact metadata and a secure owner-scoped `artifact` reference "
+            "(never raw image bytes in prompt context); report artifact dimensions, timestamp, "
+            "and target accurately without fabricating visual contents."
+        ),
+    )

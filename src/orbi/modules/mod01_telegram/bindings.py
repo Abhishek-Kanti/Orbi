@@ -36,9 +36,13 @@ from orbi.modules.mod13_browser import (
 from orbi.modules.mod14_windows import (
     ALL_DESKTOP_TOOL_IDS,
     ALL_FS_TOOL_IDS,
+    ALL_PROCESS_TOOL_IDS,
+    ALL_SCREEN_TOOL_IDS,
     WindowsCompanionClient,
     default_desktop_resource_for_user,
     default_fs_resource_for_user,
+    default_process_resource_for_user,
+    default_screen_resource_for_user,
     register_windows_companion_tools,
 )
 from orbi.modules.mod15_audit import AuditOutcome, AuditService
@@ -389,48 +393,50 @@ def provision_user_desktop_access(
     actor: str = "system:owner_bootstrap",
     correlation_id: UUID | None = None,
 ) -> str:
-    """Provision per-user desktop & filesystem resources and OpenFGA tuples for MOD-14 tools."""
+    """Provision per-user desktop, filesystem, process, & screen resources and OpenFGA tuples for MOD-14 tools."""
     desktop_res = default_desktop_resource_for_user(user_id)
     fs_res = default_fs_resource_for_user(user_id)
-    tuples: list[TupleKey] = [
-        TupleKey(
-            user=f"tenant:{tenant_id}",
-            relation="tenant",
-            object=f"resource:{desktop_res}",
-        ),
-        TupleKey(
-            user=f"user:{user_id}",
-            relation="owner",
-            object=f"resource:{desktop_res}",
-        ),
-        TupleKey(
-            user=f"tenant:{tenant_id}",
-            relation="tenant",
-            object=f"resource:{fs_res}",
-        ),
-        TupleKey(
-            user=f"user:{user_id}",
-            relation="owner",
-            object=f"resource:{fs_res}",
-        ),
-    ]
-    for tid in (*ALL_DESKTOP_TOOL_IDS, *ALL_FS_TOOL_IDS):
-        tuples.extend(
-            [
-                TupleKey(user=f"agent:{agent_id}", relation="allowed_agent", object=f"tool:{tid}"),
-                TupleKey(user=f"user:{user_id}", relation="allowed_user", object=f"tool:{tid}"),
-                TupleKey(
-                    user=f"instance:{instance_id}",
-                    relation="allowed_instance",
-                    object=f"tool:{tid}",
-                ),
-            ]
-        )
-    authz_service.register_entity_tuples(
-        writes=tuples,
-        actor=actor,
-        correlation_id=correlation_id,
-    )
+    process_res = default_process_resource_for_user(user_id)
+    screen_res = default_screen_resource_for_user(user_id)
+    # Provision each capability family in bounded batches so each OpenFGA /write stays well under
+    # OpenFGA's 100-operation per-request entity limit.
+    max_batch_size = 80
+    for res_id, tool_ids in (
+        (desktop_res, ALL_DESKTOP_TOOL_IDS),
+        (fs_res, ALL_FS_TOOL_IDS),
+        (process_res, ALL_PROCESS_TOOL_IDS),
+        (screen_res, ALL_SCREEN_TOOL_IDS),
+    ):
+        batch_tuples: list[TupleKey] = [
+            TupleKey(
+                user=f"tenant:{tenant_id}",
+                relation="tenant",
+                object=f"resource:{res_id}",
+            ),
+            TupleKey(
+                user=f"user:{user_id}",
+                relation="owner",
+                object=f"resource:{res_id}",
+            ),
+        ]
+        for tid in tool_ids:
+            batch_tuples.extend(
+                [
+                    TupleKey(user=f"agent:{agent_id}", relation="allowed_agent", object=f"tool:{tid}"),
+                    TupleKey(user=f"user:{user_id}", relation="allowed_user", object=f"tool:{tid}"),
+                    TupleKey(
+                        user=f"instance:{instance_id}",
+                        relation="allowed_instance",
+                        object=f"tool:{tid}",
+                    ),
+                ]
+            )
+        for offset in range(0, len(batch_tuples), max_batch_size):
+            authz_service.register_entity_tuples(
+                writes=batch_tuples[offset : offset + max_batch_size],
+                actor=actor,
+                correlation_id=correlation_id,
+            )
     return desktop_res
 
 
@@ -587,6 +593,8 @@ def bootstrap_initial_owner(
         )
         configured_tool_ids.extend(ALL_DESKTOP_TOOL_IDS)
         configured_tool_ids.extend(ALL_FS_TOOL_IDS)
+        configured_tool_ids.extend(ALL_PROCESS_TOOL_IDS)
+        configured_tool_ids.extend(ALL_SCREEN_TOOL_IDS)
 
     agent_registry.register_agent(
         AgentDefinition(

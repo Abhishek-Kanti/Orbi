@@ -113,6 +113,8 @@ _SYSTEM_SECTION_HEADER_MAP: dict[str, str] = {
     "[Interactive Choice Guidance]": "guidance",
     "[Desktop Automation Guidance]": "guidance",
     "[Filesystem Inspection Guidance]": "guidance",
+    "[Process Management Guidance]": "guidance",
+    "[Screen Capture Guidance]": "guidance",
     "[Available Tool Families]": "tool_directory",
     "[User Preferences & Profile (Persistent Memory)]": "startup_preferences",
     "[Relevant Persistent Memories]": "task_memories",

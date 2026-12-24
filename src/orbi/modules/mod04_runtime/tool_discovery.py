@@ -34,8 +34,10 @@ _KNOWN_FAMILY_DESCRIPTIONS: dict[str, str] = {
     "utility": "Core local utility tools (time/date)",
     "notes": "Personal notes and scratchpad lists",
     "memory": "MOD-10 long-term personal memory search and curation",
-    "desktop": "Windows desktop Native/UIA/Vision automation via Windows Companion",
+    "desktop": "Windows desktop Native/UIA/Vision automation and window management via Windows Companion",
     "fs": "Governed read-only local filesystem metadata inspection (Downloads, Documents, Desktop)",
+    "process": "Governed Windows process inspection, CPU/memory metrics, waiting, and safe termination",
+    "screen": "Governed desktop, window, and region screenshot capture with owner-scoped artifact refs",
     "browser": "Playwright web browser navigation, extraction, screenshots, and form actions",
 }
 
@@ -44,13 +46,24 @@ _GOAL_PREACTIVATE_PATTERNS: dict[str, re.Pattern[str]] = {
         r"\b(notepad|calculator|calc(?:\.exe)?|task\s*manager|taskmgr(?:\.exe)?|"
         r"file\s*explorer|explorer(?:\.exe)?|microsoft\s*edge|msedge|vs\s*code|vscode|"
         r"docker\s*desktop|antigravity|desktop|windows|window|currently\s+open|"
-        r"running\s+apps?|open\s+apps?|close\s+window|uia|companion|gui|win32|"
+        r"running\s+apps?|open\s+apps?|close\s+window|minimize|maximize|restore\s+window|"
+        r"move\s+window|resize\s+window|uia|companion|gui|win32|"
         r"launch\s+app|visual\s+button|canvas)\b",
         re.IGNORECASE,
     ),
     "fs": re.compile(
         r"\b(downloads?|documents?|desktop\s+folder|most\s+recent\s+file|latest\s+file|"
         r"newest\s+file|recent\s+files?|files?\s+in|list\s+files|folder|directory|file\s+metadata)\b",
+        re.IGNORECASE,
+    ),
+    "process": re.compile(
+        r"\b(process(?:es)?|pid|cpu\s+usage|memory\s+usage|ram\s+usage|terminate\s+process|"
+        r"kill\s+process|running\s+process(?:es)?|process\s+metrics|wait\s+for\s+process)\b",
+        re.IGNORECASE,
+    ),
+    "screen": re.compile(
+        r"\b(screenshot|screen\s*shot|capture\s+(?:the\s+)?(?:screen|desktop|window|region|monitor)|"
+        r"take\s+a?\s*screenshot|monitors?|displays?)\b",
         re.IGNORECASE,
     ),
     "browser": re.compile(

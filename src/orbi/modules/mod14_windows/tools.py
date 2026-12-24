@@ -34,6 +34,11 @@ DESKTOP_LIST_WINDOWS_ID = "desktop.list_windows"
 DESKTOP_INSPECT_WINDOW_ID = "desktop.inspect_window"
 DESKTOP_LAUNCH_APP_ID = "desktop.launch_app"
 DESKTOP_ACTIVATE_WINDOW_ID = "desktop.activate_window"
+DESKTOP_MINIMIZE_WINDOW_ID = "desktop.minimize_window"
+DESKTOP_MAXIMIZE_WINDOW_ID = "desktop.maximize_window"
+DESKTOP_RESTORE_WINDOW_ID = "desktop.restore_window"
+DESKTOP_MOVE_WINDOW_ID = "desktop.move_window"
+DESKTOP_RESIZE_WINDOW_ID = "desktop.resize_window"
 DESKTOP_CLOSE_WINDOW_ID = "desktop.close_window"
 DESKTOP_INSPECT_CONTROLS_ID = "desktop.inspect_controls"
 DESKTOP_CLICK_CONTROL_ID = "desktop.click_control"
@@ -49,11 +54,28 @@ FS_LIST_DIRECTORY_ID = "fs.list_directory"
 FS_GET_FILE_METADATA_ID = "fs.get_file_metadata"
 FS_GET_LATEST_FILE_ID = "fs.get_latest_file"
 
+PROCESS_LIST_ID = "process.list"
+PROCESS_INSPECT_ID = "process.inspect"
+PROCESS_FIND_BY_NAME_ID = "process.find_by_name"
+PROCESS_GET_METRICS_ID = "process.get_metrics"
+PROCESS_WAIT_ID = "process.wait"
+PROCESS_TERMINATE_ID = "process.terminate"
+
+SCREEN_GET_MONITORS_ID = "screen.get_monitors"
+SCREEN_CAPTURE_ID = "screen.capture"
+SCREEN_CAPTURE_WINDOW_ID = "screen.capture_window"
+SCREEN_CAPTURE_REGION_ID = "screen.capture_region"
+
 ALL_DESKTOP_TOOL_IDS: tuple[str, ...] = (
     DESKTOP_LIST_WINDOWS_ID,
     DESKTOP_INSPECT_WINDOW_ID,
     DESKTOP_LAUNCH_APP_ID,
     DESKTOP_ACTIVATE_WINDOW_ID,
+    DESKTOP_MINIMIZE_WINDOW_ID,
+    DESKTOP_MAXIMIZE_WINDOW_ID,
+    DESKTOP_RESTORE_WINDOW_ID,
+    DESKTOP_MOVE_WINDOW_ID,
+    DESKTOP_RESIZE_WINDOW_ID,
     DESKTOP_CLOSE_WINDOW_ID,
     DESKTOP_INSPECT_CONTROLS_ID,
     DESKTOP_CLICK_CONTROL_ID,
@@ -72,7 +94,25 @@ ALL_FS_TOOL_IDS: tuple[str, ...] = (
     FS_GET_LATEST_FILE_ID,
 )
 
-ALL_COMPANION_TOOL_IDS: tuple[str, ...] = ALL_DESKTOP_TOOL_IDS + ALL_FS_TOOL_IDS
+ALL_PROCESS_TOOL_IDS: tuple[str, ...] = (
+    PROCESS_LIST_ID,
+    PROCESS_INSPECT_ID,
+    PROCESS_FIND_BY_NAME_ID,
+    PROCESS_GET_METRICS_ID,
+    PROCESS_WAIT_ID,
+    PROCESS_TERMINATE_ID,
+)
+
+ALL_SCREEN_TOOL_IDS: tuple[str, ...] = (
+    SCREEN_GET_MONITORS_ID,
+    SCREEN_CAPTURE_ID,
+    SCREEN_CAPTURE_WINDOW_ID,
+    SCREEN_CAPTURE_REGION_ID,
+)
+
+ALL_COMPANION_TOOL_IDS: tuple[str, ...] = (
+    ALL_DESKTOP_TOOL_IDS + ALL_FS_TOOL_IDS + ALL_PROCESS_TOOL_IDS + ALL_SCREEN_TOOL_IDS
+)
 
 
 def default_desktop_resource_for_user(user_id: UUID) -> str:
@@ -83,6 +123,16 @@ def default_desktop_resource_for_user(user_id: UUID) -> str:
 def default_fs_resource_for_user(user_id: UUID) -> str:
     """Return canonical per-user governed filesystem resource ID for MOD-08 / OpenFGA checks."""
     return f"fs_user_{user_id.hex}"
+
+
+def default_process_resource_for_user(user_id: UUID) -> str:
+    """Return canonical per-user process management resource ID for MOD-08 / OpenFGA checks."""
+    return f"process_user_{user_id.hex}"
+
+
+def default_screen_resource_for_user(user_id: UUID) -> str:
+    """Return canonical per-user screen capture resource ID for MOD-08 / OpenFGA checks."""
+    return f"screen_user_{user_id.hex}"
 
 
 _WINDOW_SCHEMA: dict[str, Any] = {
@@ -96,6 +146,7 @@ _WINDOW_SCHEMA: dict[str, Any] = {
         "rect": {"type": "object"},
         "is_foreground": {"type": "boolean"},
         "is_minimized": {"type": "boolean"},
+        "is_maximized": {"type": "boolean"},
         "is_enabled": {"type": "boolean"},
         "is_visible": {"type": "boolean"},
         "is_cloaked": {"type": "boolean"},
@@ -106,6 +157,23 @@ _WINDOW_SCHEMA: dict[str, Any] = {
         "automation_allowed": {"type": "boolean"},
     },
     "required": ["hwnd", "pid", "title", "process_name"],
+}
+
+_ARTIFACT_REF_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "artifact_id": {"type": "string"},
+        "retrieval_path": {"type": "string"},
+        "capture_kind": {"type": "string"},
+        "content_type": {"type": "string"},
+        "width": {"type": "integer"},
+        "height": {"type": "integer"},
+        "bytes_size": {"type": "integer"},
+        "sha256": {"type": "string"},
+        "captured_at": {"type": "string"},
+        "expires_at": {"type": "string"},
+    },
+    "required": ["artifact_id", "retrieval_path", "content_type", "width", "height", "bytes_size", "sha256"],
 }
 
 _CONTROL_TARGET_PROPS: dict[str, Any] = {
@@ -177,7 +245,7 @@ def build_desktop_list_windows_definition() -> ToolDefinition:
 def build_desktop_inspect_window_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_INSPECT_WINDOW_ID,
-        tool_version="1.1.0",
+        tool_version="1.2.0",
         display_name="Desktop Inspect Window",
         description="Inspect native metadata for an authorized window (or active foreground window).",
         adapter_type=AdapterType.WINDOWS_COMPANION,
@@ -208,7 +276,7 @@ def build_desktop_inspect_window_definition() -> ToolDefinition:
 def build_desktop_launch_app_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_LAUNCH_APP_ID,
-        tool_version="1.1.0",
+        tool_version="1.2.0",
         display_name="Desktop Launch App",
         description=(
             "Launch an allowlisted Windows app (e.g. Notepad, Calculator, File Explorer, "
@@ -250,7 +318,7 @@ def build_desktop_launch_app_definition() -> ToolDefinition:
 def build_desktop_activate_window_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_ACTIVATE_WINDOW_ID,
-        tool_version="1.1.0",
+        tool_version="1.2.0",
         display_name="Desktop Activate Window",
         description="Restore and bring an authorized running application window to the foreground.",
         adapter_type=AdapterType.WINDOWS_COMPANION,
@@ -275,6 +343,184 @@ def build_desktop_activate_window_definition() -> ToolDefinition:
                 "window": _WINDOW_SCHEMA,
             },
             "required": ["tier", "activated", "window"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_desktop_minimize_window_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=DESKTOP_MINIMIZE_WINDOW_ID,
+        tool_version="1.0.0",
+        display_name="Desktop Minimize Window",
+        description="Minimize an authorized visible application window and verify iconic state.",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.LOW_RISK_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {"hwnd": {"type": "integer", "minimum": 1}},
+            "required": ["hwnd"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "minimized": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "verification_status": {"type": "string"},
+                "reason": {"type": "string"},
+                "window": _WINDOW_SCHEMA,
+            },
+            "required": ["tier", "minimized", "verified", "verification_status", "window"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_desktop_maximize_window_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=DESKTOP_MAXIMIZE_WINDOW_ID,
+        tool_version="1.0.0",
+        display_name="Desktop Maximize Window",
+        description="Maximize an authorized application window and verify zoomed state.",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.LOW_RISK_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {"hwnd": {"type": "integer", "minimum": 1}},
+            "required": ["hwnd"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "maximized": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "verification_status": {"type": "string"},
+                "reason": {"type": "string"},
+                "window": _WINDOW_SCHEMA,
+            },
+            "required": ["tier", "maximized", "verified", "verification_status", "window"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_desktop_restore_window_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=DESKTOP_RESTORE_WINDOW_ID,
+        tool_version="1.0.0",
+        display_name="Desktop Restore Window",
+        description="Restore a minimized or maximized authorized window to normal bounds and verify.",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.LOW_RISK_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {"hwnd": {"type": "integer", "minimum": 1}},
+            "required": ["hwnd"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "restored": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "verification_status": {"type": "string"},
+                "reason": {"type": "string"},
+                "window": _WINDOW_SCHEMA,
+            },
+            "required": ["tier", "restored", "verified", "verification_status", "window"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_desktop_move_window_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=DESKTOP_MOVE_WINDOW_ID,
+        tool_version="1.0.0",
+        display_name="Desktop Move Window",
+        description="Move an authorized non-minimized window to validated screen coordinates and verify.",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.LOW_RISK_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "hwnd": {"type": "integer", "minimum": 1},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+            },
+            "required": ["hwnd", "x", "y"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "moved": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "verification_status": {"type": "string"},
+                "requested": {"type": "object"},
+                "window": _WINDOW_SCHEMA,
+            },
+            "required": ["tier", "moved", "verified", "verification_status", "window"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_desktop_resize_window_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=DESKTOP_RESIZE_WINDOW_ID,
+        tool_version="1.0.0",
+        display_name="Desktop Resize Window",
+        description="Resize an authorized non-minimized window to validated dimensions and verify.",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.LOW_RISK_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "hwnd": {"type": "integer", "minimum": 1},
+                "width": {"type": "integer", "minimum": 100, "maximum": 7680},
+                "height": {"type": "integer", "minimum": 100, "maximum": 4320},
+            },
+            "required": ["hwnd", "width", "height"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "resized": {"type": "boolean"},
+                "verified": {"type": "boolean"},
+                "verification_status": {"type": "string"},
+                "requested": {"type": "object"},
+                "window": _WINDOW_SCHEMA,
+            },
+            "required": ["tier", "resized", "verified", "verification_status", "window"],
             "additionalProperties": False,
         },
     )
@@ -320,7 +566,7 @@ def build_desktop_close_window_definition() -> ToolDefinition:
 def build_desktop_inspect_controls_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_INSPECT_CONTROLS_ID,
-        tool_version="1.1.0",
+        tool_version="1.2.0",
         display_name="Desktop Inspect UIA Controls",
         description=(
             "Inspect accessible Windows UI Automation (UIA) controls in an authorized window and "
@@ -555,7 +801,7 @@ def build_desktop_select_item_definition() -> ToolDefinition:
 def build_desktop_inspect_visual_target_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_INSPECT_VISUAL_TARGET_ID,
-        tool_version="1.1.0",
+        tool_version="1.2.0",
         display_name="Desktop Inspect Visual Target (Vision Fallback)",
         description=(
             "Tier 3 Vision fallback ONLY when Native and UIA cannot locate a custom-rendered control. "
@@ -821,6 +1067,381 @@ def build_fs_get_latest_file_definition() -> ToolDefinition:
     )
 
 
+def build_process_list_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=PROCESS_LIST_ID,
+        tool_version="1.0.0",
+        display_name="Process List",
+        description="Enumerate running Windows processes with bounded pagination, status, and accessibility metadata.",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name_contains": {"type": "string", "minLength": 1, "maxLength": 128},
+                "status": {"type": "string", "enum": ["running", "exited"]},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 10000},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "processes": {"type": "array"},
+                "count": {"type": "integer"},
+                "total_matched": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "has_more": {"type": "boolean"},
+                "next_offset": {"type": ["integer", "null"]},
+                "accessible_count": {"type": "integer"},
+                "inaccessible_count": {"type": "integer"},
+                "enumeration_complete": {"type": "boolean"},
+            },
+            "required": ["tier", "processes", "count", "total_matched", "enumeration_complete"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_process_inspect_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=PROCESS_INSPECT_ID,
+        tool_version="1.0.0",
+        display_name="Process Inspect",
+        description="Inspect a specific Windows process by PID (executable, creation identity, memory, CPU, protection).",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {"pid": {"type": "integer", "minimum": 1}},
+            "required": ["pid"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {"tier": {"type": "string"}, "process": {"type": "object"}},
+            "required": ["tier", "process"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_process_find_by_name_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=PROCESS_FIND_BY_NAME_ID,
+        tool_version="1.0.0",
+        display_name="Process Find By Name",
+        description="Find running Windows processes by executable name or common app alias (exact or substring).",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 128},
+                "match_mode": {"type": "string", "enum": ["contains", "exact"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "query": {"type": "string"},
+                "match_mode": {"type": "string"},
+                "processes": {"type": "array"},
+                "count": {"type": "integer"},
+                "total_matched": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+            },
+            "required": ["tier", "query", "processes", "count"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_process_get_metrics_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=PROCESS_GET_METRICS_ID,
+        tool_version="1.0.0",
+        display_name="Process Get Metrics",
+        description="Retrieve memory and CPU metrics (instantaneous cumulative or interval-sampled) for a PID.",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "pid": {"type": "integer", "minimum": 1},
+                "sample_interval_ms": {"type": "integer", "minimum": 0, "maximum": 2000},
+            },
+            "required": ["pid"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "pid": {"type": "integer"},
+                "process_name": {"type": "string"},
+                "accessible": {"type": "boolean"},
+                "inaccessible_reason": {"type": "string"},
+                "status": {"type": "string"},
+                "cpu_measurement_mode": {"type": "string"},
+                "sample_interval_ms": {"type": "integer"},
+                "logical_cpu_count": {"type": "integer"},
+                "metrics": {"type": "object"},
+            },
+            "required": ["tier", "pid", "accessible", "cpu_measurement_mode", "metrics"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_process_wait_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=PROCESS_WAIT_ID,
+        tool_version="1.0.0",
+        display_name="Process Wait",
+        description="Bounded poll waiting for a process (by PID or name) to appear or exit.",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "condition": {"type": "string", "enum": ["appear", "exit"]},
+                "pid": {"type": "integer", "minimum": 1},
+                "process_name": {"type": "string", "minLength": 1, "maxLength": 128},
+                "expected_create_time_filetime": {"type": "string", "pattern": "^[0-9]{1,22}$"},
+                "timeout_seconds": {"type": "number", "minimum": 0.2, "maximum": 20.0},
+                "poll_interval_ms": {"type": "integer", "minimum": 50, "maximum": 1000},
+            },
+            "required": ["condition"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "condition": {"type": "string"},
+                "satisfied": {"type": "boolean"},
+                "timed_out": {"type": "boolean"},
+                "elapsed_ms": {"type": "number"},
+                "process": {"type": ["object", "null"]},
+            },
+            "required": ["tier", "condition", "satisfied", "timed_out", "elapsed_ms"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_process_terminate_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=PROCESS_TERMINATE_ID,
+        tool_version="1.0.0",
+        display_name="Process Terminate",
+        description=(
+            "Gracefully terminate an authorized non-protected process bound by PID and exact "
+            "expected_process_name (optional forced kill requires force=True, confirm_force=True, "
+            "and expected_create_time_filetime). Requires ADR-004 human approval."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.SENSITIVE_WRITE,
+        required_resource_relation=ResourceRelation.WRITER,
+        idempotent=False,
+        external_idempotency_mode=ExternalIdempotencyMode.NON_IDEMPOTENT_NO_RECONCILE,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "pid": {"type": "integer", "minimum": 1},
+                "expected_process_name": {"type": "string", "minLength": 1, "maxLength": 128},
+                "expected_create_time_filetime": {"type": "string", "pattern": "^[0-9]{1,22}$"},
+                "force": {"type": "boolean"},
+                "confirm_force": {"type": "boolean"},
+                "graceful_timeout_seconds": {"type": "number", "minimum": 0.5, "maximum": 15.0},
+            },
+            "required": ["pid", "expected_process_name"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "pid": {"type": "integer"},
+                "process_name": {"type": "string"},
+                "create_time_filetime": {"type": ["string", "null"]},
+                "terminated": {"type": "boolean"},
+                "already_exited": {"type": "boolean"},
+                "method": {"type": "string"},
+                "force_used": {"type": "boolean"},
+                "requires_force": {"type": "boolean"},
+            },
+            "required": ["tier", "pid", "process_name", "terminated", "method", "force_used"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_screen_get_monitors_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=SCREEN_GET_MONITORS_ID,
+        tool_version="1.0.0",
+        display_name="Screen Get Monitors",
+        description="Enumerate connected display monitors, primary display, and virtual desktop bounds.",
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "monitors": {"type": "array"},
+                "monitor_count": {"type": "integer"},
+                "virtual_screen": {"type": "object"},
+            },
+            "required": ["tier", "monitors", "monitor_count", "virtual_screen"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_screen_capture_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=SCREEN_CAPTURE_ID,
+        tool_version="1.0.0",
+        display_name="Screen Capture Desktop",
+        description=(
+            "Capture a desktop monitor (1..N) or full virtual desktop (0) and return a secure "
+            "owner-scoped artifact reference (never raw image bytes in LLM context)."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {"monitor_index": {"type": "integer", "minimum": 0, "maximum": 32}},
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "capture_kind": {"type": "string"},
+                "monitor": {"type": "object"},
+                "artifact": _ARTIFACT_REF_SCHEMA,
+            },
+            "required": ["tier", "capture_kind", "monitor", "artifact"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_screen_capture_window_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=SCREEN_CAPTURE_WINDOW_ID,
+        tool_version="1.0.0",
+        display_name="Screen Capture Window",
+        description=(
+            "Capture a specific authorized visible window and return a secure owner-scoped "
+            "artifact reference. Rejects minimized, hidden, sensitive, or unauthorized windows."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {"hwnd": {"type": "integer", "minimum": 1}},
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "capture_kind": {"type": "string"},
+                "capture_method": {"type": "string"},
+                "window": _WINDOW_SCHEMA,
+                "artifact": _ARTIFACT_REF_SCHEMA,
+            },
+            "required": ["tier", "capture_kind", "window", "artifact"],
+            "additionalProperties": False,
+        },
+    )
+
+
+def build_screen_capture_region_definition() -> ToolDefinition:
+    return ToolDefinition(
+        tool_id=SCREEN_CAPTURE_REGION_ID,
+        tool_version="1.0.0",
+        display_name="Screen Capture Region",
+        description=(
+            "Capture a validated screen rectangle within virtual desktop bounds and return a "
+            "secure owner-scoped artifact reference."
+        ),
+        adapter_type=AdapterType.WINDOWS_COMPANION,
+        isolation_zone=IsolationZone.ZONE_3_WINDOWS,
+        sensitivity_tier=SensitivityTier.READ_ONLY,
+        required_resource_relation=ResourceRelation.READER,
+        idempotent=True,
+        external_idempotency_mode=ExternalIdempotencyMode.PROVIDER_IDEMPOTENCY_KEY,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "left": {"type": "integer"},
+                "top": {"type": "integer"},
+                "width": {"type": "integer", "minimum": 16, "maximum": 4096},
+                "height": {"type": "integer", "minimum": 16, "maximum": 4096},
+            },
+            "required": ["left", "top", "width", "height"],
+            "additionalProperties": False,
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string"},
+                "capture_kind": {"type": "string"},
+                "region": {"type": "object"},
+                "artifact": _ARTIFACT_REF_SCHEMA,
+            },
+            "required": ["tier", "capture_kind", "region", "artifact"],
+            "additionalProperties": False,
+        },
+    )
+
+
 def build_desktop_kill_switch_definition() -> ToolDefinition:
     return ToolDefinition(
         tool_id=DESKTOP_KILL_SWITCH_ID,
@@ -895,12 +1516,17 @@ def register_windows_companion_tools(
     actor: str = "system:windows_companion_tools",
     correlation_id: UUID | None = None,
 ) -> dict[str, ToolDefinition]:
-    """Register all 12 MOD-14 desktop tools in MOD-07 and bind their HTTP adapters into MOD-08."""
+    """Register all 32 MOD-14 desktop, filesystem, process, and screen tools in MOD-07 and bind their HTTP adapters into MOD-08."""
     definitions = (
         build_desktop_list_windows_definition(),
         build_desktop_inspect_window_definition(),
         build_desktop_launch_app_definition(),
         build_desktop_activate_window_definition(),
+        build_desktop_minimize_window_definition(),
+        build_desktop_maximize_window_definition(),
+        build_desktop_restore_window_definition(),
+        build_desktop_move_window_definition(),
+        build_desktop_resize_window_definition(),
         build_desktop_close_window_definition(),
         build_desktop_inspect_controls_definition(),
         build_desktop_click_control_definition(),
@@ -914,6 +1540,16 @@ def register_windows_companion_tools(
         build_fs_list_directory_definition(),
         build_fs_get_file_metadata_definition(),
         build_fs_get_latest_file_definition(),
+        build_process_list_definition(),
+        build_process_inspect_definition(),
+        build_process_find_by_name_definition(),
+        build_process_get_metrics_definition(),
+        build_process_wait_definition(),
+        build_process_terminate_definition(),
+        build_screen_get_monitors_definition(),
+        build_screen_capture_definition(),
+        build_screen_capture_window_definition(),
+        build_screen_capture_region_definition(),
     )
     registered: dict[str, ToolDefinition] = {}
     for definition in definitions:
@@ -969,6 +1605,65 @@ def register_windows_companion_tools(
                 tenant_id=ctx.tenant_id,
                 user_id=ctx.actor_user_id,
                 hwnd=int(args["hwnd"]),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        DESKTOP_MINIMIZE_WINDOW_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.minimize_window(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                hwnd=int(args["hwnd"]),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        DESKTOP_MAXIMIZE_WINDOW_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.maximize_window(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                hwnd=int(args["hwnd"]),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        DESKTOP_RESTORE_WINDOW_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.restore_window(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                hwnd=int(args["hwnd"]),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        DESKTOP_MOVE_WINDOW_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.move_window(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                hwnd=int(args["hwnd"]),
+                x=int(args["x"]),
+                y=int(args["y"]),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        DESKTOP_RESIZE_WINDOW_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.resize_window(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                hwnd=int(args["hwnd"]),
+                width=int(args["width"]),
+                height=int(args["height"]),
             ),
             allow_retry=True,
         ),
@@ -1134,6 +1829,142 @@ def register_windows_companion_tools(
                 extension=str(args["extension"]) if args.get("extension") else None,
                 include_directories=bool(args.get("include_directories", False)),
                 limit=int(args.get("limit", 1)),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        PROCESS_LIST_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.process_list(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                name_contains=str(args["name_contains"]) if args.get("name_contains") else None,
+                status=str(args["status"]) if args.get("status") else None,
+                offset=int(args.get("offset", 0)),
+                limit=int(args.get("limit", 40)),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        PROCESS_INSPECT_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.process_inspect(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                pid=int(args["pid"]),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        PROCESS_FIND_BY_NAME_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.process_find_by_name(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                name=str(args["name"]),
+                match_mode=str(args.get("match_mode") or "contains"),
+                limit=int(args.get("limit", 25)),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        PROCESS_GET_METRICS_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.process_get_metrics(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                pid=int(args["pid"]),
+                sample_interval_ms=int(args.get("sample_interval_ms", 200)),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        PROCESS_WAIT_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.process_wait(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                condition=str(args["condition"]),
+                pid=int(args["pid"]) if args.get("pid") is not None else None,
+                process_name=str(args["process_name"]) if args.get("process_name") else None,
+                expected_create_time_filetime=(
+                    str(args["expected_create_time_filetime"])
+                    if args.get("expected_create_time_filetime") is not None
+                    else None
+                ),
+                timeout_seconds=float(args.get("timeout_seconds", 10.0)),
+                poll_interval_ms=int(args.get("poll_interval_ms", 150)),
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        PROCESS_TERMINATE_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.process_terminate(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                pid=int(args["pid"]),
+                expected_process_name=str(args["expected_process_name"]),
+                expected_create_time_filetime=(
+                    str(args["expected_create_time_filetime"])
+                    if args.get("expected_create_time_filetime") is not None
+                    else None
+                ),
+                force=bool(args.get("force", False)),
+                confirm_force=bool(args.get("confirm_force", False)),
+                graceful_timeout_seconds=float(args.get("graceful_timeout_seconds", 5.0)),
+            ),
+            allow_retry=False,
+        ),
+    )
+    gateway.register_adapter(
+        SCREEN_GET_MONITORS_ID,
+        _wrap_companion_call(
+            lambda ctx, _args: companion_client.screen_get_monitors(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        SCREEN_CAPTURE_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.screen_capture(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                monitor_index=int(args["monitor_index"]) if args.get("monitor_index") is not None else None,
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        SCREEN_CAPTURE_WINDOW_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.screen_capture_window(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                hwnd=int(args["hwnd"]) if args.get("hwnd") is not None else None,
+            ),
+            allow_retry=True,
+        ),
+    )
+    gateway.register_adapter(
+        SCREEN_CAPTURE_REGION_ID,
+        _wrap_companion_call(
+            lambda ctx, args: companion_client.screen_capture_region(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.actor_user_id,
+                left=int(args["left"]),
+                top=int(args["top"]),
+                width=int(args["width"]),
+                height=int(args["height"]),
             ),
             allow_retry=True,
         ),

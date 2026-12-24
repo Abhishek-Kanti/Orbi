@@ -14,13 +14,19 @@ from typing import Any
 
 from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from orbi.config import OrbiSettings
 from orbi.logging_config import configure_logging, log_event, register_log_secrets
 from orbi.modules.mod14_windows.filesystem import GovernedFilesystemInspector
 from orbi.modules.mod14_windows.native_win32 import NativeWindowsController
+from orbi.modules.mod14_windows.process_manager import WindowsProcessManager
+from orbi.modules.mod14_windows.screen_capture import (
+    DEFAULT_SCREEN_ARTIFACT_TTL_SECONDS,
+    DEFAULT_SCREEN_MAX_ARTIFACTS,
+    WindowsScreenCaptureEngine,
+)
 from orbi.modules.mod14_windows.security import (
     MAX_COMPANION_REQUEST_BYTES,
     AuthenticatedCaller,
@@ -99,6 +105,88 @@ class _WindowHandleReq(BaseModel):
     wait_timeout_seconds: float = Field(default=3.0, ge=0.3, le=10.0)
 
 
+class _MoveWindowReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    hwnd: int = Field(..., ge=1)
+    x: int
+    y: int
+
+
+class _ResizeWindowReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    hwnd: int = Field(..., ge=1)
+    width: int = Field(..., ge=100, le=7680)
+    height: int = Field(..., ge=100, le=4320)
+
+
+class _ProcessListReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name_contains: str | None = Field(default=None, max_length=128)
+    status: str | None = Field(default=None, max_length=32)
+    offset: int = Field(default=0, ge=0, le=10000)
+    limit: int = Field(default=40, ge=1, le=100)
+
+
+class _ProcessInspectReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pid: int = Field(..., ge=1)
+
+
+class _ProcessFindByNameReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=1, max_length=128)
+    match_mode: str = Field(default="contains", min_length=1, max_length=16)
+    limit: int = Field(default=25, ge=1, le=50)
+
+
+class _ProcessMetricsReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pid: int = Field(..., ge=1)
+    sample_interval_ms: int = Field(default=200, ge=0, le=2000)
+
+
+class _ProcessWaitReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    condition: str = Field(..., min_length=1, max_length=16)
+    pid: int | None = Field(default=None, ge=1)
+    process_name: str | None = Field(default=None, max_length=128)
+    expected_create_time_filetime: str | int | None = Field(default=None)
+    timeout_seconds: float = Field(default=10.0, ge=0.2, le=20.0)
+    poll_interval_ms: int = Field(default=150, ge=50, le=1000)
+
+
+class _ProcessTerminateReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pid: int = Field(..., ge=1)
+    expected_process_name: str = Field(..., min_length=1, max_length=128)
+    expected_create_time_filetime: str | int | None = Field(default=None)
+    force: bool = Field(default=False)
+    confirm_force: bool = Field(default=False)
+    graceful_timeout_seconds: float = Field(default=5.0, ge=0.5, le=15.0)
+
+
+class _ScreenMonitorsReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class _ScreenCaptureDesktopReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    monitor_index: int | None = Field(default=None, ge=0, le=32)
+
+
+class _ScreenCaptureWindowReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    hwnd: int | None = Field(default=None, ge=1)
+
+
+class _ScreenCaptureRegionReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    left: int
+    top: int
+    width: int = Field(..., ge=16, le=4096)
+    height: int = Field(..., ge=16, le=4096)
+
+
 class _InspectControlsReq(BaseModel):
     model_config = ConfigDict(extra="forbid")
     hwnd: int | None = Field(default=None, ge=1)
@@ -157,12 +245,27 @@ class WindowsCompanionService:
         vision_snapshot_ttl_seconds: float = DEFAULT_VISION_SNAPSHOT_TTL_SECONDS,
         vision_retention_dir: str | None = None,
         fs_approved_roots: dict[str, Path | str] | None = None,
+        screen_artifact_dir: str | Path | None = None,
+        screen_artifact_ttl_seconds: float = DEFAULT_SCREEN_ARTIFACT_TTL_SECONDS,
+        screen_max_artifacts: int = DEFAULT_SCREEN_MAX_ARTIFACTS,
     ) -> None:
         validate_companion_secret(secret)
         self.authenticator = CompanionRequestAuthenticator(secret)
         self.policy = policy
         self.kill_switch = KillSwitchState()
         self.native = NativeWindowsController(policy=policy, kill_switch=self.kill_switch)
+        self.process = WindowsProcessManager(
+            policy=policy,
+            kill_switch=self.kill_switch,
+            native=self.native,
+        )
+        self.screen = WindowsScreenCaptureEngine(
+            native=self.native,
+            kill_switch=self.kill_switch,
+            artifact_dir=screen_artifact_dir,
+            artifact_ttl_seconds=screen_artifact_ttl_seconds,
+            max_artifacts=screen_max_artifacts,
+        )
         self.fs = GovernedFilesystemInspector(
             kill_switch=self.kill_switch,
             approved_roots=fs_approved_roots,
@@ -184,6 +287,7 @@ class WindowsCompanionService:
         self.action_timeout_seconds = max(1.0, float(action_timeout_seconds))
 
     def close(self) -> None:
+        self.screen.close()
         self.vision.close()
         self.uia.close()
 
@@ -365,6 +469,15 @@ def create_companion_app(service: WindowsCompanionService) -> FastAPI:
             audit_meta["target_ref"] = result["target_ref"]
         if "value_length" in result:
             audit_meta["value_length"] = result["value_length"]
+        if isinstance(result.get("artifact"), dict):
+            art = result["artifact"]
+            audit_meta["artifact_id"] = art.get("artifact_id")
+            audit_meta["width"] = art.get("width")
+            audit_meta["height"] = art.get("height")
+            audit_meta["bytes_size"] = art.get("bytes_size")
+            audit_meta["sha256"] = art.get("sha256")
+        if "pid" in result:
+            audit_meta["pid"] = result["pid"]
         log_event(
             _LOGGER,
             logging.INFO,
@@ -456,6 +569,75 @@ def create_companion_app(service: WindowsCompanionService) -> FastAPI:
                 tenant_id=c.tenant_id,
                 user_id=c.user_id,
                 hwnd=p.hwnd,
+            ),
+        )
+
+    @app.post("/v1/windows/minimize")
+    async def minimize_window(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "minimize_window",
+            _WindowHandleReq,
+            lambda c, p: service.native.minimize_window(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                hwnd=p.hwnd,
+            ),
+        )
+
+    @app.post("/v1/windows/maximize")
+    async def maximize_window(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "maximize_window",
+            _WindowHandleReq,
+            lambda c, p: service.native.maximize_window(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                hwnd=p.hwnd,
+            ),
+        )
+
+    @app.post("/v1/windows/restore")
+    async def restore_window(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "restore_window",
+            _WindowHandleReq,
+            lambda c, p: service.native.restore_window(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                hwnd=p.hwnd,
+            ),
+        )
+
+    @app.post("/v1/windows/move")
+    async def move_window(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "move_window",
+            _MoveWindowReq,
+            lambda c, p: service.native.move_window(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                hwnd=p.hwnd,
+                x=p.x,
+                y=p.y,
+            ),
+        )
+
+    @app.post("/v1/windows/resize")
+    async def resize_window(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "resize_window",
+            _ResizeWindowReq,
+            lambda c, p: service.native.resize_window(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                hwnd=p.hwnd,
+                width=p.width,
+                height=p.height,
             ),
         )
 
@@ -652,6 +834,196 @@ def create_companion_app(service: WindowsCompanionService) -> FastAPI:
                 include_directories=p.include_directories,
                 limit=p.limit,
             ),
+        )
+
+    @app.post("/v1/process/list")
+    async def process_list(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "process_list",
+            _ProcessListReq,
+            lambda c, p: service.process.list_processes(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                name_contains=p.name_contains,
+                status=p.status,
+                offset=p.offset,
+                limit=p.limit,
+            ),
+        )
+
+    @app.post("/v1/process/inspect")
+    async def process_inspect(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "process_inspect",
+            _ProcessInspectReq,
+            lambda c, p: service.process.inspect_process(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                pid=p.pid,
+            ),
+        )
+
+    @app.post("/v1/process/find")
+    async def process_find_by_name(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "process_find_by_name",
+            _ProcessFindByNameReq,
+            lambda c, p: service.process.find_by_name(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                name=p.name,
+                match_mode=p.match_mode,
+                limit=p.limit,
+            ),
+        )
+
+    @app.post("/v1/process/metrics")
+    async def process_get_metrics(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "process_get_metrics",
+            _ProcessMetricsReq,
+            lambda c, p: service.process.get_metrics(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                pid=p.pid,
+                sample_interval_ms=p.sample_interval_ms,
+            ),
+        )
+
+    @app.post("/v1/process/wait")
+    async def process_wait(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "process_wait",
+            _ProcessWaitReq,
+            lambda c, p: service.process.wait_for_process(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                condition=p.condition,
+                pid=p.pid,
+                process_name=p.process_name,
+                expected_create_time_filetime=p.expected_create_time_filetime,
+                timeout_seconds=p.timeout_seconds,
+                poll_interval_ms=p.poll_interval_ms,
+            ),
+        )
+
+    @app.post("/v1/process/terminate")
+    async def process_terminate(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "process_terminate",
+            _ProcessTerminateReq,
+            lambda c, p: service.process.terminate_process(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                pid=p.pid,
+                expected_process_name=p.expected_process_name,
+                expected_create_time_filetime=p.expected_create_time_filetime,
+                force=p.force,
+                confirm_force=p.confirm_force,
+                graceful_timeout_seconds=p.graceful_timeout_seconds,
+            ),
+        )
+
+    @app.post("/v1/screen/monitors")
+    async def screen_get_monitors(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "screen_get_monitors",
+            _ScreenMonitorsReq,
+            lambda _c, _p: service.screen.get_monitors(),
+        )
+
+    @app.post("/v1/screen/capture")
+    async def screen_capture_desktop(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "screen_capture",
+            _ScreenCaptureDesktopReq,
+            lambda c, p: service.screen.capture_desktop(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                monitor_index=p.monitor_index,
+            ),
+        )
+
+    @app.post("/v1/screen/capture-window")
+    async def screen_capture_window(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "screen_capture_window",
+            _ScreenCaptureWindowReq,
+            lambda c, p: service.screen.capture_window(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                hwnd=p.hwnd,
+            ),
+        )
+
+    @app.post("/v1/screen/capture-region")
+    async def screen_capture_region(request: Request) -> JSONResponse:
+        return await _execute_action(
+            request,
+            "screen_capture_region",
+            _ScreenCaptureRegionReq,
+            lambda c, p: service.screen.capture_region(
+                tenant_id=c.tenant_id,
+                user_id=c.user_id,
+                left=p.left,
+                top=p.top,
+                width=p.width,
+                height=p.height,
+            ),
+        )
+
+    @app.get("/v1/screen/artifacts/{artifact_id}")
+    async def screen_retrieve_artifact(artifact_id: str, request: Request) -> Response:
+        caller, _ = await _authenticate(request)
+        try:
+            data, meta = await asyncio.to_thread(
+                service.screen.retrieve_artifact,
+                tenant_id=caller.tenant_id,
+                user_id=caller.user_id,
+                artifact_id=artifact_id,
+            )
+        except (CompanionKillSwitchError, CompanionSecurityError) as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "message": str(exc), "retryable": False},
+            )
+        except CompanionOperationError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "message": str(exc), "retryable": exc.retryable},
+            )
+        log_event(
+            _LOGGER,
+            logging.INFO,
+            "companion.screen_artifact.retrieved",
+            "Retrieved owner-scoped screenshot artifact",
+            module="MOD-14",
+            metadata={
+                "tenant_id": str(caller.tenant_id),
+                "user_id": str(caller.user_id),
+                "artifact_id": meta["artifact_id"],
+                "bytes_size": meta["bytes_size"],
+                "sha256": meta["sha256"],
+            },
+        )
+        return Response(
+            content=data,
+            media_type=str(meta.get("content_type") or "image/png"),
+            headers={
+                "X-Orbi-Artifact-Id": str(meta["artifact_id"]),
+                "X-Orbi-Artifact-Sha256": str(meta["sha256"]),
+                "X-Orbi-Artifact-Width": str(meta["width"]),
+                "X-Orbi-Artifact-Height": str(meta["height"]),
+            },
         )
 
     @app.post("/v1/kill-switch")
