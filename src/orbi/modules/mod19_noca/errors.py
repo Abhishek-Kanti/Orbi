@@ -1,0 +1,171 @@
+"""MOD-19: Typed exception hierarchy for the NVIDIA NOCA execution bridge."""
+
+from __future__ import annotations
+
+
+class NocaError(Exception):
+    """Base error for all MOD-19 NOCA execution bridge failures."""
+
+    def __init__(self, message: str, *, code: str = "noca_error", retryable: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
+class NocaDisabledError(NocaError):
+    """Raised when live or governed NOCA execution is attempted while disabled."""
+
+    def __init__(self, message: str = "NOCA execution bridge is disabled (ORBI_NOCA_ENABLED=false)") -> None:
+        super().__init__(message, code="noca_disabled", retryable=False)
+
+
+class NocaAuthorizationRequiredError(NocaError):
+    """Raised when an operation lacks the required Orbi authorization reference."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="authorization_required", retryable=False)
+
+
+class NocaConcurrencyConflictError(NocaError):
+    """Raised when a PostgreSQL concurrency constraint rejects a competing execution."""
+
+    def __init__(self, message: str, *, code: str = "concurrency_conflict") -> None:
+        super().__init__(message, code=code, retryable=True)
+
+
+class NocaSandboxBusyError(NocaConcurrencyConflictError):
+    """Raised when uq_noca_executions_one_active_per_sandbox rejects a second active task."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="sandbox_busy")
+
+
+class NocaDesktopTargetBusyError(NocaConcurrencyConflictError):
+    """Raised when uq_noca_executions_one_active_per_desktop_target rejects a competing sandbox."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="desktop_target_busy")
+
+
+class NocaNotFoundError(NocaError):
+    """Raised when a target, sandbox, execution, or HIL record is not found."""
+
+    def __init__(self, message: str, *, code: str = "not_found") -> None:
+        super().__init__(message, code=code, retryable=False)
+
+
+class NocaTransportError(NocaError):
+    """Base error for NOCA CLI subprocess / transport failures."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "transport_error",
+        retryable: bool = True,
+        exit_code: int | None = None,
+        stderr: str = "",
+    ) -> None:
+        super().__init__(message, code=code, retryable=retryable)
+        self.exit_code = exit_code
+        self.stderr = stderr
+
+
+class NocaTimeoutError(NocaTransportError):
+    """Raised when a NOCA CLI command exceeds its bounded timeout."""
+
+    def __init__(self, message: str, *, timeout_seconds: float) -> None:
+        super().__init__(message, code="cli_timeout", retryable=True)
+        self.timeout_seconds = timeout_seconds
+
+
+class NocaCancelledError(NocaTransportError):
+    """Raised when a NOCA CLI command is cooperatively cancelled mid-flight."""
+
+    def __init__(self, message: str = "NOCA CLI command cancelled") -> None:
+        super().__init__(message, code="cli_cancelled", retryable=False)
+
+
+class NocaProcessError(NocaTransportError):
+    """Raised when a NOCA CLI subprocess fails unexpectedly without a structured error envelope."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        exit_code: int | None = None,
+        stderr: str = "",
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(
+            message,
+            code="cli_process_error",
+            retryable=retryable,
+            exit_code=exit_code,
+            stderr=stderr,
+        )
+
+
+class NocaProtocolError(NocaError):
+    """Raised when NOCA CLI output violates the verified Phase 0 protocol schema."""
+
+    def __init__(self, message: str, *, code: str = "protocol_error") -> None:
+        super().__init__(message, code=code, retryable=False)
+
+
+class NocaUnsupportedCommandError(NocaProtocolError):
+    """Raised when caller attempts an operation unsupported on native NOCA sandboxes."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="unsupported_command")
+
+
+class NocaAgentError(NocaError):
+    """Structured error returned by noca-agent or noca Go CLI."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        exit_code: int | None = None,
+    ) -> None:
+        super().__init__(message, code=code, retryable=retryable)
+        self.exit_code = exit_code
+
+
+class NocaResponseConflictError(NocaAgentError):
+    """Raised on conflicting duplicate response for an already-answered request_id."""
+
+    def __init__(self, message: str, *, exit_code: int | None = 4) -> None:
+        super().__init__("response_conflict", message, retryable=False, exit_code=exit_code)
+
+
+class NocaResponseTypeMismatchError(NocaAgentError):
+    """Raised when --decision is sent to a clarification/recovery prompt or --message to an approval."""
+
+    def __init__(self, message: str, *, exit_code: int | None = 4) -> None:
+        super().__init__("response_type_mismatch", message, retryable=False, exit_code=exit_code)
+
+
+class NocaAmbiguousDispatchError(NocaError):
+    """Raised when a mutating dispatch outcome is uncertain and requires positive-evidence reconciliation."""
+
+    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+        super().__init__(message, code="ambiguous_dispatch_outcome", retryable=True)
+        self.request_id = request_id
+
+
+class NocaKillSwitchInvariantError(NocaError):
+    """Raised when a caller attempts to violate ADR-015's 3-tier kill-switch verification rules."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="kill_switch_invariant_violation", retryable=False)
+
+
+class NocaPortConflictError(NocaError):
+    """Raised when co-hosted NOCA computer_controller port 8000 collides with Orbi api_port."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="noca_port_conflict", retryable=False)

@@ -849,6 +849,55 @@ class OrbiSettings(BaseSettings):
         description="HTTP request timeout in seconds for Zone-1 -> Zone-3 companion RPC calls.",
     )
 
+    # MOD-19: NVIDIA NOCA Execution Bridge (ADR-015; strictly disabled by default in Phase 1)
+    noca_enabled: bool = Field(
+        default=False,
+        description=(
+            "Opt-in flag (ORBI_NOCA_ENABLED) for the MOD-19 NOCA execution bridge. "
+            "Must remain False in Phase 1; live execution is not enabled yet."
+        ),
+    )
+    noca_cli_binary: str = Field(
+        default="noca",
+        min_length=1,
+        description="NOCA CLI binary name or path invoked inside WSL2/Linux.",
+    )
+    noca_wsl_distro: str | None = Field(
+        default=None,
+        description="Optional WSL2 Linux distribution name used when invoking NOCA from Windows.",
+    )
+    noca_command_timeout_seconds: float = Field(
+        default=30.0,
+        ge=1.0,
+        le=300.0,
+        description="Bounded subprocess timeout in seconds for NOCA CLI invocations.",
+    )
+    noca_stale_runner_seconds: float = Field(
+        default=120.0,
+        ge=5.0,
+        le=3600.0,
+        description=(
+            "Seconds without new NOCA event progress while status=='running' before "
+            "Orbi independently flags a stale runner (ADR-015 §5)."
+        ),
+    )
+    noca_target_is_local_host: bool = Field(
+        default=False,
+        description=(
+            "Set True when NOCA target controllers are co-hosted on this same machine. "
+            "Used to detect the ADR-015 §6 localhost port 8000 conflict with api_port."
+        ),
+    )
+    noca_local_controller_port: int = Field(
+        default=8000,
+        ge=1,
+        le=65535,
+        description=(
+            "Hardcoded NOCA computer_controller port (8000 in NOCA v0.0.2). "
+            "Conflicts with Orbi's default api_port=8000 when co-hosted locally."
+        ),
+    )
+
     # Operational JSON Logging (separate from MOD-15 security audit log)
     log_level: LogLevel = Field(
         default="INFO",
@@ -997,6 +1046,8 @@ class OrbiSettings(BaseSettings):
                 else ""
             )
             validate_companion_secret(comp_secret)
+        if self.noca_enabled:
+            self.check_noca_port_compatibility()
         if self.telegram_enabled:
             token = (
                 self.telegram_bot_token.get_secret_value().strip()
@@ -1045,6 +1096,22 @@ class OrbiSettings(BaseSettings):
                     "allowed_models must contain at least one '<provider>:<model_name>' entry when set"
                 )
         return self
+
+    def check_noca_port_compatibility(self) -> None:
+        """Fail closed when co-hosted NOCA computer_controller collides with Orbi api_port.
+
+        Per ADR-015 §6 and Phase 0 fixture p0_07_stop_latency_frames.json, NOCA v0.0.2
+        hardcodes computer_controller on port 8000 and refuses startup with state='conflict'
+        if another executable listens on that port. Existing defaults (api_port=8000,
+        noca_enabled=False) are preserved untouched.
+        """
+        if self.noca_target_is_local_host and self.api_port == self.noca_local_controller_port:
+            raise ValueError(
+                f"Port conflict (ADR-015 §6): Orbi api_port={self.api_port} collides with "
+                f"co-hosted NOCA computer_controller port {self.noca_local_controller_port}. "
+                "Set ORBI_API_PORT to a non-conflicting port (for example 8100) or target an "
+                "isolated VM/host."
+            )
 
     @property
     def psycopg_database_url(self) -> str:
