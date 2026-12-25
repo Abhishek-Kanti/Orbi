@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "milestone": "Orbi x NVIDIA NOCA — Phase 0 Protocol Verification Pin Manifest",
+  "recorded_at_utc": "2026-12-25T18:38:00Z",
+  "orbi_git_baseline": {
+    "branch": "feature/noca",
+    "base_branch": "main",
+    "base_commit_sha": "4a7b34d0ff8bb7116dbe500a2028ad4b71d3dd0d",
+    "base_commit_summary": "feat(windows): implement DC-2 safe filesystem operations",
+    "alembic_head": "0021_cm3_memory_category"
+  },
+  "noca_upstream": {
+    "repository": "https://github.com/NVIDIA/NOCA.git",
+    "release_tag": "v0.0.2",
+    "commit_sha": "0807956d52a0da2664259973ceb5d1e9122dd00f",
+    "noca_agent_python_version": "0.1.0",
+    "requires_python": ">=3.12",
+    "pydantic_ai_pin": "pydantic-ai-slim[openai,mcp]==2.54.0",
+    "cli_release_checksums_sha256": {
+      "noca_0.0.2_linux_amd64.tar.gz": "593e9d3dfa4c9d3c1f976e3b3a9a36d9a1ef6e3cfcab230bf9c1de643f5cbe1a",
+      "noca_0.0.2_linux_arm64.tar.gz": "d507606cff7dffd4f946d352367e3601ecb70ae1fca7e0a510a566c887e0f83d",
+      "noca_0.0.2_darwin_amd64.tar.gz": "89b1b19a1484e812b833444983aa469becf9576ee87cedad56168e3a3b7ba318",
+      "noca_0.0.2_darwin_arm64.tar.gz": "b859d5ee13f4884f24509b2ffcaf57f669210eb8aca8f8739dd5f028cb279a63",
+      "agent-image.json": "e6043603d0d70ebc9e57fd334b25ea7cdd3974bc8c02fdbed87bb227eec5020d",
+      "install.sh": "8aeeda74adc71209dc2b619c47e57c800145f18455fbc473744b0a83a3a16f1c"
+    },
+    "windows_native_cli_available": false,
+    "windows_cli_requirement": "WSL2 Linux distribution required to execute noca CLI and OpenShell sandbox runtime on Windows hosts"
+  },
+  "openshell": {
+    "version": "v0.1.4",
+    "sandbox_package": "noca-ubuntu-24.04",
+    "host_alias": "host.openshell.internal",
+    "router_base_url": "http://host.openshell.internal:8090/v1",
+    "policy_read_mode": "base",
+    "supervisor_image": "ghcr.io/nvidia/openshell/supervisor@sha256:aa681d8264af6ee860e38349ed3c76609a51778eb6d0f02743df03787b80a290",
+    "release_checksums_sha256": {
+      "openshell-x86_64-unknown-linux-musl.tar.gz": "2b65178e62e1ece1d90d482555e9f1f98ff0296e058409b33418104b6333df07",
+      "openshell-aarch64-unknown-linux-musl.tar.gz": "1cd6e63597e1947c44a753bf5352f949e8d8d02e344af92ab899b7c111112d95",
+      "openshell-aarch64-apple-darwin.tar.gz": "9ceeb66ff6aeb70a6ab9417eb5a039d572e0595a19da1dcc2491bc47d6ab3ce0",
+      "openshell-gateway-x86_64-unknown-linux-gnu.tar.gz": "43f43554bcaabff2a8147444410d1ad0b7f51bdae7589c2d249982bc8b260b91",
+      "openshell-gateway-aarch64-unknown-linux-gnu.tar.gz": "d0f8a2045e613f612a542abe860e497906169c2483093a9bd52e41737df397f0",
+      "openshell-sandbox-x86_64-unknown-linux-musl.tar.gz": "832b65c7af487ddbf57cf84cc0edd55de8b7bdef021c6e9e93b0ee8c5acd1571",
+      "openshell-sandbox-aarch64-unknown-linux-musl.tar.gz": "d1100446dd8c105ac59c00e9f6dfb9266d9a1aadf36cb9cabbc775514ff705f2"
+    }
+  },
+  "container_images": {
+    "noca_agent": {
+      "repository": "ghcr.io/nvidia/noca",
+      "multiarch_manifest_digest": "sha256:b72c5ddfa7b297011f1c03fcdd43031c3ace462cb6cf85ee9b65a001ecd6596f",
+      "pinned_ref": "ghcr.io/nvidia/noca@sha256:b72c5ddfa7b297011f1c03fcdd43031c3ace462cb6cf85ee9b65a001ecd6596f",
+      "platform_digests": {
+        "amd64": "sha256:ec55068918fa836c4121009120a65b88baef0213eb260f22cbc4d9f229bd5c90",
+        "arm64": "sha256:1ab56bd04c10ea08d6d792633b5e4f2d8dffb6e29b1f9b79d57de83fba3a3c47"
+      },
+      "tags": [
+        "ghcr.io/nvidia/noca:v0.0.2",
+        "ghcr.io/nvidia/noca:latest"
+      ],
+      "signature_repository": "ghcr.io/nvidia/noca/signatures",
+      "source_revision": "0807956d52a0da2664259973ceb5d1e9122dd00f"
+    },
+    "agent_dockerfile_base": {
+      "pinned_ref": "nvcr.io/nvidia/base/ubuntu:24.04@sha256:d9461f428eea54e553add3a5158a0f245c6e1ea73efc59fff8e98e3d4a38e378"
+    }
+  },
+  "target_controllers": {
+    "version": "v0.0.2",
+    "transport": "https",
+    "default_ports": {
+      "computer_controller": {
+        "port": 8000,
+        "live_path": "/health/live",
+        "ready_path": "/health/ready",
+        "orbi_conflict_warning": "COLLIDES with Orbi default api_port=8000 (src/orbi/config.py) when targeting local Windows host; noca vm services refuses to start on port conflict"
+      },
+      "browser_controller": {
+        "port": 8001,
+        "live_path": "/health",
+        "ready_path": "/health"
+      },
+      "terminal_controller": {
+        "port": 8002,
+        "live_path": "/health",
+        "ready_path": "/health"
+      }
+    },
+    "package_checksums_sha256": {
+      "noca-controllers-windows-v0.0.2.zip": "73fd1a38102a38001b18d332de8462431d3c8d9b6a5e16d65efc35ea933c7843",
+      "noca-controllers-windows-v0.0.2.zip.manifest.json": "361a7731e2b866ab8aad86763d16ec8b7952ccf8acbe3d6a3682e386856ebafa",
+      "noca-controllers-linux-x86_64-v0.0.2.tar.gz": "204505b8146c257c6af668e6745c6daedfdc78b0c67ae1598ff4380d5613f5da",
+      "noca-controllers-linux-x86_64-v0.0.2.tar.gz.manifest.json": "c625cea0e8f958958025f871192901b2428922ab82ad2b726b6589c15e4d3be7",
+      "noca-controllers-linux-arm64-v0.0.2.tar.gz": "278c78b9a580411207b0c770d2b1d04e9fbd2f82260352e4dcf8b913475e7038",
+      "noca-controllers-linux-arm64-v0.0.2.tar.gz.manifest.json": "ebb9b710c3768ac481b4e3d285548c569adb00b11762f8daea580a3b68dd013f",
+      "noca-controllers-macos-arm64-v0.0.2.tar.gz": "63b3c825de632cabe83d98576e8634061e8f4c7c2b8ea2bdacc12f3aa6f70ce9",
+      "noca-controllers-macos-arm64-v0.0.2.tar.gz.manifest.json": "ede51e2f20f142353530cece4abeb3859f3d74e361a62c0d89bab393c786be45"
+    }
+  },
+  "phase0_host_environment": {
+    "os": "Windows",
+    "wsl2_distros_installed": [
+      "docker-desktop (Stopped, Version 2)"
+    ],
+    "wsl2_linux_user_distro_present": false,
+    "docker_client_version": "29.10.1 (build c48360f)",
+    "docker_daemon_running": false,
+    "noca_cli_installed": false,
+    "openshell_installed": false,
+    "python_harness_executed_empirically": true,
+    "live_openshell_sandbox_executed": false,
+    "windows_excluded_tcp_port_ranges_snapshot": [
+      "8733-8733",
+      "50000-50059"
+    ]
+  }
+}

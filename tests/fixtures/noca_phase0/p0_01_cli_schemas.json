@@ -1,0 +1,610 @@
+{
+  "noca_version": "v0.0.2",
+  "noca_commit_sha": "0807956d52a0da2664259973ceb5d1e9122dd00f",
+  "noca_agent_version": "0.1.0",
+  "openshell_version_pinned": "v0.1.4",
+  "sanitized": true,
+  "execution_environment": {
+    "python_harness_cli_executed": true,
+    "live_wsl2_openshell_sandbox_executed": false,
+    "host_limitation": "No Linux WSL2 user distro installed (only stopped docker-desktop); Docker daemon stopped; noca/openshell not installed on host"
+  },
+  "check_id": "P0-01",
+  "title": "CLI JSON Schemas, Exit Codes, and Stable Request-ID Correlation Path",
+  "verdict": "PASS",
+  "verdict_scope": "Empirically verified against real NVIDIA/NOCA v0.0.2 noca-agent CLI (real SQLite store) + verified against Go CLI cmd/task.go and internal/harnesscli/native.go; live Go binary over OpenShell exec not run on host",
+  "discovered_cli_contract": {
+    "inner_agent_envelope": {
+      "success_shape": {
+        "command": "str",
+        "task_id": "str|null",
+        "ok": true,
+        "data": "object"
+      },
+      "error_shape": {
+        "command": "str|null",
+        "task_id": "str|null",
+        "ok": false,
+        "error": {
+          "code": "str",
+          "message": "str",
+          "retryable": "bool"
+        }
+      },
+      "exit_codes": {
+        "0": "success",
+        "2": "invalid_arguments or invalid_configuration",
+        "4": "StoreError (task_not_found, request_not_found, response_conflict, response_type_mismatch, stale_request, terminal_task, control_pending, runner_active, runner_platform_unsupported, etc.)",
+        "5": "MCP or target service error",
+        "130": "KeyboardInterrupt"
+      }
+    },
+    "outer_go_cli_normalization": {
+      "json_commands_no_flag_needed": [
+        "noca task list <target>",
+        "noca task status <target> --task-id <id>",
+        "noca task result <target> --task-id <id>",
+        "noca task events <target> --task-id <id> [--after SEQ] [--limit N]",
+        "noca task feedback list <target> --task-id <id>",
+        "noca task feedback show <target> --task-id <id> --request-id <req>"
+      ],
+      "plain_text_commands_no_top_level_request_id": {
+        "noca task start": "Started harness task <id> in sandbox <target>",
+        "noca task stop": "Stopped",
+        "noca task respond": "Responded",
+        "noca task inject": "Injected",
+        "noca task pause": "<Capitalized Task State>"
+      },
+      "unsupported_on_native_agent": [
+        "noca task destroy",
+        "noca task plan list",
+        "noca task plan show",
+        "noca sandbox tools (non-Lite)",
+        "noca task view (Lite-only)"
+      ],
+      "status_to_state_mapping": {
+        "planning": "starting",
+        "pausing": "running",
+        "awaiting_input": "awaiting_feedback",
+        "succeeded": "completed",
+        "running": "running",
+        "paused": "paused",
+        "failed": "failed",
+        "stopped": "stopped",
+        "interrupted": "interrupted"
+      }
+    },
+    "request_id_correlation_path": {
+      "feedback_list": "Filters requests where kind=='input', adds request_id=id, returns ALL statuses (pending, answered, consumed, superseded)",
+      "feedback_show": "Point lookup by (task_id, request_id) returning full request payload, status, and recorded response",
+      "status": "Includes full requests[] keyed by id (both kind=='input' and control kinds pause/stop/replan)",
+      "events": "Correlates exact request_id in data.request_id across request_queued, response_recorded, request_consumed, request_superseded, request_applied",
+      "event_kinds_discovered": [
+        "created",
+        "runner_acquired",
+        "progress",
+        "model_request_started",
+        "audit",
+        "request_queued",
+        "response_recorded",
+        "request_consumed",
+        "request_applied",
+        "request_superseded",
+        "interrupted",
+        "cleanup"
+      ]
+    }
+  },
+  "empirical_probes": {
+    "invalid_configuration": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "list"
+      ],
+      "exit_code": 2,
+      "elapsed_ms": 686.92,
+      "timestamp_utc": "2026-12-25T18:37:40.722351+00:00",
+      "stdout_json": {
+        "command": "list",
+        "task_id": null,
+        "ok": false,
+        "error": {
+          "code": "invalid_configuration",
+          "message": "Invalid configuration: services.browser_use_url: Extra inputs are not permitted",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "Invalid configuration: services.browser_use_url: Extra inputs are not permitted"
+    },
+    "invalid_arguments": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "events",
+        "--task-id",
+        "bad",
+        "--after",
+        "-1"
+      ],
+      "exit_code": 2,
+      "elapsed_ms": 357.71,
+      "timestamp_utc": "2026-12-25T18:37:55.730806+00:00",
+      "stdout_json": {
+        "command": null,
+        "task_id": null,
+        "ok": false,
+        "error": {
+          "code": "invalid_arguments",
+          "message": "argument --after: must be zero or greater",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "argument --after: must be zero or greater"
+    },
+    "list_empty": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "list"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7090.69,
+      "timestamp_utc": "2026-12-25T18:37:47.813586+00:00",
+      "stdout_json": {
+        "command": "list",
+        "task_id": null,
+        "ok": true,
+        "data": {
+          "tasks": []
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "status_missing_task": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "status",
+        "--task-id",
+        "nonexistent-01"
+      ],
+      "exit_code": 4,
+      "elapsed_ms": 7559.57,
+      "timestamp_utc": "2026-12-25T18:37:55.373347+00:00",
+      "stdout_json": {
+        "command": "status",
+        "task_id": "nonexistent-01",
+        "ok": false,
+        "error": {
+          "code": "task_not_found",
+          "message": "task_not_found",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "task_not_found"
+    },
+    "list_populated": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "list"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7873.58,
+      "timestamp_utc": "2026-12-25T18:38:17.173061+00:00",
+      "stdout_json": {
+        "command": "list",
+        "task_id": null,
+        "ok": true,
+        "data": {
+          "tasks": [
+            {
+              "task_id": "p0-crashed-01",
+              "query": "Disposable crashed task",
+              "mode": "sequential",
+              "status": "running",
+              "revision": 2
+            },
+            {
+              "task_id": "p0-stopped-01",
+              "query": "Disposable stopped task",
+              "mode": "sequential",
+              "status": "stopped",
+              "revision": 2
+            },
+            {
+              "task_id": "p0-approve-01",
+              "query": "Click checkout button on demo page",
+              "mode": "sequential",
+              "status": "awaiting_input",
+              "revision": 3
+            },
+            {
+              "task_id": "p0-clarify-01",
+              "query": "Order running shoes from store",
+              "mode": "sequential",
+              "status": "awaiting_input",
+              "revision": 2
+            }
+          ]
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "status_clarify_pending": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "status",
+        "--task-id",
+        "p0-clarify-01"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7298.08,
+      "timestamp_utc": "2026-12-25T18:38:24.471866+00:00",
+      "stdout_json": {
+        "command": "status",
+        "task_id": "p0-clarify-01",
+        "ok": true,
+        "data": {
+          "task_id": "p0-clarify-01",
+          "query": "Order running shoes from store",
+          "mode": "sequential",
+          "checkpoint": null,
+          "status": "awaiting_input",
+          "revision": 2,
+          "used_requests": 0,
+          "plan": [],
+          "final": null,
+          "steps": [],
+          "requests": [
+            {
+              "id": "request-clarify-001",
+              "kind": "input",
+              "payload": {
+                "request_id": "request-clarify-001",
+                "question": "Which shoe size and color do you want?",
+                "approvals": []
+              },
+              "status": "pending",
+              "response": null
+            }
+          ],
+          "missing_artifacts": []
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "status_approve_pending": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "status",
+        "--task-id",
+        "p0-approve-01"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 8788.14,
+      "timestamp_utc": "2026-12-25T18:38:33.260145+00:00",
+      "stdout_json": {
+        "command": "status",
+        "task_id": "p0-approve-01",
+        "ok": true,
+        "data": {
+          "task_id": "p0-approve-01",
+          "query": "Click checkout button on demo page",
+          "mode": "sequential",
+          "checkpoint": null,
+          "status": "awaiting_input",
+          "revision": 3,
+          "used_requests": 0,
+          "plan": [],
+          "final": null,
+          "steps": [],
+          "requests": [
+            {
+              "id": "request-approve-001",
+              "kind": "input",
+              "payload": {
+                "request_id": "request-approve-001",
+                "question": "Approve deferred tool call?",
+                "approvals": [
+                  {
+                    "call_id": "call-001",
+                    "tool": "computer_action",
+                    "args": {
+                      "state_id": "st-demo-001",
+                      "actions": [
+                        {
+                          "action": "click",
+                          "target": {
+                            "point": {
+                              "space": "capture_px",
+                              "x": 500,
+                              "y": 400
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "step_id": "step-1",
+                    "profile": "computer_use",
+                    "coordinate_scale": 1000
+                  }
+                ]
+              },
+              "status": "pending",
+              "response": null
+            },
+            {
+              "id": "request-approve-000",
+              "kind": "input",
+              "payload": {
+                "request_id": "request-approve-000",
+                "question": "Approve deferred tool call?",
+                "approvals": [
+                  {
+                    "call_id": "call-001",
+                    "tool": "computer_action",
+                    "args": {
+                      "state_id": "st-demo-001",
+                      "actions": [
+                        {
+                          "action": "click",
+                          "target": {
+                            "point": {
+                              "space": "capture_px",
+                              "x": 500,
+                              "y": 400
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "step_id": "step-1",
+                    "profile": "computer_use",
+                    "coordinate_scale": 1000
+                  }
+                ]
+              },
+              "status": "superseded",
+              "response": {
+                "decision": "approve"
+              }
+            }
+          ],
+          "missing_artifacts": []
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "result_approve_pending": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "result",
+        "--task-id",
+        "p0-approve-01"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7476.16,
+      "timestamp_utc": "2026-12-25T18:38:40.735809+00:00",
+      "stdout_json": {
+        "command": "result",
+        "task_id": "p0-approve-01",
+        "ok": true,
+        "data": {
+          "task_id": "p0-approve-01",
+          "query": "Click checkout button on demo page",
+          "mode": "sequential",
+          "checkpoint": null,
+          "status": "awaiting_input",
+          "revision": 3,
+          "used_requests": 0,
+          "plan": [],
+          "final": null,
+          "steps": [],
+          "requests": [
+            {
+              "id": "request-approve-001",
+              "kind": "input",
+              "payload": {
+                "request_id": "request-approve-001",
+                "question": "Approve deferred tool call?",
+                "approvals": [
+                  {
+                    "call_id": "call-001",
+                    "tool": "computer_action",
+                    "args": {
+                      "state_id": "st-demo-001",
+                      "actions": [
+                        {
+                          "action": "click",
+                          "target": {
+                            "point": {
+                              "space": "capture_px",
+                              "x": 500,
+                              "y": 400
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "step_id": "step-1",
+                    "profile": "computer_use",
+                    "coordinate_scale": 1000
+                  }
+                ]
+              },
+              "status": "pending",
+              "response": null
+            },
+            {
+              "id": "request-approve-000",
+              "kind": "input",
+              "payload": {
+                "request_id": "request-approve-000",
+                "question": "Approve deferred tool call?",
+                "approvals": [
+                  {
+                    "call_id": "call-001",
+                    "tool": "computer_action",
+                    "args": {
+                      "state_id": "st-demo-001",
+                      "actions": [
+                        {
+                          "action": "click",
+                          "target": {
+                            "point": {
+                              "space": "capture_px",
+                              "x": 500,
+                              "y": 400
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "step_id": "step-1",
+                    "profile": "computer_use",
+                    "coordinate_scale": 1000
+                  }
+                ]
+              },
+              "status": "superseded",
+              "response": {
+                "decision": "approve"
+              }
+            }
+          ],
+          "missing_artifacts": []
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "events_clarify_initial": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "events",
+        "--task-id",
+        "p0-clarify-01",
+        "--after",
+        "0",
+        "--limit",
+        "100"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7113.36,
+      "timestamp_utc": "2026-12-25T18:38:47.849308+00:00",
+      "stdout_json": {
+        "command": "events",
+        "task_id": "p0-clarify-01",
+        "ok": true,
+        "data": {
+          "events": [
+            {
+              "seq": 1,
+              "kind": "created",
+              "data": {
+                "mode": "sequential"
+              }
+            },
+            {
+              "seq": 5,
+              "kind": "request_queued",
+              "data": {
+                "request_id": "request-clarify-001",
+                "kind": "input"
+              }
+            },
+            {
+              "seq": 6,
+              "kind": "progress",
+              "data": {
+                "status": "awaiting_input",
+                "reason": "human_input_needed",
+                "steps": [],
+                "revision": 2,
+                "model_requests": 1
+              }
+            }
+          ]
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "lite_tools_count": 69,
+    "lite_tools_meta": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "lite-tools"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 6922.35,
+      "timestamp_utc": "2026-12-25T18:38:02.653548+00:00",
+      "stdout_raw": null,
+      "stderr": ""
+    }
+  }
+}

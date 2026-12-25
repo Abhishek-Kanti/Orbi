@@ -1,0 +1,84 @@
+{
+  "noca_version": "v0.0.2",
+  "noca_commit_sha": "0807956d52a0da2664259973ceb5d1e9122dd00f",
+  "noca_agent_version": "0.1.0",
+  "openshell_version_pinned": "v0.1.4",
+  "sanitized": true,
+  "execution_environment": {
+    "python_harness_cli_executed": true,
+    "live_wsl2_openshell_sandbox_executed": false,
+    "host_limitation": "No Linux WSL2 user distro installed (only stopped docker-desktop); Docker daemon stopped; noca/openshell not installed on host"
+  },
+  "check_id": "P0-02",
+  "title": "Single-Sandbox & Two-Sandbox / One-Desktop-Target Concurrency",
+  "verdict": "UNVERIFIED",
+  "verdict_scope": "Static code analysis + Windows fcntl probe verified; live two-sandbox OpenShell concurrency test UNVERIFIED (no WSL2 Linux distro or running Docker/OpenShell on host)",
+  "verified_noca_mechanisms": {
+    "go_cli_active_task_guard": {
+      "source": "internal/harnesscli/client.go (rejectConflictingActiveTask, activeStates)",
+      "active_states": [
+        "starting",
+        "running",
+        "awaiting_feedback",
+        "paused (unless reason=='stopped')",
+        "interrupted"
+      ],
+      "behavior": "noca task start runs list first and refuses to start a second task in the same sandbox"
+    },
+    "python_harness_os_lock": {
+      "source": "agent/src/noca_agent/store.py (Store.runner)",
+      "mechanism": "fcntl.flock(LOCK_EX | LOCK_NB) on <state_dir>/runner.lock",
+      "error_on_contention": {
+        "code": "runner_active",
+        "retryable": true,
+        "exit_code": 4
+      },
+      "windows_native_behavior": "Raises StoreError('runner_platform_unsupported') (exit 4), proving Linux/WSL2 execution is mandatory"
+    },
+    "two_sandbox_one_desktop_target_gap": {
+      "source": "internal/sandbox/store.go (UpsertSandbox lines 298-303)",
+      "noca_check": "Only rejects duplicate linked_vm alias string inside one ~/.noca/sandboxes.yaml registry",
+      "gap_proven": "Cannot prevent two distinct VM aliases/installations targeting the same physical desktop IP, nor coordinate with Orbi MOD-14 Windows Companion",
+      "orbi_architectural_requirement": "Separate noca_desktop_targets and noca_sandboxes tables with two distinct PostgreSQL partial unique indexes over active executions plus MOD-14 desktop lease coordination"
+    }
+  },
+  "empirical_probes": {
+    "run_on_windows_native_unsupported": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "run",
+        "--task-id",
+        "p0-win-01",
+        "--query",
+        "Verify runner lock requirement",
+        "--mode",
+        "sequential"
+      ],
+      "exit_code": 4,
+      "elapsed_ms": 7116.51,
+      "timestamp_utc": "2026-12-25T18:42:18.578495+00:00",
+      "stdout_json": {
+        "command": "run",
+        "task_id": "p0-win-01",
+        "ok": false,
+        "error": {
+          "code": "runner_platform_unsupported",
+          "message": "runner_platform_unsupported",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "runner_platform_unsupported"
+    }
+  },
+  "unverified_live_tests": [
+    "Live simultaneous noca task start on one OpenShell sandbox",
+    "Live two-sandbox contention against one disposable desktop target VM"
+  ]
+}

@@ -23,6 +23,7 @@
 | **[ADR-012](file:///f:/Projects/Orbi/docs/04-adr/ADR-012-brain-kernel-governance-and-graphiti-rejection.md)** | Brain Kernel Governance Ownership & Rejection of External Lifecycle Frameworks (Graphiti) *(Brain KG ADR-03)* | **Accepted** | `—` | `ADR-007`, `ADR-008`; Trust Dominance, Entity Resolution & Lineage Deletion |
 | **[ADR-013](file:///f:/Projects/Orbi/docs/04-adr/ADR-013-two-phase-authorized-multi-hop-graph-retrieval.md)** | Mandatory Two-Phase Zero-Permission-Unioning Authorization for Bounded 3–5 Hop Graph Retrieval *(Brain KG ADR-04)* | **Accepted** | `Multi-Hop Authz Regression Suite` | `ADR-002`, `ADR-008`; `FR-MS-12`, `NFR-SEC-04` |
 | **[ADR-014](file:///f:/Projects/Orbi/docs/04-adr/ADR-014-brain-independence-extensible-ontology-and-b2b-seams.md)** | Brain Independence, Small Versioned Extensible Ontology & Future B2B Seams *(Brain KG ADR-05)* | **Accepted** *(Physical Extraction & B2B Protocol Deferred)* | `—` | `ADR-002`, `ADR-010`, `ADR-011`; Personal/Household Brain & B2B Compatibility |
+| **[ADR-015](file:///f:/Projects/Orbi/docs/04-adr/ADR-015-noca-execution-bridge-and-hil-intelligence.md)** | NVIDIA NOCA Execution Bridge, Desktop Concurrency & Governed HIL Semantics | **Accepted** *(Phase 0 Protocol Verified; Live WSL2/OpenShell Pending Host Provisioning)* | `NOCA Phase 0 (P0-01–P0-07)` | `ADR-002`, `ADR-004`, `ADR-006`, `ADR-010`; 3-Tier Kill-Switch & Dual Concurrency |
 
 ---
 

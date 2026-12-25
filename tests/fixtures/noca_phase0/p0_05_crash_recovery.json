@@ -1,0 +1,72 @@
+{
+  "noca_version": "v0.0.2",
+  "noca_commit_sha": "0807956d52a0da2664259973ceb5d1e9122dd00f",
+  "noca_agent_version": "0.1.0",
+  "openshell_version_pinned": "v0.1.4",
+  "sanitized": true,
+  "execution_environment": {
+    "python_harness_cli_executed": true,
+    "live_wsl2_openshell_sandbox_executed": false,
+    "host_limitation": "No Linux WSL2 user distro installed (only stopped docker-desktop); Docker daemon stopped; noca/openshell not installed on host"
+  },
+  "check_id": "P0-05",
+  "title": "Crash Recovery, Dead-Runner Status Lag, and Interrupted Reconciliation",
+  "verdict": "UNVERIFIED",
+  "verdict_scope": "Dead-runner read-only status lag empirically proved via real noca-agent CLI; Store.runner() recovery & Orchestrator._prepare_recovery() verified in source; live OpenShell container SIGKILL/restart UNVERIFIED on host",
+  "critical_discovery": {
+    "dead_runner_status_lag": "After SIGKILL while a task is active, tasks.status remains 'running' (with stale owner token) in SQLite. Read-only noca task status STILL reports status='running' until a subsequent Store.runner() call acquires runner.lock, transitions the task to 'interrupted', and emits {'kind':'interrupted','data':{'reason':'runner_lost','unfinished_outcomes':'unknown'}}.",
+    "at_rest_hil_preservation": "When a task is already in awaiting_input (owner IS NULL), pending requests in tasks.sqlite3 survive Orbi/sandbox restarts intact.",
+    "uncertain_action_non_replay": "On resume of an interrupted task with in_flight steps or consumed approvals, NOCA sets approve_tools=False, require_reapproval=True, supersedes prior approvals, and creates a recovery-<uuid> input request requiring human context."
+  },
+  "empirical_probes": {
+    "status_crashed_before_runner_reclaim": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "status",
+        "--task-id",
+        "p0-crashed-01"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7882.65,
+      "timestamp_utc": "2026-12-25T18:40:48.609381+00:00",
+      "stdout_json": {
+        "command": "status",
+        "task_id": "p0-crashed-01",
+        "ok": true,
+        "data": {
+          "task_id": "p0-crashed-01",
+          "query": "Disposable crashed task",
+          "mode": "sequential",
+          "checkpoint": {
+            "recovery_version": 1,
+            "in_flight": [
+              "step-1"
+            ],
+            "approve_tools": false,
+            "require_reapproval": false
+          },
+          "status": "running",
+          "revision": 2,
+          "used_requests": 0,
+          "plan": [],
+          "final": null,
+          "steps": [],
+          "requests": [],
+          "missing_artifacts": []
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    }
+  },
+  "unverified_live_tests": [
+    "Live SIGKILL of running noca-agent process inside OpenShell container",
+    "Live container restart and end-to-end recovery-<uuid> prompt continuation"
+  ]
+}

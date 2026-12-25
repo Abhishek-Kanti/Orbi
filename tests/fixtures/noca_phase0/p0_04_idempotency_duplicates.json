@@ -1,0 +1,426 @@
+{
+  "noca_version": "v0.0.2",
+  "noca_commit_sha": "0807956d52a0da2664259973ceb5d1e9122dd00f",
+  "noca_agent_version": "0.1.0",
+  "openshell_version_pinned": "v0.1.4",
+  "sanitized": true,
+  "execution_environment": {
+    "python_harness_cli_executed": true,
+    "live_wsl2_openshell_sandbox_executed": false,
+    "host_limitation": "No Linux WSL2 user distro installed (only stopped docker-desktop); Docker daemon stopped; noca/openshell not installed on host"
+  },
+  "check_id": "P0-04",
+  "title": "Duplicate/Conflicting Respond Idempotency and Positive Consumption Evidence",
+  "verdict": "PASS",
+  "verdict_scope": "Empirically verified against real noca-agent v0.0.2 CLI and SQLite event log",
+  "verified_semantics": {
+    "identical_duplicate_respond": "Exit 0, returns stored request object, writes ZERO new events (events --after <last_seq> returns []), does NOT advance revision",
+    "conflicting_duplicate_respond": "Exit 4, error.code=='response_conflict', retryable==false",
+    "unknown_request_id": "Exit 4, error.code=='request_not_found', retryable==false",
+    "terminal_stopped_task": "Exit 4, error.code=='terminal_task', retryable==false",
+    "duplicate_pending_replan": "Exit 4, error.code=='control_pending', retryable==false",
+    "positive_evidence_rule": "Requests are never deleted from SQLite. Resolve unknown dispatch outcomes via feedback show (status in {'answered','consumed'} + exact response equality) and events (response_recorded -> request_consumed or request_superseded). Never infer consumption from absence."
+  },
+  "empirical_probes": {
+    "events_clarify_after_first_respond": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "events",
+        "--task-id",
+        "p0-clarify-01",
+        "--after",
+        "0",
+        "--limit",
+        "100"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7144.52,
+      "timestamp_utc": "2026-12-25T18:39:16.633232+00:00",
+      "stdout_json": {
+        "command": "events",
+        "task_id": "p0-clarify-01",
+        "ok": true,
+        "data": {
+          "events": [
+            {
+              "seq": 1,
+              "kind": "created",
+              "data": {
+                "mode": "sequential"
+              }
+            },
+            {
+              "seq": 5,
+              "kind": "request_queued",
+              "data": {
+                "request_id": "request-clarify-001",
+                "kind": "input"
+              }
+            },
+            {
+              "seq": 6,
+              "kind": "progress",
+              "data": {
+                "status": "awaiting_input",
+                "reason": "human_input_needed",
+                "steps": [],
+                "revision": 2,
+                "model_requests": 1
+              }
+            },
+            {
+              "seq": 11,
+              "kind": "response_recorded",
+              "data": {
+                "request_id": "request-clarify-001"
+              }
+            }
+          ]
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "respond_clarify_duplicate_same": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "respond",
+        "--task-id",
+        "p0-clarify-01",
+        "--request-id",
+        "request-clarify-001",
+        "--answer",
+        "UK 9, black"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7167.77,
+      "timestamp_utc": "2026-12-25T18:39:23.801464+00:00",
+      "stdout_json": {
+        "command": "respond",
+        "task_id": "p0-clarify-01",
+        "ok": true,
+        "data": {
+          "id": "request-clarify-001",
+          "kind": "input",
+          "payload": {
+            "request_id": "request-clarify-001",
+            "question": "Which shoe size and color do you want?",
+            "approvals": []
+          },
+          "status": "answered",
+          "response": {
+            "answer": "UK 9, black"
+          }
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "events_clarify_after_duplicate_cursor": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "events",
+        "--task-id",
+        "p0-clarify-01",
+        "--after",
+        "11",
+        "--limit",
+        "100"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7251.24,
+      "timestamp_utc": "2026-12-25T18:39:31.052624+00:00",
+      "stdout_json": {
+        "command": "events",
+        "task_id": "p0-clarify-01",
+        "ok": true,
+        "data": {
+          "events": []
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "respond_clarify_duplicate_conflict": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "respond",
+        "--task-id",
+        "p0-clarify-01",
+        "--request-id",
+        "request-clarify-001",
+        "--answer",
+        "UK 10, white"
+      ],
+      "exit_code": 4,
+      "elapsed_ms": 8100.19,
+      "timestamp_utc": "2026-12-25T18:39:39.152587+00:00",
+      "stdout_json": {
+        "command": "respond",
+        "task_id": "p0-clarify-01",
+        "ok": false,
+        "error": {
+          "code": "response_conflict",
+          "message": "response_conflict",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "response_conflict"
+    },
+    "respond_approve_duplicate_same": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "respond",
+        "--task-id",
+        "p0-approve-01",
+        "--request-id",
+        "request-approve-001",
+        "--decision",
+        "approve"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7703.25,
+      "timestamp_utc": "2026-12-25T18:39:55.232953+00:00",
+      "stdout_json": {
+        "command": "respond",
+        "task_id": "p0-approve-01",
+        "ok": true,
+        "data": {
+          "id": "request-approve-001",
+          "kind": "input",
+          "payload": {
+            "request_id": "request-approve-001",
+            "question": "Approve deferred tool call?",
+            "approvals": [
+              {
+                "call_id": "call-001",
+                "tool": "computer_action",
+                "args": {
+                  "state_id": "st-demo-001",
+                  "actions": [
+                    {
+                      "action": "click",
+                      "target": {
+                        "point": {
+                          "space": "capture_px",
+                          "x": 500,
+                          "y": 400
+                        }
+                      }
+                    }
+                  ]
+                },
+                "step_id": "step-1",
+                "profile": "computer_use",
+                "coordinate_scale": 1000
+              }
+            ]
+          },
+          "status": "answered",
+          "response": {
+            "decision": "approve"
+          }
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "respond_approve_duplicate_conflict": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "respond",
+        "--task-id",
+        "p0-approve-01",
+        "--request-id",
+        "request-approve-001",
+        "--decision",
+        "deny"
+      ],
+      "exit_code": 4,
+      "elapsed_ms": 8133.08,
+      "timestamp_utc": "2026-12-25T18:40:03.366076+00:00",
+      "stdout_json": {
+        "command": "respond",
+        "task_id": "p0-approve-01",
+        "ok": false,
+        "error": {
+          "code": "response_conflict",
+          "message": "response_conflict",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "response_conflict"
+    },
+    "respond_unknown_request": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "respond",
+        "--task-id",
+        "p0-approve-01",
+        "--request-id",
+        "request-does-not-exist",
+        "--decision",
+        "approve"
+      ],
+      "exit_code": 4,
+      "elapsed_ms": 7655.01,
+      "timestamp_utc": "2026-12-25T18:40:11.021289+00:00",
+      "stdout_json": {
+        "command": "respond",
+        "task_id": "p0-approve-01",
+        "ok": false,
+        "error": {
+          "code": "request_not_found",
+          "message": "request_not_found",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "request_not_found"
+    },
+    "respond_terminal_stopped_task": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "respond",
+        "--task-id",
+        "p0-stopped-01",
+        "--request-id",
+        "any-req",
+        "--decision",
+        "approve"
+      ],
+      "exit_code": 4,
+      "elapsed_ms": 7400.05,
+      "timestamp_utc": "2026-12-25T18:40:18.420813+00:00",
+      "stdout_json": {
+        "command": "respond",
+        "task_id": "p0-stopped-01",
+        "ok": false,
+        "error": {
+          "code": "terminal_task",
+          "message": "terminal_task",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "terminal_task"
+    },
+    "replan_queue": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "replan",
+        "--task-id",
+        "p0-clarify-01",
+        "--message",
+        "Prefer running shoes under 5000 INR"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7217.78,
+      "timestamp_utc": "2026-12-25T18:40:25.638782+00:00",
+      "stdout_json": {
+        "command": "replan",
+        "task_id": "p0-clarify-01",
+        "ok": true,
+        "data": {
+          "id": "replan-65901c3561a44921ab6d866325ca2436",
+          "kind": "replan",
+          "payload": {
+            "message": "Prefer running shoes under 5000 INR"
+          },
+          "status": "pending",
+          "response": null,
+          "revision": 4
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "replan_duplicate_pending_rejected": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "replan",
+        "--task-id",
+        "p0-clarify-01",
+        "--message",
+        "Another replan while first pending"
+      ],
+      "exit_code": 4,
+      "elapsed_ms": 7710.23,
+      "timestamp_utc": "2026-12-25T18:40:33.349684+00:00",
+      "stdout_json": {
+        "command": "replan",
+        "task_id": "p0-clarify-01",
+        "ok": false,
+        "error": {
+          "code": "control_pending",
+          "message": "control_pending",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "control_pending"
+    }
+  }
+}

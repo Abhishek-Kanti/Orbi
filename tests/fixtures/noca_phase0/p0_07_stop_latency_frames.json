@@ -1,0 +1,44 @@
+{
+  "noca_version": "v0.0.2",
+  "noca_commit_sha": "0807956d52a0da2664259973ceb5d1e9122dd00f",
+  "noca_agent_version": "0.1.0",
+  "openshell_version_pinned": "v0.1.4",
+  "sanitized": true,
+  "execution_environment": {
+    "python_harness_cli_executed": true,
+    "live_wsl2_openshell_sandbox_executed": false,
+    "host_limitation": "No Linux WSL2 user distro installed (only stopped docker-desktop); Docker daemon stopped; noca/openshell not installed on host"
+  },
+  "check_id": "P0-07",
+  "title": "Three-Tier Stop Verification, WSL2 Polling Latency, Frame Access, and Port 8000 Conflict",
+  "verdict": "UNVERIFIED",
+  "verdict_scope": "Stop mechanics, 3-tier kill-switch proof, Lite-only view constraint, and port 8000 conflict verified from NOCA v0.0.2 source; live WSL2 polling latency (p50/p95) and live stop drain timing STRICTLY UNVERIFIED (no Linux WSL2 distro or running OpenShell/Docker on host)",
+  "verified_semantics": {
+    "three_tier_kill_switch": {
+      "tier_1_NOCA_TASK_STOP_CONFIRMED": "noca task stop queues stop control, cancels asyncio step tasks (0.1s poll), settles tracked terminal ops, supersedes pending requests, cleans up browser session, and polls status every 200ms up to 60s until state=='stopped'. Does NOT stop Windows controller processes or guarantee in-flight /actions batch halt (up to deadline_ms=120000).",
+      "tier_2_CONTROLLER_ACTIVITY_DRAINED": "Requires independent controller-side verification (e.g. noca vm services stop -> NOCA_SERVICES_STOPPED=true and noca vm services status -> state=='stopped', zero owned PIDs/listeners on ports 8000/8001/8002).",
+      "tier_3_DESKTOP_INPUT_HALT_VERIFIED": "Requires CONTROLLER_ACTIVITY_DRAINED plus independent host-side verification (Orbi MOD-14 Windows Companion kill-switch engaged / zero active input locks)."
+    },
+    "screenshot_and_frame_access": {
+      "noca_task_view": "Strictly Lite-sandbox only (cmd/task.go ensureLinkedLiteSandbox rejects autonomous sandboxes).",
+      "autonomous_alternatives": [
+        "Orbi MOD-14 Windows Companion screenshot capture on target desktop",
+        "Sandbox observation artifact paths recorded in result.steps[].observations[].artifacts and audit tool_finished events"
+      ]
+    },
+    "localhost_port_8000_conflict": {
+      "noca_computer_controller_port": 8000,
+      "noca_source": "internal/vm/remote_service_lifecycle.go (hardcoded port 8000; refuses startup with state='conflict' if owned by another executable)",
+      "orbi_default_api_port": 8000,
+      "orbi_source": "src/orbi/config.py (api_port default=8000)",
+      "mitigation": "Co-hosted Windows deployments MUST set ORBI_API_PORT to a non-conflicting port (e.g., 8100) or run NOCA controllers on an isolated VM/host."
+    }
+  },
+  "wsl2_polling_latency_ms": {
+    "status": "UNVERIFIED",
+    "p50_ms": null,
+    "p95_ms": null,
+    "sample_count": 0,
+    "reason": "No Linux WSL2 distribution installed (wsl -l -v shows only stopped docker-desktop) and Docker Desktop/OpenShell v0.1.4 not running on this host. Do not extrapolate."
+  }
+}

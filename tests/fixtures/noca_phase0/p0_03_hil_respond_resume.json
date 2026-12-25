@@ -1,0 +1,255 @@
+{
+  "noca_version": "v0.0.2",
+  "noca_commit_sha": "0807956d52a0da2664259973ceb5d1e9122dd00f",
+  "noca_agent_version": "0.1.0",
+  "openshell_version_pinned": "v0.1.4",
+  "sanitized": true,
+  "execution_environment": {
+    "python_harness_cli_executed": true,
+    "live_wsl2_openshell_sandbox_executed": false,
+    "host_limitation": "No Linux WSL2 user distro installed (only stopped docker-desktop); Docker daemon stopped; noca/openshell not installed on host"
+  },
+  "check_id": "P0-03",
+  "title": "HIL Request Discrimination, Respond Validation, and Two-Step Continuation",
+  "verdict": "PASS",
+  "verdict_scope": "Empirically verified respond subtype validation, exit codes, and SQLite state transitions against real noca-agent v0.0.2 CLI; live resumed LLM/controller execution UNVERIFIED without OpenShell/WSL2",
+  "verified_semantics": {
+    "subtype_discrimination": "Both clarification questions and tool approvals use kind=='input'. Non-empty payload.approvals requires --decision approve|deny; empty/absent payload.approvals requires --message (--answer). Mismatch fails deterministically with response_type_mismatch (exit 4).",
+    "two_step_continuation_required": "noca task respond ONLY writes requests.status='answered' and emits response_recorded; the paused agent process already exited and released runner.lock. Caller MUST invoke noca task start <sandbox> --task-id <id> (without --query) to resume execution.",
+    "denial_semantics": "Verified in orchestrator.py & test_controls.py: --decision deny never executes the deferred tool call, consumes the request, and returns a denied ToolReturnPart so the LLM can ask for an alternative."
+  },
+  "empirical_probes": {
+    "respond_decision_on_clarification_rejected": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "respond",
+        "--task-id",
+        "p0-clarify-01",
+        "--request-id",
+        "request-clarify-001",
+        "--decision",
+        "deny"
+      ],
+      "exit_code": 4,
+      "elapsed_ms": 7192.59,
+      "timestamp_utc": "2026-12-25T18:38:55.042437+00:00",
+      "stdout_json": {
+        "command": "respond",
+        "task_id": "p0-clarify-01",
+        "ok": false,
+        "error": {
+          "code": "response_type_mismatch",
+          "message": "response_type_mismatch",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "response_type_mismatch"
+    },
+    "respond_answer_on_approval_rejected": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "respond",
+        "--task-id",
+        "p0-approve-01",
+        "--request-id",
+        "request-approve-001",
+        "--answer",
+        "yes please"
+      ],
+      "exit_code": 4,
+      "elapsed_ms": 7166.12,
+      "timestamp_utc": "2026-12-25T18:39:02.208258+00:00",
+      "stdout_json": {
+        "command": "respond",
+        "task_id": "p0-approve-01",
+        "ok": false,
+        "error": {
+          "code": "response_type_mismatch",
+          "message": "response_type_mismatch",
+          "retryable": false
+        }
+      },
+      "stdout_raw": null,
+      "stderr": "response_type_mismatch"
+    },
+    "respond_clarify_first": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "respond",
+        "--task-id",
+        "p0-clarify-01",
+        "--request-id",
+        "request-clarify-001",
+        "--answer",
+        "UK 9, black"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7280.41,
+      "timestamp_utc": "2026-12-25T18:39:09.488542+00:00",
+      "stdout_json": {
+        "command": "respond",
+        "task_id": "p0-clarify-01",
+        "ok": true,
+        "data": {
+          "id": "request-clarify-001",
+          "kind": "input",
+          "payload": {
+            "request_id": "request-clarify-001",
+            "question": "Which shoe size and color do you want?",
+            "approvals": []
+          },
+          "status": "answered",
+          "response": {
+            "answer": "UK 9, black"
+          }
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "respond_approve_first": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "respond",
+        "--task-id",
+        "p0-approve-01",
+        "--request-id",
+        "request-approve-001",
+        "--decision",
+        "approve"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 8376.73,
+      "timestamp_utc": "2026-12-25T18:39:47.529746+00:00",
+      "stdout_json": {
+        "command": "respond",
+        "task_id": "p0-approve-01",
+        "ok": true,
+        "data": {
+          "id": "request-approve-001",
+          "kind": "input",
+          "payload": {
+            "request_id": "request-approve-001",
+            "question": "Approve deferred tool call?",
+            "approvals": [
+              {
+                "call_id": "call-001",
+                "tool": "computer_action",
+                "args": {
+                  "state_id": "st-demo-001",
+                  "actions": [
+                    {
+                      "action": "click",
+                      "target": {
+                        "point": {
+                          "space": "capture_px",
+                          "x": 500,
+                          "y": 400
+                        }
+                      }
+                    }
+                  ]
+                },
+                "step_id": "step-1",
+                "profile": "computer_use",
+                "coordinate_scale": 1000
+              }
+            ]
+          },
+          "status": "answered",
+          "response": {
+            "decision": "approve"
+          }
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    },
+    "status_clarify_post_respond_and_replan": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "status",
+        "--task-id",
+        "p0-clarify-01"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 7376.98,
+      "timestamp_utc": "2026-12-25T18:40:40.726392+00:00",
+      "stdout_json": {
+        "command": "status",
+        "task_id": "p0-clarify-01",
+        "ok": true,
+        "data": {
+          "task_id": "p0-clarify-01",
+          "query": "Order running shoes from store",
+          "mode": "sequential",
+          "checkpoint": null,
+          "status": "awaiting_input",
+          "revision": 4,
+          "used_requests": 0,
+          "plan": [],
+          "final": null,
+          "steps": [],
+          "requests": [
+            {
+              "id": "request-clarify-001",
+              "kind": "input",
+              "payload": {
+                "request_id": "request-clarify-001",
+                "question": "Which shoe size and color do you want?",
+                "approvals": []
+              },
+              "status": "answered",
+              "response": {
+                "answer": "UK 9, black"
+              }
+            },
+            {
+              "id": "replan-65901c3561a44921ab6d866325ca2436",
+              "kind": "replan",
+              "payload": {
+                "message": "Prefer running shoes under 5000 INR"
+              },
+              "status": "pending",
+              "response": null
+            }
+          ],
+          "missing_artifacts": []
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    }
+  }
+}

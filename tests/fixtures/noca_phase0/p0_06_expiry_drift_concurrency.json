@@ -1,0 +1,136 @@
+{
+  "noca_version": "v0.0.2",
+  "noca_commit_sha": "0807956d52a0da2664259973ceb5d1e9122dd00f",
+  "noca_agent_version": "0.1.0",
+  "openshell_version_pinned": "v0.1.4",
+  "sanitized": true,
+  "execution_environment": {
+    "python_harness_cli_executed": true,
+    "live_wsl2_openshell_sandbox_executed": false,
+    "host_limitation": "No Linux WSL2 user distro installed (only stopped docker-desktop); Docker daemon stopped; noca/openshell not installed on host"
+  },
+  "check_id": "P0-06",
+  "title": "HIL Expiry Absence, Target Drift Invalidation, and Multi-Request Retention",
+  "verdict": "PASS",
+  "verdict_scope": "SQLite schema, drift invalidation code path, and historical request retention empirically verified against noca-agent v0.0.2; live target-change renewal against a live controller UNVERIFIED without OpenShell/VM",
+  "verified_semantics": {
+    "no_native_ttl": "requests table schema (store.py:122) has columns (task_id, id, kind, payload, status, response) with ZERO TTL or expires_at column. Pending requests never expire inside NOCA.",
+    "expiry_vs_cancellation_policy": "Orbi interaction expiry MUST preserve the paused task and escalate \u2014 NEVER auto-send --decision deny (rejected with response_type_mismatch on clarification/recovery prompts and triggers LLM workarounds on approvals). Explicit cancellation uses noca task stop, which marks pending/answered requests superseded.",
+    "target_drift_invalidation": "On resume (orchestrator.py:349-370), if SHA-256 target fingerprint changed for computer_use/browser_use/terminal_use, NOCA does NOT execute the approved tool; it atomically marks old request_id superseded, mints a fresh request-<uuid>, and enters awaiting_input with reason='approval_target_changed'.",
+    "historical_retention_in_feedback_list": "Proven empirically in status_approve_pending: both superseded (request-approve-000) and pending (request-approve-001) rows are retained in requests[]; Orbi MUST filter status=='pending'."
+  },
+  "empirical_probes": {
+    "status_approve_pending_with_superseded_history": {
+      "argv": [
+        "python3",
+        "-m",
+        "noca_agent",
+        "--config",
+        "<CONFIG>",
+        "--state-dir",
+        "<STATE_DIR>",
+        "status",
+        "--task-id",
+        "p0-approve-01"
+      ],
+      "exit_code": 0,
+      "elapsed_ms": 8788.14,
+      "timestamp_utc": "2026-12-25T18:38:33.260145+00:00",
+      "stdout_json": {
+        "command": "status",
+        "task_id": "p0-approve-01",
+        "ok": true,
+        "data": {
+          "task_id": "p0-approve-01",
+          "query": "Click checkout button on demo page",
+          "mode": "sequential",
+          "checkpoint": null,
+          "status": "awaiting_input",
+          "revision": 3,
+          "used_requests": 0,
+          "plan": [],
+          "final": null,
+          "steps": [],
+          "requests": [
+            {
+              "id": "request-approve-001",
+              "kind": "input",
+              "payload": {
+                "request_id": "request-approve-001",
+                "question": "Approve deferred tool call?",
+                "approvals": [
+                  {
+                    "call_id": "call-001",
+                    "tool": "computer_action",
+                    "args": {
+                      "state_id": "st-demo-001",
+                      "actions": [
+                        {
+                          "action": "click",
+                          "target": {
+                            "point": {
+                              "space": "capture_px",
+                              "x": 500,
+                              "y": 400
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "step_id": "step-1",
+                    "profile": "computer_use",
+                    "coordinate_scale": 1000
+                  }
+                ]
+              },
+              "status": "pending",
+              "response": null
+            },
+            {
+              "id": "request-approve-000",
+              "kind": "input",
+              "payload": {
+                "request_id": "request-approve-000",
+                "question": "Approve deferred tool call?",
+                "approvals": [
+                  {
+                    "call_id": "call-001",
+                    "tool": "computer_action",
+                    "args": {
+                      "state_id": "st-demo-001",
+                      "actions": [
+                        {
+                          "action": "click",
+                          "target": {
+                            "point": {
+                              "space": "capture_px",
+                              "x": 500,
+                              "y": 400
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "step_id": "step-1",
+                    "profile": "computer_use",
+                    "coordinate_scale": 1000
+                  }
+                ]
+              },
+              "status": "superseded",
+              "response": {
+                "decision": "approve"
+              }
+            }
+          ],
+          "missing_artifacts": []
+        }
+      },
+      "stdout_raw": null,
+      "stderr": ""
+    }
+  },
+  "unverified_live_tests": [
+    "Live window/focus mutation during awaiting_feedback pause triggering approval_target_changed against a live controller"
+  ]
+}
