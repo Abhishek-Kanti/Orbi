@@ -132,6 +132,14 @@ class OrbiRuntimeContainer:
         self.model_selector: ModelSelector | None = None
         self.model_adapter: ModelAdapterPort | None = None
         self.conversation_summary_worker: ConversationSummaryWorker | None = None
+        self.dreaming_orchestrator: Any | None = None
+        self.dreaming_config_store: Any | None = None
+        self.dreaming_query_port: Any | None = None
+        self.dreaming_activation: Any | None = None
+        self.dreaming_scheduler: Any | None = None
+        self.dreaming_review_service: Any | None = None
+        self.dreaming_personalization_provider: Any | None = None
+        self.dreaming_autonomy_coordinator: Any | None = None
         self.agent_runtime: AgentRuntime | None = None
         self.delivery_service: DeliveryService | None = None
         self.local_chat_service: LocalChatService | None = None
@@ -148,6 +156,7 @@ class OrbiRuntimeContainer:
         self._memory_reconcile_lock = threading.Lock()
         self._memory_extraction_lock = threading.Lock()
         self._conversation_summary_lock = threading.Lock()
+        self._dreaming_lock = threading.Lock()
 
     @property
     def is_started(self) -> bool:
@@ -518,6 +527,27 @@ class OrbiRuntimeContainer:
                     enabled=True,
                 )
 
+            if (
+                self.settings.dreaming_enabled
+                and self.pools is not None
+                and self.memory_store is not None
+                and self.memory_resolution_engine is not None
+            ):
+                from orbi.modules.mod11_dreaming import (
+                    Mod10MemoryGatewayAdapter,
+                    PersonalizationContextProvider,
+                    PostgresFeedbackStore,
+                )
+
+                if self.dreaming_personalization_provider is None:
+                    self.dreaming_personalization_provider = PersonalizationContextProvider(
+                        memory_gateway=Mod10MemoryGatewayAdapter(
+                            store=self.memory_store,
+                            resolution_engine=self.memory_resolution_engine,
+                        ),
+                        feedback_store=PostgresFeedbackStore(self.pools),
+                    )
+
             self.agent_runtime = AgentRuntime(
                 pools=self.pools,
                 settings=self.settings,
@@ -530,6 +560,7 @@ class OrbiRuntimeContainer:
                 model_adapter=self.model_adapter,
                 model_selector=None if self._injected_model_adapter is not None else self.model_selector,
                 startup_memory_provider=startup_memory_provider,
+                personalization_provider=self.dreaming_personalization_provider,
                 audit_service=self.audit_service,
                 instance_id=self.settings.instance_id,
                 checkpointer=self.checkpointer,
@@ -657,6 +688,92 @@ class OrbiRuntimeContainer:
                     self.delivery_service.register_sender(tg_sender)
                     self.telegram_ingress.set_channel_sender(tg_sender)
                 self.dispatcher = build_aiogram_dispatcher(self.telegram_ingress)
+
+            if self.settings.dreaming_enabled:
+                if (
+                    self.pools is None
+                    or self.memory_store is None
+                    or self.memory_resolution_engine is None
+                ):
+                    raise RuntimeError(
+                        "Dreaming is enabled (dreaming_enabled=True) but production persistence "
+                        "or MOD-10 memory infrastructure is unavailable; refusing to fall back to "
+                        "in-memory storage."
+                    )
+                if self.dreaming_orchestrator is None:
+                    from orbi.modules.mod11_dreaming import (
+                        AdaptiveStrategyConfig,
+                        AdaptiveStrategySelector,
+                        AutonomyCoordinator,
+                        BoundedAutonomyExecutor,
+                        DreamingActivationService,
+                        DreamingOrchestrator,
+                        DreamingOrchestratorConfig,
+                        DreamingScheduler,
+                        InMemoryAutonomyStore,
+                        Mod03ExperienceSourceAdapter,
+                        Mod10MemoryGatewayAdapter,
+                        PersonalizationContextProvider,
+                        PostgresCycleStore,
+                        PostgresDreamingConfigStore,
+                        PostgresDreamingQueryAdapter,
+                        PostgresFeedbackStore,
+                        ProposalReviewService,
+                    )
+
+                    cycle_store = PostgresCycleStore(self.pools)
+                    feedback_store = PostgresFeedbackStore(self.pools)
+                    mod10_gw = Mod10MemoryGatewayAdapter(
+                        store=self.memory_store,
+                        resolution_engine=self.memory_resolution_engine,
+                    )
+                    self.dreaming_autonomy_coordinator = AutonomyCoordinator(
+                        store=InMemoryAutonomyStore(),
+                        executor=BoundedAutonomyExecutor(),
+                    )
+                    self.dreaming_orchestrator = DreamingOrchestrator(
+                        cycle_store=cycle_store,
+                        experience_source=Mod03ExperienceSourceAdapter(self.pools),
+                        memory_gateway=mod10_gw,
+                        config=DreamingOrchestratorConfig(
+                            lease_ttl_seconds=self.settings.dreaming_lease_ttl_seconds,
+                        ),
+                        strategy_selector=AdaptiveStrategySelector(),
+                        strategy_config=AdaptiveStrategyConfig(enabled=True),
+                        feedback_store=feedback_store,
+                        autonomy_coordinator=self.dreaming_autonomy_coordinator,
+                    )
+                    self.dreaming_personalization_provider = PersonalizationContextProvider(
+                        memory_gateway=mod10_gw,
+                        feedback_store=feedback_store,
+                    )
+                    self.dreaming_config_store = PostgresDreamingConfigStore(
+                        self.pools,
+                        audit_service=self.audit_service,
+                    )
+                    self.dreaming_query_port = PostgresDreamingQueryAdapter(
+                        pools=self.pools,
+                        config_store=self.dreaming_config_store,
+                    )
+                    self.dreaming_activation = DreamingActivationService(
+                        orchestrator=self.dreaming_orchestrator,
+                        config_store=self.dreaming_config_store,
+                        pools=self.pools,
+                        audit_service=self.audit_service,
+                    )
+                    self.dreaming_scheduler = DreamingScheduler(
+                        activation_service=self.dreaming_activation,
+                        config_store=self.dreaming_config_store,
+                        pools=self.pools,
+                    )
+                    self.dreaming_review_service = ProposalReviewService(
+                        cycle_store=cycle_store,
+                        mod10_gateway=mod10_gw,
+                        pools=self.pools,
+                        audit_service=self.audit_service,
+                    )
+                # Startup recovery for any interrupted durable cycles before background loop begins
+                await asyncio.to_thread(self.reconcile_dreaming_once)
 
             if self.settings.enable_background_workers:
                 self._stop_event = asyncio.Event()
@@ -829,6 +946,14 @@ class OrbiRuntimeContainer:
             self.memory_extractor = None
         self.memory_extraction_worker = None
         self.entity_resolver = None
+        self.dreaming_orchestrator = None
+        self.dreaming_config_store = None
+        self.dreaming_query_port = None
+        self.dreaming_activation = None
+        self.dreaming_scheduler = None
+        self.dreaming_review_service = None
+        self.dreaming_personalization_provider = None
+        self.dreaming_autonomy_coordinator = None
 
         if self.shadow_graph_query_adapter is not None:
             try:
@@ -1222,6 +1347,36 @@ class OrbiRuntimeContainer:
             }
         finally:
             self._conversation_summary_lock.release()
+
+    def reconcile_dreaming_once(self, *, max_cycles: int = 5) -> dict[str, Any]:
+        """Run one bounded, non-overlapping Dreaming cycle recovery pass (propose-only)."""
+        if self.dreaming_orchestrator is None:
+            return {"enabled": False}
+        if not self._dreaming_lock.acquire(blocking=False):
+            return {"enabled": True, "skipped_busy": True}
+        try:
+            sched_activated = 0
+            if self.dreaming_scheduler is not None:
+                tick = self.dreaming_scheduler.run_pending_schedules(
+                    worker_id=f"{self._worker_id}-sched",
+                    limit=max_cycles,
+                )
+                sched_activated = tick.activated_count
+            summary = self.dreaming_orchestrator.reconcile_interrupted_cycles(
+                worker_id=f"{self._worker_id}-dream",
+                limit=max_cycles,
+            )
+            return {
+                "enabled": True,
+                "skipped_busy": False,
+                "durable": getattr(getattr(self.dreaming_orchestrator, "_store", None), "is_durable", False),
+                "scheduled_activated": sched_activated,
+                "leases_reclaimed": summary["leases_reclaimed"],
+                "cycles_resumed": summary["cycles_resumed"],
+                "cycles_failed": summary["cycles_failed"],
+            }
+        finally:
+            self._dreaming_lock.release()
 
     def process_once(self, *, max_deliveries: int = 20) -> dict[str, int]:
         """Run one synchronous pass of reconcile + worker turn + single delivery pass."""
@@ -1628,6 +1783,20 @@ class OrbiRuntimeContainer:
                         logging.WARNING,
                         "conversation.summary.loop_failed",
                         f"Conversation summary loop iteration failed: {type(exc).__name__}",
+                        module="APP",
+                        metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
+                    )
+            if self.dreaming_orchestrator is not None:
+                try:
+                    await asyncio.to_thread(self.reconcile_dreaming_once)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "dreaming.reconcile.loop_failed",
+                        f"Dreaming reconciliation loop iteration failed: {type(exc).__name__}",
                         module="APP",
                         metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
                     )

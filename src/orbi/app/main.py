@@ -69,6 +69,31 @@ class LocalInteractionRespondRequest(BaseModel):
     timeout_seconds: float = Field(default=60.0, gt=0.0, le=180.0)
 
 
+class DreamingTriggerRequest(BaseModel):
+    """Request payload for ``POST /api/v1/dreaming/cycles``."""
+
+    idempotency_key: str = Field(min_length=1, max_length=256)
+    window_hours: int = Field(default=24, ge=1, le=720)
+    wait: bool = Field(default=False)
+
+
+class DreamingConfigUpdateRequest(BaseModel):
+    """Request payload for ``PUT /api/v1/dreaming/config``."""
+
+    enabled: bool | None = Field(default=None)
+    auto_schedule_enabled: bool | None = Field(default=None)
+    frequency_minutes: int | None = Field(default=None, ge=15, le=10080)
+    missed_window_policy: Literal["run_once", "skip"] | None = Field(default=None)
+    max_cycles_per_day: int | None = Field(default=None, ge=1, le=48)
+    schedule_timezone: str | None = Field(default=None, max_length=64)
+
+
+class DreamingProposalDecisionRequest(BaseModel):
+    """Request payload for ``POST /api/v1/dreaming/proposals/{candidate_id}/approve|reject``."""
+
+    reason: str = Field(default="User reviewed proposal", min_length=1, max_length=500)
+
+
 def _is_loopback_host(host: str | None) -> bool:
     return (host or "").strip().lower() in _LOOPBACK_HOSTS
 
@@ -350,6 +375,271 @@ def create_app(
             result["timed_out"] = timed_out
 
         return JSONResponse(status_code=status.HTTP_200_OK, content=result)
+
+    def _dreaming_auth_ctx(local_chat: LocalChatService) -> Any:
+        from orbi.modules.mod10_memory.models import MemoryAuthContext
+
+        return MemoryAuthContext(
+            tenant_id=local_chat.owner.tenant_id,
+            actor_user_id=local_chat.owner.owner_user_id,
+            actor_principal=local_chat.owner.owner_principal,
+        )
+
+    @app.post("/api/v1/dreaming/cycles")
+    async def dreaming_trigger_cycle(
+        body: DreamingTriggerRequest,
+        request: Request,
+    ) -> JSONResponse:
+        from datetime import datetime, timedelta, timezone
+        from orbi.modules.mod11_dreaming import (
+            CycleInProgressError,
+            DailyQuotaExceededError,
+            DreamingDisabledError,
+            IdempotencyConflictError,
+        )
+
+        _enforce_local_api_access(request, runtime_container.settings)
+        local_chat = _require_local_chat_service(runtime_container)
+        if runtime_container.dreaming_activation is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Dreaming activation service is not initialized",
+            )
+        auth_ctx = _dreaming_auth_ctx(local_chat)
+        now_utc = datetime.now(timezone.utc)
+        win_start = now_utc - timedelta(hours=body.window_hours)
+        try:
+            res = await asyncio.to_thread(
+                runtime_container.dreaming_activation.trigger_cycle,
+                auth_ctx=auth_ctx,
+                window_start=win_start,
+                window_end=now_utc,
+                idempotency_key=body.idempotency_key,
+                trigger="manual",
+                wait=body.wait,
+                now_utc=now_utc,
+                review_service=runtime_container.dreaming_review_service,
+            )
+        except DreamingDisabledError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except (IdempotencyConflictError, CycleInProgressError) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        except DailyQuotaExceededError as exc:
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "cycle_id": str(res.cycle.cycle_id),
+                "state": res.cycle.state.value,
+                "trigger": res.cycle.trigger,
+                "triggered_by_principal": res.triggered_by_principal,
+                "idempotent_replay": res.idempotent_replay,
+                "in_progress_replay": res.in_progress_replay,
+            },
+        )
+
+    @app.get("/api/v1/dreaming/config")
+    async def dreaming_get_config(request: Request) -> JSONResponse:
+        _enforce_local_api_access(request, runtime_container.settings)
+        local_chat = _require_local_chat_service(runtime_container)
+        if runtime_container.dreaming_config_store is None:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Dreaming config not initialized")
+        cfg = await asyncio.to_thread(
+            runtime_container.dreaming_config_store.get_config,
+            auth_ctx=_dreaming_auth_ctx(local_chat),
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=cfg.to_dict())
+
+    @app.put("/api/v1/dreaming/config")
+    async def dreaming_update_config(body: DreamingConfigUpdateRequest, request: Request) -> JSONResponse:
+        from orbi.modules.mod11_dreaming import DreamingConfigUpdate
+
+        _enforce_local_api_access(request, runtime_container.settings)
+        local_chat = _require_local_chat_service(runtime_container)
+        if runtime_container.dreaming_config_store is None:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Dreaming config not initialized")
+        try:
+            cfg = await asyncio.to_thread(
+                runtime_container.dreaming_config_store.upsert_config,
+                auth_ctx=_dreaming_auth_ctx(local_chat),
+                update=DreamingConfigUpdate(
+                    enabled=body.enabled,
+                    auto_schedule_enabled=body.auto_schedule_enabled,
+                    frequency_minutes=body.frequency_minutes,
+                    missed_window_policy=body.missed_window_policy,
+                    max_cycles_per_day=body.max_cycles_per_day,
+                    schedule_timezone=body.schedule_timezone,
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+        return JSONResponse(status_code=status.HTTP_200_OK, content=cfg.to_dict())
+
+    @app.get("/api/v1/dreaming/status")
+    async def dreaming_status(request: Request) -> JSONResponse:
+        _enforce_local_api_access(request, runtime_container.settings)
+        local_chat = _require_local_chat_service(runtime_container)
+        if runtime_container.dreaming_query_port is None:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Dreaming query port not initialized")
+        summary = await asyncio.to_thread(
+            runtime_container.dreaming_query_port.get_status_summary,
+            auth_ctx=_dreaming_auth_ctx(local_chat),
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=summary.to_dict())
+
+    @app.get("/api/v1/dreaming/personalization")
+    async def dreaming_personalization_context(request: Request) -> JSONResponse:
+        _enforce_local_api_access(request, runtime_container.settings)
+        local_chat = _require_local_chat_service(runtime_container)
+        provider = getattr(runtime_container, "dreaming_personalization_provider", None)
+        if provider is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Dreaming personalization provider not initialized",
+            )
+        ctx_resp = await asyncio.to_thread(
+            provider.get_personalization_context,
+            auth_ctx=_dreaming_auth_ctx(local_chat),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "tenant_id": str(ctx_resp.tenant_id),
+                "actor_user_id": str(ctx_resp.actor_user_id),
+                "is_baseline_fallback": ctx_resp.is_baseline_fallback,
+                "failed_closed": ctx_resp.failed_closed,
+                "reason": ctx_resp.reason,
+                "entries": [
+                    {
+                        "entry_id": str(e.entry_id),
+                        "dimension": e.dimension.value,
+                        "key": e.key,
+                        "value": "[REDACTED_SENSITIVE]" if e.is_sensitive else e.value,
+                        "contextual_scope": e.contextual_scope,
+                        "trust_tier": e.trust_tier.value,
+                        "is_explicit": e.is_explicit,
+                        "confidence": e.confidence,
+                    }
+                    for e in ctx_resp.profile.entries
+                ],
+            },
+        )
+
+    @app.get("/api/v1/dreaming/cycles")
+    async def dreaming_list_cycles(
+        request: Request,
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> JSONResponse:
+        _enforce_local_api_access(request, runtime_container.settings)
+        local_chat = _require_local_chat_service(runtime_container)
+        if runtime_container.dreaming_query_port is None:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Dreaming query port not initialized")
+        cycles = await asyncio.to_thread(
+            runtime_container.dreaming_query_port.list_cycles,
+            auth_ctx=_dreaming_auth_ctx(local_chat),
+            limit=limit,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"cycles": [c.to_dict() for c in cycles], "count": len(cycles)},
+        )
+
+    @app.get("/api/v1/dreaming/proposals")
+    async def dreaming_list_proposals(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> JSONResponse:
+        _enforce_local_api_access(request, runtime_container.settings)
+        local_chat = _require_local_chat_service(runtime_container)
+        if runtime_container.dreaming_review_service is None:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Dreaming review service not initialized")
+        items = await asyncio.to_thread(
+            runtime_container.dreaming_review_service.list_pending_reviews,
+            auth_ctx=_dreaming_auth_ctx(local_chat),
+            limit=limit,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"proposals": [r.to_dict() for r in items], "count": len(items)},
+        )
+
+    @app.get("/api/v1/dreaming/proposals/{candidate_id}")
+    async def dreaming_get_proposal(candidate_id: UUID, request: Request) -> JSONResponse:
+        from orbi.modules.mod11_dreaming import ProposalNotFoundError
+
+        _enforce_local_api_access(request, runtime_container.settings)
+        local_chat = _require_local_chat_service(runtime_container)
+        if runtime_container.dreaming_review_service is None:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Dreaming review service not initialized")
+        try:
+            rev, cand, prov = await asyncio.to_thread(
+                runtime_container.dreaming_review_service.get_review_detail,
+                auth_ctx=_dreaming_auth_ctx(local_chat),
+                candidate_id=candidate_id,
+            )
+        except ProposalNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "review": rev.to_dict(),
+                "candidate": cand.to_dict() if cand else None,
+                "provenance": prov.to_dict() if prov else None,
+            },
+        )
+
+    @app.post("/api/v1/dreaming/proposals/{candidate_id}/approve")
+    async def dreaming_approve_proposal(
+        candidate_id: UUID,
+        body: DreamingProposalDecisionRequest,
+        request: Request,
+    ) -> JSONResponse:
+        from orbi.modules.mod11_dreaming import ProposalConflictError, ProposalNotFoundError
+
+        _enforce_local_api_access(request, runtime_container.settings)
+        local_chat = _require_local_chat_service(runtime_container)
+        if runtime_container.dreaming_review_service is None:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Dreaming review service not initialized")
+        try:
+            rev = await asyncio.to_thread(
+                runtime_container.dreaming_review_service.approve_proposal,
+                auth_ctx=_dreaming_auth_ctx(local_chat),
+                candidate_id=candidate_id,
+                reason=body.reason,
+            )
+        except ProposalNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        except ProposalConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        return JSONResponse(status_code=status.HTTP_200_OK, content=rev.to_dict())
+
+    @app.post("/api/v1/dreaming/proposals/{candidate_id}/reject")
+    async def dreaming_reject_proposal(
+        candidate_id: UUID,
+        body: DreamingProposalDecisionRequest,
+        request: Request,
+    ) -> JSONResponse:
+        from orbi.modules.mod11_dreaming import ProposalConflictError, ProposalNotFoundError
+
+        _enforce_local_api_access(request, runtime_container.settings)
+        local_chat = _require_local_chat_service(runtime_container)
+        if runtime_container.dreaming_review_service is None:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Dreaming review service not initialized")
+        try:
+            rev = await asyncio.to_thread(
+                runtime_container.dreaming_review_service.reject_proposal,
+                auth_ctx=_dreaming_auth_ctx(local_chat),
+                candidate_id=candidate_id,
+                reason=body.reason,
+            )
+        except ProposalNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        except ProposalConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        return JSONResponse(status_code=status.HTTP_200_OK, content=rev.to_dict())
 
     @app.post("/webhooks/telegram")
     async def telegram_webhook(request: Request) -> JSONResponse:
