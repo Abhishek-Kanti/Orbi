@@ -351,6 +351,16 @@ class OrbiSettings(BaseSettings):
         le=32000,
         description="Hard total character limit for formatted memory-search context supplied to the model.",
     )
+    dreaming_enabled: bool = Field(
+        default=False,
+        description="Explicit opt-in flag (ORBI_DREAMING_ENABLED) enabling durable MOD-11 Dreaming orchestration.",
+    )
+    dreaming_lease_ttl_seconds: int = Field(
+        default=300,
+        ge=10,
+        le=3600,
+        description="Worker lease TTL in seconds for durable Dreaming cycle orchestration.",
+    )
     memory_context_max_approx_tokens: int = Field(
         default=750,
         ge=64,

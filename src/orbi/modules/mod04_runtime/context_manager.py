@@ -12,15 +12,17 @@ incrementally in the transient LangGraph scratchpad during active turns.
 
 from __future__ import annotations
 
+from datetime import datetime
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
 from orbi.db.pool import DatabasePools
 from orbi.logging_config import log_event, sanitize_log_text
 from orbi.modules.mod03_tasks import TaskManager, TaskRecord
+from orbi.modules.mod10_memory.models import MemoryAuthContext
 from orbi.modules.mod04_runtime.context_budget import (
     BudgetedContextResult,
     estimate_tool_declarations_tokens,
@@ -516,6 +518,20 @@ class PreparedModelContext:
     working_state_injected: bool
 
 
+class PersonalizationProviderPort(Protocol):
+    """Structural protocol for read-only M10 personalization context retrieval."""
+
+    def get_personalization_context(
+        self,
+        *,
+        auth_ctx: MemoryAuthContext,
+        subject_entity_ids: Sequence[str] = (),
+        include_sensitive: bool = False,
+        now_utc: datetime | None = None,
+    ) -> Any:
+        ...
+
+
 class ContextManager:
     """MOD-04 facade coordinating prompt assembly, conversation context, working state, and budgets."""
 
@@ -527,6 +543,7 @@ class ContextManager:
         conversation_assembler: ConversationContextAssembler,
         memory_assembler: MemoryContextAssembler,
         startup_memory_provider: StartupMemoryContextProvider | None = None,
+        personalization_provider: PersonalizationProviderPort | None = None,
         conversation_memory_enabled: bool = False,
     ) -> None:
         self._pools = pools
@@ -534,6 +551,7 @@ class ContextManager:
         self._conversation_assembler = conversation_assembler
         self._memory_assembler = memory_assembler
         self._startup_memory_provider = startup_memory_provider
+        self._personalization_provider = personalization_provider
         self._conversation_memory_enabled = bool(conversation_memory_enabled)
 
     @property
@@ -841,6 +859,49 @@ class ContextManager:
                 ordered_startup_sections.append(startup_mem_res.startup_preferences_section)
             if startup_mem_res.task_relevant_section is not None:
                 ordered_startup_sections.append(startup_mem_res.task_relevant_section)
+
+        # M10: Bounded, fail-closed continuous personalization context for the authenticated user.
+        if self._personalization_provider is not None and task.owner_user_id is not None:
+            try:
+                p_auth = MemoryAuthContext(
+                    tenant_id=task.tenant_id,
+                    actor_user_id=task.owner_user_id,
+                    actor_principal=f"user:{task.owner_user_id}",
+                    correlation_id=correlation_id,
+                )
+                p_resp = self._personalization_provider.get_personalization_context(
+                    auth_ctx=p_auth,
+                    include_sensitive=False,
+                )
+                if (
+                    p_resp is not None
+                    and not getattr(p_resp, "failed_closed", True)
+                    and not getattr(p_resp, "is_baseline_fallback", True)
+                    and getattr(p_resp, "profile", None) is not None
+                ):
+                    lines: list[str] = []
+                    goal_lower = (goal or "").lower()
+                    for entry in p_resp.profile.entries[:10]:
+                        if getattr(entry, "is_sensitive", False):
+                            continue
+                        scope = getattr(entry, "contextual_scope", None)
+                        if scope is not None and scope.lower() not in goal_lower:
+                            continue
+                        origin = "explicit" if getattr(entry, "is_explicit", False) else "inferred"
+                        scope_tag = f"[{scope}] " if scope else ""
+                        lines.append(f"- {scope_tag}({origin}) {entry.value}")
+                    if lines:
+                        ordered_startup_sections.append(
+                            PromptSection(
+                                title="[Continuous Personalization Context]",
+                                content="\n".join(lines)[:1200],
+                            )
+                        )
+            except Exception:
+                _LOGGER.debug(
+                    "Personalization context retrieval failed closed; using baseline",
+                    exc_info=True,
+                )
 
         # Deterministic ordering: startup preferences -> task-relevant memories -> Stage B summary.
         if summary_section is not None:

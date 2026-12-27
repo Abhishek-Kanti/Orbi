@@ -281,6 +281,7 @@ class AgentRuntime:
         memory_context_assembler: MemoryContextAssembler | None = None,
         conversation_context_assembler: ConversationContextAssembler | None = None,
         startup_memory_provider: StartupMemoryContextProvider | None = None,
+        personalization_provider: Any | None = None,
         context_manager: ContextManager | None = None,
         audit_service: AuditService,
         instance_id: str,
@@ -327,6 +328,7 @@ class AgentRuntime:
             conversation_assembler=self._conversation_context_assembler,
             memory_assembler=self._memory_context_assembler,
             startup_memory_provider=self._startup_memory_provider,
+            personalization_provider=personalization_provider,
             conversation_memory_enabled=settings.conversation_memory_enabled,
         )
         self._audit_service = audit_service
