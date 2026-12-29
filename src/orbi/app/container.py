@@ -69,6 +69,22 @@ from orbi.modules.mod18_delivery import (
     DeliveryStatus,
     LocalChannelSender,
 )
+from orbi.modules.mod19_noca import (
+    NocaAuthorizer,
+    NocaCommandTransport,
+    NocaEmergencyStopRecoveryWorker,
+    NocaGrantKeyring,
+    NocaPrivilegeDriftMonitor,
+    NocaProtocolClient,
+    NocaQueueDispatcher,
+    NocaReconciler,
+    NocaService,
+    NocaStopRecoverySupervisor,
+    PostgresNocaIdentityLookup,
+    PostgresNocaStore,
+    SubprocessNocaTransport,
+    TransportSource,
+)
 
 _LOGGER = logging.getLogger("orbi.app")
 
@@ -88,6 +104,7 @@ class OrbiRuntimeContainer:
         graph_projection_adapters: Mapping[str, DerivedGraphProjectionSyncPort] | None = None,
         browser_manager: PlaywrightBrowserManager | None = None,
         windows_companion_client: WindowsCompanionClient | None = None,
+        noca_transport: NocaCommandTransport | None = None,
     ) -> None:
         self.settings = settings
         self._injected_model_adapter = model_adapter
@@ -100,6 +117,7 @@ class OrbiRuntimeContainer:
         )
         self._injected_browser_manager = browser_manager
         self._injected_windows_companion_client = windows_companion_client
+        self._injected_noca_transport = noca_transport
 
         self.pools: DatabasePools | None = None
         self.checkpointer: OrbiPostgresCheckpointer | None = None
@@ -139,6 +157,17 @@ class OrbiRuntimeContainer:
         self.bot: Bot | None = None
         self.dispatcher: Dispatcher | None = None
         self.bot_info: dict[str, Any] | None = None
+        self.noca_transport: NocaCommandTransport | None = None
+        self.noca_protocol: NocaProtocolClient | None = None
+        self.noca_store: PostgresNocaStore | None = None
+        self.noca_privilege_monitor: NocaPrivilegeDriftMonitor | None = None
+        self.noca_keyring: NocaGrantKeyring | None = None
+        self.noca_authorizer: NocaAuthorizer | None = None
+        self.noca_stop_recovery_worker: NocaEmergencyStopRecoveryWorker | None = None
+        self.noca_stop_recovery_supervisor: NocaStopRecoverySupervisor | None = None
+        self.noca_reconciler: NocaReconciler | None = None
+        self.noca_queue_dispatcher: NocaQueueDispatcher | None = None
+        self.noca_service: NocaService | None = None
 
         self._started = False
         self._stop_event: asyncio.Event | None = None
@@ -148,6 +177,7 @@ class OrbiRuntimeContainer:
         self._memory_reconcile_lock = threading.Lock()
         self._memory_extraction_lock = threading.Lock()
         self._conversation_summary_lock = threading.Lock()
+        self._noca_reconcile_lock = threading.Lock()
 
     @property
     def is_started(self) -> bool:
@@ -564,6 +594,16 @@ class OrbiRuntimeContainer:
                 if self.settings.windows_companion_secret
                 else None
             )
+            noca_grant_secret = (
+                self.settings.noca_grant_hmac_master_secret.get_secret_value()
+                if self.settings.noca_grant_hmac_master_secret
+                else None
+            )
+            noca_grant_prev_secret = (
+                self.settings.noca_grant_previous_hmac_master_secret.get_secret_value()
+                if self.settings.noca_grant_previous_hmac_master_secret
+                else None
+            )
             extra_secrets = tuple(
                 dict.fromkeys(
                     s
@@ -577,6 +617,8 @@ class OrbiRuntimeContainer:
                         global_op_secret,
                         local_api_token,
                         windows_companion_secret,
+                        noca_grant_secret,
+                        noca_grant_prev_secret,
                     )
                     if s
                 )
@@ -657,6 +699,105 @@ class OrbiRuntimeContainer:
                     self.delivery_service.register_sender(tg_sender)
                     self.telegram_ingress.set_channel_sender(tg_sender)
                 self.dispatcher = build_aiogram_dispatcher(self.telegram_ingress)
+
+            # MOD-19 NOCA Three-Plane Initialization (v7.2 §3):
+            # Plane 1 (management/reads) and Plane 2 (emergency stop recovery + F-02 drift audit)
+            # ALWAYS start regardless of enable_background_workers or noca_enabled.
+            # Live new-task execution remains hard-disabled in Phase 2 (allow_live_execution=False).
+            if self._injected_noca_transport is not None:
+                self.noca_transport = self._injected_noca_transport
+                noca_emergency_transport_live = True
+                noca_required_source = self._injected_noca_transport.transport_source
+            else:
+                self.noca_transport = SubprocessNocaTransport(
+                    allow_live_execution=False,
+                    allow_emergency_control=self.settings.noca_emergency_control_enabled,
+                    wsl_distro=self.settings.noca_wsl_distro,
+                )
+                noca_emergency_transport_live = bool(self.settings.noca_emergency_control_enabled)
+                noca_required_source = TransportSource.SUBPROCESS_NOCA_CLI
+
+            self.noca_protocol = NocaProtocolClient(
+                self.noca_transport,
+                cli_binary=self.settings.noca_cli_binary,
+                default_timeout_seconds=self.settings.noca_command_timeout_seconds,
+            )
+            self.noca_store = PostgresNocaStore(self.pools)
+            self.noca_privilege_monitor = NocaPrivilegeDriftMonitor(
+                self.pools,
+                enforce=self.settings.noca_enforce_least_privilege_db_role,
+                interval_seconds=self.settings.noca_privilege_audit_interval_seconds,
+                audit_service=self.audit_service,
+            )
+            self.noca_keyring = (
+                NocaGrantKeyring.from_settings(self.settings)
+                if self.settings.noca_grant_hmac_master_secret is not None
+                else None
+            )
+            self.noca_authorizer = NocaAuthorizer(
+                identity_lookup=PostgresNocaIdentityLookup(self.pools),
+                authz_service=self.authz_service,
+                keyring=self.noca_keyring,
+                audit_service=self.audit_service,
+            )
+            self.noca_stop_recovery_worker = NocaEmergencyStopRecoveryWorker(
+                store=self.noca_store,
+                protocol=self.noca_protocol,
+                batch_size=self.settings.noca_reconcile_batch_size,
+                lease_ttl_seconds=float(self.settings.noca_reconcile_lease_ttl_seconds),
+                stop_command_timeout_seconds=self.settings.noca_stop_command_timeout_seconds,
+                reconcile_command_timeout_seconds=self.settings.noca_reconcile_command_timeout_seconds,
+                observation_ttl_seconds=self.settings.noca_observation_ttl_seconds,
+                grace_seconds=self.settings.noca_launch_visibility_grace_seconds,
+                required_transport_source=noca_required_source,
+            )
+            self.noca_stop_recovery_supervisor = NocaStopRecoverySupervisor(
+                worker=self.noca_stop_recovery_worker,
+                poll_interval_seconds=self.settings.noca_stop_recovery_interval_seconds,
+                max_restarts=self.settings.noca_stop_recovery_max_restarts,
+                shutdown_join_timeout_seconds=self.settings.noca_stop_recovery_shutdown_join_timeout_seconds,
+                audit_service=self.audit_service,
+            )
+            self.noca_reconciler = NocaReconciler(
+                store=self.noca_store,
+                protocol=self.noca_protocol,
+                enabled=bool(self.settings.noca_enabled and self.settings.noca_reconcile_enabled),
+                privilege_monitor=self.noca_privilege_monitor,
+                batch_size=self.settings.noca_reconcile_batch_size,
+                lease_ttl_seconds=float(self.settings.noca_reconcile_lease_ttl_seconds),
+                reconcile_command_timeout_seconds=self.settings.noca_reconcile_command_timeout_seconds,
+                observation_ttl_seconds=self.settings.noca_observation_ttl_seconds,
+                grace_seconds=self.settings.noca_launch_visibility_grace_seconds,
+                max_lookup_failures=self.settings.noca_max_lookup_failures,
+                required_transport_source=noca_required_source,
+            )
+            self.noca_queue_dispatcher = NocaQueueDispatcher(
+                store=self.noca_store,
+                protocol=self.noca_protocol,
+                enabled=bool(self.settings.noca_enabled),
+                allow_live_execution=False,
+                privilege_monitor=self.noca_privilege_monitor,
+                batch_size=self.settings.noca_dispatch_batch_size,
+                lease_ttl_seconds=float(self.settings.noca_reconcile_lease_ttl_seconds),
+                launch_command_timeout_seconds=self.settings.noca_command_timeout_seconds,
+                reconcile_command_timeout_seconds=self.settings.noca_reconcile_command_timeout_seconds,
+                observation_ttl_seconds=self.settings.noca_observation_ttl_seconds,
+                required_transport_source=noca_required_source,
+            )
+            self.noca_service = NocaService(
+                store=self.noca_store,
+                authorizer=self.noca_authorizer,
+                stop_supervisor=self.noca_stop_recovery_supervisor,
+                reconciler=self.noca_reconciler,
+                dispatcher=self.noca_queue_dispatcher,
+                privilege_monitor=self.noca_privilege_monitor,
+                audit_service=self.audit_service,
+                noca_enabled=self.settings.noca_enabled,
+                emergency_stop_transport_live=noca_emergency_transport_live,
+                enforce_least_privilege_db_role=self.settings.noca_enforce_least_privilege_db_role,
+                lease_ttl_seconds=float(self.settings.noca_reconcile_lease_ttl_seconds),
+            )
+            await self.noca_service.start_plane2()
 
             if self.settings.enable_background_workers:
                 self._stop_event = asyncio.Event()
@@ -743,6 +884,9 @@ class OrbiRuntimeContainer:
                     ),
                     "memory_extraction_enabled": extraction_enabled,
                     "conversation_memory_enabled": self.settings.conversation_memory_enabled,
+                    "noca_enabled": self.settings.noca_enabled,
+                    "noca_emergency_control_enabled": self.settings.noca_emergency_control_enabled,
+                    "noca_enforce_least_privilege_db_role": self.settings.noca_enforce_least_privilege_db_role,
                 },
             )
             log_event(
@@ -812,6 +956,24 @@ class OrbiRuntimeContainer:
         self._bg_tasks = []
         self._polling_task = None
 
+        # Stop MOD-19 Plane 2 supervisor and F-02 drift monitor BEFORE closing DB pools (§3.2)
+        if self.noca_service is not None:
+            try:
+                await self.noca_service.stop_plane2()
+            except Exception:
+                _LOGGER.debug("Ignoring NocaService Plane 2 shutdown error", exc_info=True)
+        else:
+            if self.noca_stop_recovery_supervisor is not None:
+                try:
+                    await self.noca_stop_recovery_supervisor.stop()
+                except Exception:
+                    _LOGGER.debug("Ignoring NocaStopRecoverySupervisor stop error", exc_info=True)
+            if self.noca_privilege_monitor is not None:
+                try:
+                    await self.noca_privilege_monitor.stop()
+                except Exception:
+                    _LOGGER.debug("Ignoring NocaPrivilegeDriftMonitor stop error", exc_info=True)
+
         if self.bot is not None:
             try:
                 await self.bot.session.close()
@@ -859,6 +1021,17 @@ class OrbiRuntimeContainer:
         self.memory_retriever = None
         self.memory_resolution_engine = None
         self.memory_store = None
+        self.noca_service = None
+        self.noca_queue_dispatcher = None
+        self.noca_reconciler = None
+        self.noca_stop_recovery_supervisor = None
+        self.noca_stop_recovery_worker = None
+        self.noca_authorizer = None
+        self.noca_keyring = None
+        self.noca_privilege_monitor = None
+        self.noca_store = None
+        self.noca_protocol = None
+        self.noca_transport = None
 
         if self.openfga_client is not None:
             try:
@@ -1313,6 +1486,15 @@ class OrbiRuntimeContainer:
         polling_ok = (not polling_expected) or (
             self._polling_task is not None and not self._polling_task.done()
         )
+        noca_report: dict[str, Any] | None = None
+        noca_ok = True
+        degraded_components: list[str] = []
+        if self.noca_service is not None:
+            noca_snap = self.noca_service.get_readiness_snapshot(db_available=pg_ok)
+            noca_report = noca_snap.to_dict()
+            noca_ok = noca_snap.noca_service_ready
+            degraded_components.extend(noca_snap.degraded_components)
+
         ready = (
             self._started
             and pg_ok
@@ -1320,6 +1502,7 @@ class OrbiRuntimeContainer:
             and openfga_ok
             and workers_ok
             and polling_ok
+            and noca_ok
         )
         hygiene_repair_pending_count: int | None = 0
         if pg_ok and self.memory_store is not None:
@@ -1330,39 +1513,42 @@ class OrbiRuntimeContainer:
             except Exception:
                 hygiene_repair_pending_count = None
 
+        components: dict[str, Any] = {
+            "started": self._started,
+            "postgres": pg_ok,
+            "checkpointer": ckpt_ok,
+            "openfga": openfga_ok,
+            "workers": workers_ok,
+            "telegram_enabled": self.settings.telegram_enabled,
+            "telegram_polling": polling_ok,
+            "local_chat_ready": self.local_chat_service is not None,
+            "sensitive_tool_approvals_enabled": self.settings.allow_sensitive_tool_approvals,
+            "browser_tools_enabled": self.settings.browser_tools_enabled,
+            "browser_ready": self.browser_manager is not None,
+            "windows_companion_enabled": self.settings.windows_companion_enabled,
+            "windows_companion_ready": self.windows_companion_client is not None,
+            "local_memory_profile": self.settings.local_memory_profile,
+            "conversation_memory_enabled": self.settings.conversation_memory_enabled,
+            "memory_tools_enabled": self.settings.memory_tools_enabled,
+            "memory_curation_enabled": self.settings.memory_curation_enabled,
+            "memory_retriever_ready": self.memory_retriever is not None,
+            "memory_extraction_enabled": bool(
+                self.settings.memory_tools_enabled and self.settings.memory_extraction_enabled
+            ),
+            "memory_extraction_worker_ready": self.memory_extraction_worker is not None,
+            "graph_projection_worker_ready": self.graph_projection_worker is not None,
+            "graph_projection_adapters": (
+                list(self.graph_projection_worker.registered_projection_names)
+                if self.graph_projection_worker is not None
+                else []
+            ),
+            "openfga_hygiene_repair_pending_count": hygiene_repair_pending_count,
+            "noca": noca_report,
+        }
         return {
             "ready": ready,
-            "components": {
-                "started": self._started,
-                "postgres": pg_ok,
-                "checkpointer": ckpt_ok,
-                "openfga": openfga_ok,
-                "workers": workers_ok,
-                "telegram_enabled": self.settings.telegram_enabled,
-                "telegram_polling": polling_ok,
-                "local_chat_ready": self.local_chat_service is not None,
-                "sensitive_tool_approvals_enabled": self.settings.allow_sensitive_tool_approvals,
-                "browser_tools_enabled": self.settings.browser_tools_enabled,
-                "browser_ready": self.browser_manager is not None,
-                "windows_companion_enabled": self.settings.windows_companion_enabled,
-                "windows_companion_ready": self.windows_companion_client is not None,
-                "local_memory_profile": self.settings.local_memory_profile,
-                "conversation_memory_enabled": self.settings.conversation_memory_enabled,
-                "memory_tools_enabled": self.settings.memory_tools_enabled,
-                "memory_curation_enabled": self.settings.memory_curation_enabled,
-                "memory_retriever_ready": self.memory_retriever is not None,
-                "memory_extraction_enabled": bool(
-                    self.settings.memory_tools_enabled and self.settings.memory_extraction_enabled
-                ),
-                "memory_extraction_worker_ready": self.memory_extraction_worker is not None,
-                "graph_projection_worker_ready": self.graph_projection_worker is not None,
-                "graph_projection_adapters": (
-                    list(self.graph_projection_worker.registered_projection_names)
-                    if self.graph_projection_worker is not None
-                    else []
-                ),
-                "openfga_hygiene_repair_pending_count": hygiene_repair_pending_count,
-            },
+            "degraded_components": degraded_components,
+            "components": components,
         }
 
     def get_status_report(self) -> dict[str, Any]:
@@ -1424,8 +1610,43 @@ class OrbiRuntimeContainer:
                 "pending_interactions_count": pending_interactions_count,
                 "local_api_token_configured": self.settings.local_api_token is not None,
             },
+            "noca": readiness["components"].get("noca"),
+            "degraded_components": readiness.get("degraded_components", []),
             "components": readiness["components"],
         }
+
+    def reconcile_noca_once(self) -> dict[str, Any]:
+        """Run one bounded, non-overlapping pass of MOD-19 Plane 3 reconciliation & grant pruning."""
+        if self.noca_store is None:
+            return {"enabled": False}
+        if not self._noca_reconcile_lock.acquire(blocking=False):
+            return {"enabled": True, "skipped_busy": True}
+        try:
+            reconciled = 0
+            if self.noca_reconciler is not None and self.noca_reconciler.is_ready:
+                reconciled = self.noca_reconciler.run_once(
+                    worker_id=f"{self._worker_id}-noca-rec"
+                )
+            pruned_grants = 0
+            try:
+                pruned_grants = self.noca_store.prune_expired_consumed_grants()
+            except Exception as exc:
+                log_event(
+                    _LOGGER,
+                    logging.WARNING,
+                    "noca.grants.prune_failed",
+                    f"Expired NOCA consumed-grant pruning failed ({type(exc).__name__}); will retry",
+                    module="APP",
+                    metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
+                )
+            return {
+                "enabled": bool(self.noca_reconciler is not None and self.noca_reconciler.is_ready),
+                "skipped_busy": False,
+                "reconciled": reconciled,
+                "pruned_consumed_grants": pruned_grants,
+            }
+        finally:
+            self._noca_reconcile_lock.release()
 
     async def _run_telegram_polling(self) -> None:
         assert self.dispatcher is not None and self.bot is not None
@@ -1628,6 +1849,20 @@ class OrbiRuntimeContainer:
                         logging.WARNING,
                         "conversation.summary.loop_failed",
                         f"Conversation summary loop iteration failed: {type(exc).__name__}",
+                        module="APP",
+                        metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
+                    )
+            if self.noca_store is not None:
+                try:
+                    await asyncio.to_thread(self.reconcile_noca_once)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log_event(
+                        _LOGGER,
+                        logging.WARNING,
+                        "noca.reconcile.loop_failed",
+                        f"NOCA reconciliation loop iteration failed: {type(exc).__name__}",
                         module="APP",
                         metadata={"worker_id": self._worker_id, "error_type": type(exc).__name__},
                     )

@@ -15,6 +15,8 @@ from uuid import UUID
 
 NOCA_TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 NOCA_SANDBOX_NAME_PATTERN = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,17}[a-z0-9])?$")
+NOCA_VM_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SHA256_HEX_PATTERN = re.compile(r"\A[0-9a-f]{64}\Z")
 
 NOCA_RAW_STATUS_TO_STATE: dict[str, str] = {
     "planning": "starting",
@@ -180,6 +182,50 @@ class NocaSandboxStatus(StrEnum):
     DRAINING = "DRAINING"
     OFFLINE = "OFFLINE"
     DECOMMISSIONED = "DECOMMISSIONED"
+
+
+class LaunchProvenance(StrEnum):
+    """Authoritative launch provenance tracked on ``orbi_app.noca_executions`` (v7.2 §6)."""
+
+    UNKNOWN = "UNKNOWN"
+    CLAIMED_NOT_LAUNCHED = "CLAIMED_NOT_LAUNCHED"
+    LAUNCH_ATTEMPTED = "LAUNCH_ATTEMPTED"
+    LAUNCH_CONFIRMED = "LAUNCH_CONFIRMED"
+
+
+class ObservationKind(StrEnum):
+    """Strict observation categories recorded in ``orbi_app.noca_observations`` (v7.2 §5.2)."""
+
+    TASK_STATUS = "TASK_STATUS"
+    DEFENSIVE_ABSENCE = "DEFENSIVE_ABSENCE"
+    CORROBORATED_ABSENCE = "CORROBORATED_ABSENCE"
+
+
+class TransportSource(StrEnum):
+    """Provenance of the transport that captured a ``VerifiedNocaObservation``."""
+
+    SUBPROCESS_NOCA_CLI = "SUBPROCESS_NOCA_CLI"
+    INJECTED_TEST_TRANSPORT = "INJECTED_TEST_TRANSPORT"
+
+
+class WorkerMode(StrEnum):
+    """Mode-segregated execution writer identities for fenced SQL updates (v7.2 §12.5)."""
+
+    DISPATCHER_START = "DISPATCHER_START"
+    NON_STOP_WORKER = "NON_STOP_WORKER"
+    STOP_WORKER = "STOP_WORKER"
+
+
+class NocaStopRecoveryState(StrEnum):
+    """Lifecycle states of the Plane 2 ``NocaStopRecoverySupervisor`` (v7.2 §3.1)."""
+
+    STARTING = "STARTING"
+    HEALTHY = "HEALTHY"
+    DEGRADED = "DEGRADED"
+    FAILED = "FAILED"
+    STOPPING = "STOPPING"
+    STOPPED = "STOPPED"
+    STOPPED_UNCLEAN = "STOPPED_UNCLEAN"
 
 
 ApprovalDecision = Literal["approve", "deny"]
@@ -429,6 +475,182 @@ class NocaExecutionRecord:
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None
+    # Phase 2 additive columns (Migration 0023; defaulted for Phase 1 constructor compatibility)
+    idempotency_key: str | None = None
+    request_fingerprint: str | None = None
+    queued_query: str | None = None
+    launch_provenance: LaunchProvenance = LaunchProvenance.CLAIMED_NOT_LAUNCHED
+    launch_attempted_at: datetime | None = None
+    visibility_grace_anchor_at: datetime | None = None
+    active_stop_operation_id: UUID | None = None
+    terminal_observation_id: UUID | None = None
+    lookup_failure_count: int = 0
+    next_reconcile_after: datetime | None = None
+    is_legacy_0022_backfill: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class NocaExecutionSummary:
+    """Redacted execution summary DTO that explicitly excludes ``queued_query`` (v7.2 §1)."""
+
+    execution_id: UUID
+    tenant_id: UUID
+    owner_user_id: UUID
+    orbi_task_id: UUID | None
+    sandbox_id: UUID
+    desktop_target_id: UUID
+    noca_task_id: str
+    status: NocaExecutionStatus
+    launch_provenance: LaunchProvenance
+    noca_reported_state: str | None
+    noca_revision: int
+    last_event_seq: int
+    last_event_at: datetime | None
+    last_polled_at: datetime | None
+    stale_runner_suspected: bool
+    kill_switch_state: KillSwitchTier
+    kill_switch_evidence: dict[str, Any]
+    active_stop_operation_id: UUID | None
+    terminal_observation_id: UUID | None
+    lookup_failure_count: int
+    next_reconcile_after: datetime | None
+    has_queued_query: bool
+    version: int
+    final_payload: dict[str, Any] | None
+    error_code: str | None
+    error_message: str | None
+    created_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None
+    idempotency_key: str | None = None
+    is_legacy_0022_backfill: bool = False
+
+    @classmethod
+    def from_record(cls, record: NocaExecutionRecord) -> NocaExecutionSummary:
+        """Build a redacted summary from a full record without exposing ``queued_query``."""
+        return cls(
+            execution_id=record.execution_id,
+            tenant_id=record.tenant_id,
+            owner_user_id=record.owner_user_id,
+            orbi_task_id=record.orbi_task_id,
+            sandbox_id=record.sandbox_id,
+            desktop_target_id=record.desktop_target_id,
+            noca_task_id=record.noca_task_id,
+            status=record.status,
+            launch_provenance=record.launch_provenance,
+            noca_reported_state=record.noca_reported_state,
+            noca_revision=record.noca_revision,
+            last_event_seq=record.last_event_seq,
+            last_event_at=record.last_event_at,
+            last_polled_at=record.last_polled_at,
+            stale_runner_suspected=record.stale_runner_suspected,
+            kill_switch_state=record.kill_switch_state,
+            kill_switch_evidence=dict(record.kill_switch_evidence),
+            active_stop_operation_id=record.active_stop_operation_id,
+            terminal_observation_id=record.terminal_observation_id,
+            lookup_failure_count=record.lookup_failure_count,
+            next_reconcile_after=record.next_reconcile_after,
+            has_queued_query=record.queued_query is not None,
+            version=record.version,
+            final_payload=dict(record.final_payload) if record.final_payload is not None else None,
+            error_code=record.error_code,
+            error_message=record.error_message,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+            completed_at=record.completed_at,
+            idempotency_key=record.idempotency_key,
+            is_legacy_0022_backfill=record.is_legacy_0022_backfill,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedNocaObservation:
+    """Internal trusted observation produced strictly by ``NocaProtocolClient`` (v7.2 §5.1).
+
+    Maps 1-to-1 onto ``orbi_app.noca_observations`` structural invariants and excludes
+    raw prompt/query/HIL plaintext from ``evidence_payload``.
+    """
+
+    observation_id: UUID
+    sandbox_name: str
+    noca_task_id: str
+    observation_kind: ObservationKind
+    reported_state: NocaTaskState | None
+    noca_revision: int | None
+    status_exit_code: int
+    status_error_code: str | None
+    status_response_sha256: str
+    list_corroborated: bool
+    list_complete: bool
+    list_task_count: int | None
+    list_response_sha256: str | None
+    transport_source: TransportSource
+    captured_at: datetime
+    expires_at: datetime
+    evidence_payload: dict[str, Any] = field(default_factory=dict)
+    task_status: NocaTaskStatus | None = None
+
+    def __post_init__(self) -> None:
+        if not self.sandbox_name or not self.sandbox_name.strip():
+            raise ValueError("sandbox_name must not be blank")
+        if not self.noca_task_id or not self.noca_task_id.strip():
+            raise ValueError("noca_task_id must not be blank")
+        if not _SHA256_HEX_PATTERN.match(self.status_response_sha256):
+            raise ValueError("status_response_sha256 must be a 64-char lowercase hex SHA-256 digest")
+        if self.list_response_sha256 is not None and not _SHA256_HEX_PATTERN.match(
+            self.list_response_sha256
+        ):
+            raise ValueError("list_response_sha256 must be a 64-char lowercase hex SHA-256 digest")
+        if self.captured_at.tzinfo is None or self.expires_at.tzinfo is None:
+            raise ValueError("captured_at and expires_at must be timezone-aware UTC datetimes")
+        ttl_seconds = (self.expires_at - self.captured_at).total_seconds()
+        if ttl_seconds <= 0.0 or ttl_seconds > 120.0:
+            raise ValueError("expires_at must be strictly after captured_at and within 120 seconds")
+        if self.noca_revision is not None and self.noca_revision < 0:
+            raise ValueError("noca_revision must be non-negative when set")
+        if self.list_task_count is not None and self.list_task_count < 0:
+            raise ValueError("list_task_count must be non-negative when set")
+        if self.observation_kind == ObservationKind.TASK_STATUS:
+            if (
+                self.status_exit_code != 0
+                or self.status_error_code is not None
+                or self.reported_state is None
+                or self.list_corroborated
+                or self.list_complete
+                or self.list_task_count is not None
+                or self.list_response_sha256 is not None
+            ):
+                raise ValueError("TASK_STATUS observation violates ck_noca_observations_state_by_kind")
+        elif self.observation_kind == ObservationKind.DEFENSIVE_ABSENCE:
+            if (
+                self.status_exit_code != 4
+                or self.status_error_code != "task_not_found"
+                or self.reported_state is not None
+                or self.noca_revision is not None
+                or self.list_corroborated
+                or self.list_complete
+                or self.list_task_count is not None
+                or self.list_response_sha256 is not None
+            ):
+                raise ValueError(
+                    "DEFENSIVE_ABSENCE observation violates ck_noca_observations_state_by_kind"
+                )
+        elif self.observation_kind == ObservationKind.CORROBORATED_ABSENCE:
+            if (
+                self.status_exit_code != 4
+                or self.status_error_code != "task_not_found"
+                or self.reported_state is not None
+                or self.noca_revision is not None
+                or not self.list_corroborated
+                or not self.list_complete
+                or self.list_task_count is None
+                or self.list_response_sha256 is None
+            ):
+                raise ValueError(
+                    "CORROBORATED_ABSENCE observation violates ck_noca_observations_state_by_kind"
+                )
+        else:
+            raise ValueError(f"Unsupported observation_kind: {self.observation_kind!r}")
 
 
 @dataclass(frozen=True, slots=True)

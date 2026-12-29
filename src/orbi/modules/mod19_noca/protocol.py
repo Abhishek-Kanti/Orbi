@@ -14,12 +14,18 @@ Implements the exact protocol verified in Phase 0 (``tests/fixtures/noca_phase0/
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
+import logging
+import math
 import threading
 from typing import Any
+from uuid import uuid4
 
 from orbi.modules.mod19_noca.errors import (
     NocaAgentError,
+    NocaEvidenceValidationError,
     NocaProcessError,
     NocaProtocolError,
     NocaResponseConflictError,
@@ -44,9 +50,19 @@ from orbi.modules.mod19_noca.models import (
     NocaTaskState,
     NocaTaskStatus,
     NocaTaskSummary,
+    ObservationKind,
     OrbiDispatchStatus,
+    TransportSource,
+    VerifiedNocaObservation,
 )
 from orbi.modules.mod19_noca.transport import NocaCommandTransport
+
+logger = logging.getLogger(__name__)
+
+_MIN_OBSERVATION_TTL_SECONDS = 15.0
+_MAX_OBSERVATION_TTL_SECONDS = 120.0
+_LIST_BOOLEAN_TRUNCATION_KEYS = ("truncated", "has_more", "partial", "incomplete")
+_LIST_CURSOR_PAGINATION_KEYS = ("next_cursor", "next_page_token", "next_page", "cursor", "page_token")
 
 
 def validate_task_id(task_id: str) -> str:
@@ -942,4 +958,328 @@ class NocaProtocolClient:
             request_consumed_seq=consumed_seq,
             request_superseded_seq=superseded_seq,
             resolved_dispatch_status=resolved,
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 2 Trusted Observation Capture (v7.2 §5.1–§5.2)
+    # ------------------------------------------------------------------
+
+    def _resolve_transport_source(self) -> TransportSource:
+        source = getattr(self._transport, "transport_source", None)
+        if not isinstance(source, TransportSource):
+            raise NocaEvidenceValidationError(
+                "Configured NOCA transport does not declare a valid TransportSource"
+            )
+        return source
+
+    @staticmethod
+    def _validate_observation_ttl(ttl_seconds: float) -> float:
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
+            raise NocaEvidenceValidationError("observation ttl_seconds must be a finite number")
+        ttl = float(ttl_seconds)
+        if not math.isfinite(ttl) or ttl < _MIN_OBSERVATION_TTL_SECONDS or ttl > _MAX_OBSERVATION_TTL_SECONDS:
+            raise NocaEvidenceValidationError(
+                f"observation ttl_seconds must be within [{_MIN_OBSERVATION_TTL_SECONDS}, {_MAX_OBSERVATION_TTL_SECONDS}]"
+            )
+        return ttl
+
+    @staticmethod
+    def _sha256_utf8(raw_text: str) -> str:
+        return hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _extract_structured_error_code(result: NocaCliResult) -> tuple[str | None, str]:
+        """Extract exact structured error code from JSON envelope or Go CLI stderr.
+
+        Returns ``(error_code, digest_source)`` where ``digest_source`` is ``"stdout"``
+        when stdout is non-empty or ``"stderr"`` when the CLI wrote exclusively to stderr.
+        """
+        parsed = _try_parse_json_object(result.stdout)
+        if parsed is not None and isinstance(parsed.get("ok"), bool):
+            if parsed["ok"]:
+                return None, "stdout"
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                code = err.get("code")
+                if isinstance(code, str) and code.strip():
+                    return code.strip(), "stdout"
+            return None, "stdout"
+
+        combined = (result.stderr or result.stdout or "").strip()
+        marker = "noca-agent:"
+        if marker in combined:
+            tail = combined.split(marker, 1)[1].strip()
+            code, _, _ = tail.partition(":")
+            code_clean = code.strip()
+            if code_clean:
+                return code_clean, ("stdout" if result.stdout else "stderr")
+        return None, ("stdout" if result.stdout else "stderr")
+
+    @staticmethod
+    def _validate_unpaginated_list_payload(raw_obj: dict[str, Any], unwrapped_data: dict[str, Any]) -> list[dict[str, Any]]:
+        """Fail closed if ``noca task list`` shows truncation, pagination, or malformed entries."""
+        for container_label, container in (("envelope", raw_obj), ("data", unwrapped_data)):
+            for key in _LIST_BOOLEAN_TRUNCATION_KEYS:
+                if key in container:
+                    val = container[key]
+                    if val is not False and val is not None:
+                        raise NocaEvidenceValidationError(
+                            f"noca task list {container_label} indicated incomplete listing via {key}={val!r}"
+                        )
+            for key in _LIST_CURSOR_PAGINATION_KEYS:
+                if key in container and container[key] is not None:
+                    raise NocaEvidenceValidationError(
+                        f"noca task list {container_label} indicated pagination via non-null {key!r}"
+                    )
+
+        tasks = unwrapped_data.get("tasks")
+        if not isinstance(tasks, list):
+            raise NocaEvidenceValidationError("noca task list missing JSON array 'tasks'")
+
+        for count_key in ("total_count", "total"):
+            if count_key in unwrapped_data and unwrapped_data[count_key] is not None:
+                expected_total = unwrapped_data[count_key]
+                if type(expected_total) is not int or expected_total != len(tasks):
+                    raise NocaEvidenceValidationError(
+                        f"noca task list {count_key}={expected_total!r} mismatches len(tasks)={len(tasks)}"
+                    )
+
+        validated_items: list[dict[str, Any]] = []
+        for idx, item in enumerate(tasks):
+            if not isinstance(item, dict):
+                raise NocaEvidenceValidationError(
+                    f"noca task list entry at index {idx} is not a JSON object"
+                )
+            item_task_id = item.get("task_id")
+            if not isinstance(item_task_id, str) or not item_task_id.strip():
+                raise NocaEvidenceValidationError(
+                    f"noca task list entry at index {idx} missing non-empty string 'task_id'"
+                )
+            validated_items.append(item)
+        return validated_items
+
+    def observe_task_status(
+        self,
+        sandbox_name: str,
+        task_id: str,
+        *,
+        ttl_seconds: float = 60.0,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> VerifiedNocaObservation:
+        """Capture an internal ``TASK_STATUS`` observation bound to ``sandbox_name`` and ``task_id``.
+
+        Enforces strict ``parsed.task_id == task_id``, computes canonical UTF-8 SHA-256 of
+        raw stdout, records external UTC ``captured_at``, and strips prompt/query/HIL plaintext
+        from ``evidence_payload`` (v7.2 §5.1).
+        """
+        target = validate_sandbox_name(sandbox_name)
+        tid = validate_task_id(task_id)
+        ttl = self._validate_observation_ttl(ttl_seconds)
+        source = self._resolve_transport_source()
+
+        res = self._run(
+            ["task", "status", target, "--task-id", tid],
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        captured_at = datetime.now(timezone.utc)
+        if res.exit_code != 0:
+            _unwrap_agent_or_cli_json(res, command_label="task status")
+            raise NocaEvidenceValidationError(
+                f"Expected exit_code=0 for TASK_STATUS observation, got {res.exit_code}"
+            )
+        data = _unwrap_agent_or_cli_json(res, command_label="task status")
+        parsed = parse_task_status(data)
+        if parsed.task_id != tid:
+            raise NocaProtocolError(
+                f"NOCA task status task_id mismatch: expected {tid!r}, got {parsed.task_id!r}"
+            )
+
+        status_sha = self._sha256_utf8(res.stdout)
+        evidence_payload: dict[str, Any] = {
+            "raw_status": parsed.raw_status,
+            "mode": parsed.mode,
+            "used_requests": parsed.used_requests,
+            "step_count": len(parsed.steps),
+            "pending_hil_count": len(parsed.pending_hil_requests),
+            "pending_recovery_count": len(parsed.pending_recovery_requests),
+            "control_request_count": len(parsed.control_requests),
+            "require_reapproval": parsed.require_reapproval,
+            "has_final": parsed.final is not None,
+            "duration_ms": res.duration_ms,
+        }
+        return VerifiedNocaObservation(
+            observation_id=uuid4(),
+            sandbox_name=target,
+            noca_task_id=tid,
+            observation_kind=ObservationKind.TASK_STATUS,
+            reported_state=parsed.state,
+            noca_revision=parsed.revision,
+            status_exit_code=0,
+            status_error_code=None,
+            status_response_sha256=status_sha,
+            list_corroborated=False,
+            list_complete=False,
+            list_task_count=None,
+            list_response_sha256=None,
+            transport_source=source,
+            captured_at=captured_at,
+            expires_at=captured_at + timedelta(seconds=ttl),
+            evidence_payload=evidence_payload,
+            task_status=parsed,
+        )
+
+    def observe_defensive_absence(
+        self,
+        sandbox_name: str,
+        task_id: str,
+        *,
+        ttl_seconds: float = 60.0,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> VerifiedNocaObservation:
+        """Capture a ``DEFENSIVE_ABSENCE`` observation (solely for ``CLAIMED_NOT_LAUNCHED``).
+
+        Fails closed unless ``noca task status`` returns ``exit_code == 4`` AND structured
+        error ``code == 'task_not_found'`` (v7.2 §5.2).
+        """
+        target = validate_sandbox_name(sandbox_name)
+        tid = validate_task_id(task_id)
+        ttl = self._validate_observation_ttl(ttl_seconds)
+        source = self._resolve_transport_source()
+
+        res = self._run(
+            ["task", "status", target, "--task-id", tid],
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        captured_at = datetime.now(timezone.utc)
+        error_code, digest_source = self._extract_structured_error_code(res)
+        if res.exit_code != 4 or error_code != "task_not_found":
+            raise NocaEvidenceValidationError(
+                "DEFENSIVE_ABSENCE requires exit_code=4 and error.code='task_not_found'; "
+                f"got exit_code={res.exit_code}, error_code={error_code!r}"
+            )
+
+        raw_for_digest = res.stdout if digest_source == "stdout" else res.stderr
+        status_sha = self._sha256_utf8(raw_for_digest)
+        return VerifiedNocaObservation(
+            observation_id=uuid4(),
+            sandbox_name=target,
+            noca_task_id=tid,
+            observation_kind=ObservationKind.DEFENSIVE_ABSENCE,
+            reported_state=None,
+            noca_revision=None,
+            status_exit_code=4,
+            status_error_code="task_not_found",
+            status_response_sha256=status_sha,
+            list_corroborated=False,
+            list_complete=False,
+            list_task_count=None,
+            list_response_sha256=None,
+            transport_source=source,
+            captured_at=captured_at,
+            expires_at=captured_at + timedelta(seconds=ttl),
+            evidence_payload={
+                "status_digest_source": digest_source,
+                "duration_ms": res.duration_ms,
+            },
+            task_status=None,
+        )
+
+    def observe_corroborated_absence(
+        self,
+        sandbox_name: str,
+        task_id: str,
+        *,
+        ttl_seconds: float = 60.0,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> VerifiedNocaObservation:
+        """Capture a ``CORROBORATED_ABSENCE`` observation (``status`` exit 4 + complete ``list``).
+
+        Fails closed on any non-4 status, non-``task_not_found`` error, non-zero list exit,
+        malformed JSON, pagination/truncation indicators, missing ``task_id`` entries, or
+        contradictory presence of ``task_id`` in ``task list`` (v7.2 §5.1–§5.2).
+        """
+        target = validate_sandbox_name(sandbox_name)
+        tid = validate_task_id(task_id)
+        ttl = self._validate_observation_ttl(ttl_seconds)
+        source = self._resolve_transport_source()
+
+        status_res = self._run(
+            ["task", "status", target, "--task-id", tid],
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        # Anchor captured_at to the earlier status probe so grace_deadline comparisons remain conservative
+        captured_at = datetime.now(timezone.utc)
+        error_code, digest_source = self._extract_structured_error_code(status_res)
+        if status_res.exit_code != 4 or error_code != "task_not_found":
+            raise NocaEvidenceValidationError(
+                "CORROBORATED_ABSENCE requires status exit_code=4 and error.code='task_not_found'; "
+                f"got exit_code={status_res.exit_code}, error_code={error_code!r}"
+            )
+        raw_status_for_digest = status_res.stdout if digest_source == "stdout" else status_res.stderr
+        status_sha = self._sha256_utf8(raw_status_for_digest)
+
+        list_res = self._run(
+            ["task", "list", target],
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        if list_res.exit_code != 0:
+            raise NocaEvidenceValidationError(
+                f"CORROBORATED_ABSENCE requires task list exit_code=0, got {list_res.exit_code}"
+            )
+        raw_list_obj = _try_parse_json_object(list_res.stdout)
+        if raw_list_obj is None:
+            raise NocaEvidenceValidationError(
+                "CORROBORATED_ABSENCE requires valid JSON object output from noca task list"
+            )
+        try:
+            unwrapped_list = _unwrap_agent_or_cli_json(list_res, command_label="task list")
+        except Exception as exc:
+            raise NocaEvidenceValidationError(
+                f"CORROBORATED_ABSENCE failed to unwrap noca task list response: {exc}"
+            ) from exc
+
+        tasks = self._validate_unpaginated_list_payload(raw_list_obj, unwrapped_list)
+        if any(item["task_id"] == tid for item in tasks):
+            logger.warning(
+                "noca.observation.contradictory_absence",
+                extra={"sandbox_name": target, "noca_task_id": tid, "list_task_count": len(tasks)},
+            )
+            raise NocaEvidenceValidationError(
+                f"Contradictory absence: task_id={tid!r} returned task_not_found on status "
+                f"but appeared in noca task list for sandbox {target!r}",
+                code="contradictory_absence",
+            )
+
+        list_sha = self._sha256_utf8(list_res.stdout)
+        return VerifiedNocaObservation(
+            observation_id=uuid4(),
+            sandbox_name=target,
+            noca_task_id=tid,
+            observation_kind=ObservationKind.CORROBORATED_ABSENCE,
+            reported_state=None,
+            noca_revision=None,
+            status_exit_code=4,
+            status_error_code="task_not_found",
+            status_response_sha256=status_sha,
+            list_corroborated=True,
+            list_complete=True,
+            list_task_count=len(tasks),
+            list_response_sha256=list_sha,
+            transport_source=source,
+            captured_at=captured_at,
+            expires_at=captured_at + timedelta(seconds=ttl),
+            evidence_payload={
+                "status_digest_source": digest_source,
+                "status_duration_ms": status_res.duration_ms,
+                "list_duration_ms": list_res.duration_ms,
+                "list_task_count": len(tasks),
+            },
+            task_status=None,
         )

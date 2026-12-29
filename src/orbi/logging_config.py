@@ -69,6 +69,7 @@ _EXCLUDED_CONTENT_KEYS: frozenset[str] = frozenset(
         "caption",
         "input_payload",
         "result_payload",
+        "queued_query",
     }
 )
 
@@ -136,6 +137,8 @@ def extract_secrets_from_settings(settings: OrbiSettings) -> tuple[str, ...]:
         settings.approval_hmac_secret,
         settings.local_api_token,
         settings.windows_companion_secret,
+        settings.noca_grant_hmac_master_secret,
+        settings.noca_grant_previous_hmac_master_secret,
     ):
         if secret_field is not None:
             raw = (

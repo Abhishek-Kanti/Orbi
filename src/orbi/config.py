@@ -849,13 +849,40 @@ class OrbiSettings(BaseSettings):
         description="HTTP request timeout in seconds for Zone-1 -> Zone-3 companion RPC calls.",
     )
 
-    # MOD-19: NVIDIA NOCA Execution Bridge (ADR-015; strictly disabled by default in Phase 1)
+    # MOD-19: NVIDIA NOCA Execution Bridge (ADR-015; live execution hard-disabled in Phase 2)
     noca_enabled: bool = Field(
         default=False,
         description=(
             "Opt-in flag (ORBI_NOCA_ENABLED) for the MOD-19 NOCA execution bridge. "
-            "Must remain False in Phase 1; live execution is not enabled yet."
+            "Must remain False by default; live new-task execution stays hard-disabled in Phase 2."
         ),
+    )
+    noca_allow_live_execution: bool = Field(
+        default=False,
+        description=(
+            "Hard-locked False in NOCA Phase 2 (ORBI_NOCA_ALLOW_LIVE_EXECUTION). "
+            "Setting True is rejected fail-closed until Phase 3 authorization."
+        ),
+    )
+    noca_emergency_control_enabled: bool = Field(
+        default=False,
+        description=(
+            "Opt-in flag (ORBI_NOCA_EMERGENCY_CONTROL_ENABLED) enabling closed-grammar "
+            "emergency stop/observation subprocess transport while live execution remains disabled."
+        ),
+    )
+    noca_enforce_least_privilege_db_role: bool = Field(
+        default=True,
+        description=(
+            "Enforce startup and periodic PostgreSQL least-privilege contract verification "
+            "(v7.2 F-02). Explicit local-dev override False emits a startup warning."
+        ),
+    )
+    noca_privilege_audit_interval_seconds: float = Field(
+        default=30.0,
+        ge=10.0,
+        le=60.0,
+        description="Periodic interval in seconds for MOD-19 PostgreSQL privilege-drift audits (F-02).",
     )
     noca_cli_binary: str = Field(
         default="noca",
@@ -871,6 +898,111 @@ class OrbiSettings(BaseSettings):
         ge=1.0,
         le=300.0,
         description="Bounded subprocess timeout in seconds for NOCA CLI invocations.",
+    )
+    noca_stop_command_timeout_seconds: float = Field(
+        default=65.0,
+        ge=30.0,
+        le=180.0,
+        description="Bounded subprocess timeout in seconds for NOCA stop CLI invocations (F-01).",
+    )
+    noca_reconcile_command_timeout_seconds: float = Field(
+        default=15.0,
+        ge=5.0,
+        le=60.0,
+        description="Bounded subprocess timeout in seconds for NOCA read/reconcile CLI invocations (F-01).",
+    )
+    noca_stop_recovery_interval_seconds: float = Field(
+        default=5.0,
+        ge=1.0,
+        le=60.0,
+        description="Poll interval in seconds for the Plane 2 NOCA emergency stop-recovery worker.",
+    )
+    noca_stop_recovery_max_restarts: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum consecutive crash-restarts allowed for NocaStopRecoverySupervisor.",
+    )
+    noca_stop_recovery_shutdown_join_timeout_seconds: float = Field(
+        default=10.0,
+        ge=5.0,
+        le=30.0,
+        description="Bounded await in seconds for Plane 2 stop-recovery thread completion on shutdown (F-01).",
+    )
+    noca_observation_ttl_seconds: float = Field(
+        default=60.0,
+        ge=15.0,
+        le=120.0,
+        description="Freshness TTL in seconds for verified NOCA observations (v7.2 §5.1).",
+    )
+    noca_reconcile_enabled: bool = Field(
+        default=True,
+        description="Enable Plane 3 NOCA background reconciliation when noca_enabled=True.",
+    )
+    noca_reconcile_batch_size: int = Field(
+        default=10,
+        ge=1,
+        le=100,
+        description="Maximum NOCA executions claimed per reconciliation sweep.",
+    )
+    noca_reconcile_lease_ttl_seconds: int = Field(
+        default=60,
+        ge=30,
+        le=120,
+        description="Lease TTL in seconds for claimed NOCA reconciliation/stop-recovery workers (F-01).",
+    )
+    noca_dispatch_batch_size: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        description="Maximum queued NOCA executions inspected per queue-dispatch sweep.",
+    )
+    noca_launch_visibility_grace_seconds: float = Field(
+        default=45.0,
+        ge=30.0,
+        le=300.0,
+        description="Immutable visibility grace window in seconds before corroborated absence may release slots.",
+    )
+    noca_max_lookup_failures: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        description="Maximum consecutive transient lookup failures before escalating a NOCA execution.",
+    )
+    noca_queued_query_max_retention_hours: int = Field(
+        default=24,
+        ge=1,
+        le=168,
+        description="Maximum retention window in hours for queued_query before operator/retention scrub.",
+    )
+    noca_grant_hmac_master_secret: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Optional master secret (>=16 non-whitespace chars) for HKDF-SHA256 derived "
+            "MOD-19 single-use authorization grants."
+        ),
+    )
+    noca_grant_active_key_id: str = Field(
+        default="k1",
+        min_length=1,
+        description="Active key identifier for MOD-19 authorization grant signing.",
+    )
+    noca_grant_previous_hmac_master_secret: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Optional previous master secret (>=16 non-whitespace chars) accepted during "
+            "MOD-19 authorization grant key rotation."
+        ),
+    )
+    noca_grant_previous_key_id: str | None = Field(
+        default=None,
+        description="Key identifier paired with noca_grant_previous_hmac_master_secret during rotation.",
+    )
+    noca_grant_ttl_seconds: int = Field(
+        default=60,
+        ge=5,
+        le=300,
+        description="Lifetime in seconds for single-use MOD-19 authorization grants (<=300s).",
     )
     noca_stale_runner_seconds: float = Field(
         default=120.0,
@@ -1046,6 +1178,53 @@ class OrbiSettings(BaseSettings):
                 else ""
             )
             validate_companion_secret(comp_secret)
+        if self.noca_allow_live_execution:
+            raise ValueError(
+                "noca_allow_live_execution=True is prohibited in NOCA Phase 2; "
+                "live new-task execution remains hard-disabled"
+            )
+        active_noca_kid = self.noca_grant_active_key_id.strip()
+        if not active_noca_kid:
+            raise ValueError("noca_grant_active_key_id must not be blank")
+        active_noca_secret = (
+            self.noca_grant_hmac_master_secret.get_secret_value().strip()
+            if self.noca_grant_hmac_master_secret is not None
+            else ""
+        )
+        if self.noca_grant_hmac_master_secret is not None and len(active_noca_secret) < 16:
+            raise ValueError(
+                "noca_grant_hmac_master_secret must be at least 16 non-whitespace characters when set"
+            )
+        prev_noca_secret_set = self.noca_grant_previous_hmac_master_secret is not None
+        prev_noca_kid = (
+            self.noca_grant_previous_key_id.strip()
+            if self.noca_grant_previous_key_id is not None
+            else ""
+        )
+        if prev_noca_secret_set != bool(prev_noca_kid):
+            raise ValueError(
+                "noca_grant_previous_hmac_master_secret and noca_grant_previous_key_id "
+                "must both be set together when key rotation is configured"
+            )
+        if prev_noca_secret_set:
+            if not active_noca_secret:
+                raise ValueError(
+                    "noca_grant_hmac_master_secret must be set when "
+                    "noca_grant_previous_hmac_master_secret is configured"
+                )
+            prev_noca_secret = (
+                self.noca_grant_previous_hmac_master_secret.get_secret_value().strip()
+                if self.noca_grant_previous_hmac_master_secret is not None
+                else ""
+            )
+            if len(prev_noca_secret) < 16:
+                raise ValueError(
+                    "noca_grant_previous_hmac_master_secret must be at least 16 non-whitespace characters"
+                )
+            if prev_noca_kid == active_noca_kid:
+                raise ValueError(
+                    "noca_grant_previous_key_id must differ from noca_grant_active_key_id"
+                )
         if self.noca_enabled:
             self.check_noca_port_compatibility()
         if self.telegram_enabled:

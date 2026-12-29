@@ -169,3 +169,50 @@ class NocaPortConflictError(NocaError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, code="noca_port_conflict", retryable=False)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Additive Errors (v7.2)
+# ---------------------------------------------------------------------------
+
+
+class NocaStaleLeaseError(NocaConcurrencyConflictError):
+    """Raised when a lease/version-fenced SQL mutation affects zero rows (F-01)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="stale_lease")
+
+
+class NocaEvidenceValidationError(NocaError):
+    """Raised when observation capture, completeness verification, or consumption fails closed."""
+
+    def __init__(self, message: str, *, code: str = "evidence_validation_failed") -> None:
+        super().__init__(message, code=code, retryable=False)
+
+
+class NocaGrantValidationError(NocaError):
+    """Raised when a MOD-19 single-use authorization grant is missing, invalid, expired, or replayed."""
+
+    def __init__(self, message: str, *, code: str = "grant_validation_failed") -> None:
+        super().__init__(message, code=code, retryable=False)
+
+
+class NocaDrainGateError(NocaError):
+    """Raised at startup when active/STOPPING executions exist without live emergency-stop transport."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="drain_gate_blocked", retryable=False)
+
+
+class NocaEmergencyArgvRejectedError(NocaTransportError):
+    """Raised before subprocess launch when argv violates the closed emergency-control grammar."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="emergency_argv_rejected", retryable=False)
+
+
+class NocaIdempotencyConflictError(NocaError):
+    """Raised when an idempotency key is reused with a mismatched request fingerprint."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="idempotency_conflict", retryable=False)
