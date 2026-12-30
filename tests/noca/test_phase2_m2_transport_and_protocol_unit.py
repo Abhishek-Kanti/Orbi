@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import subprocess
 from typing import Any
 from uuid import uuid4
@@ -126,7 +127,10 @@ def _make_status_payload(
 # ---------------------------------------------------------------------------
 
 
-def test_config_phase2_noca_defaults_and_bounds() -> None:
+def test_config_phase2_noca_defaults_and_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.upper().startswith("ORBI_NOCA_"):
+            monkeypatch.delenv(key, raising=False)
     cfg = OrbiSettings(_env_file=None)
     assert cfg.noca_enabled is False
     assert cfg.noca_allow_live_execution is False

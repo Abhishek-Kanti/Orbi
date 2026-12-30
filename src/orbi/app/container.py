@@ -79,6 +79,7 @@ from orbi.modules.mod19_noca import (
     NocaQueueDispatcher,
     NocaReconciler,
     NocaService,
+    NocaStopRecoveryState,
     NocaStopRecoverySupervisor,
     PostgresNocaIdentityLookup,
     PostgresNocaStore,
@@ -168,6 +169,8 @@ class OrbiRuntimeContainer:
         self.noca_reconciler: NocaReconciler | None = None
         self.noca_queue_dispatcher: NocaQueueDispatcher | None = None
         self.noca_service: NocaService | None = None
+        self.last_noca_shutdown_state: NocaStopRecoveryState | None = None
+        self.last_shutdown_unclean: bool = False
 
         self._started = False
         self._stop_event: asyncio.Event | None = None
@@ -194,6 +197,8 @@ class OrbiRuntimeContainer:
             )
         if self._started:
             return
+        self.last_noca_shutdown_state = None
+        self.last_shutdown_unclean = False
         try:
             self.pools = DatabasePools(self.settings)
             await asyncio.to_thread(self.pools.open, wait=True, timeout=15.0)
@@ -929,7 +934,7 @@ class OrbiRuntimeContainer:
                     "background_workers": self.settings.enable_background_workers,
                 },
             )
-        except Exception:
+        except BaseException:
             await self.stop()
             raise
 
@@ -957,22 +962,37 @@ class OrbiRuntimeContainer:
         self._polling_task = None
 
         # Stop MOD-19 Plane 2 supervisor and F-02 drift monitor BEFORE closing DB pools (§3.2)
+        noca_shutdown_state: NocaStopRecoveryState | None = None
+        noca_unclean = False
         if self.noca_service is not None:
             try:
                 await self.noca_service.stop_plane2()
             except Exception:
+                noca_unclean = True
                 _LOGGER.debug("Ignoring NocaService Plane 2 shutdown error", exc_info=True)
+            if self.noca_stop_recovery_supervisor is not None:
+                noca_shutdown_state = getattr(self.noca_stop_recovery_supervisor, "state", None)
+            noca_unclean = noca_unclean or bool(getattr(self.noca_service, "unclean_shutdown", False))
         else:
             if self.noca_stop_recovery_supervisor is not None:
                 try:
                     await self.noca_stop_recovery_supervisor.stop()
                 except Exception:
+                    noca_unclean = True
                     _LOGGER.debug("Ignoring NocaStopRecoverySupervisor stop error", exc_info=True)
+                noca_shutdown_state = getattr(self.noca_stop_recovery_supervisor, "state", None)
+                if noca_shutdown_state == NocaStopRecoveryState.STOPPED_UNCLEAN:
+                    noca_unclean = True
             if self.noca_privilege_monitor is not None:
                 try:
                     await self.noca_privilege_monitor.stop()
                 except Exception:
+                    noca_unclean = True
                     _LOGGER.debug("Ignoring NocaPrivilegeDriftMonitor stop error", exc_info=True)
+                if getattr(self.noca_privilege_monitor, "unclean_shutdown", False):
+                    noca_unclean = True
+        self.last_noca_shutdown_state = noca_shutdown_state
+        self.last_shutdown_unclean = noca_unclean
 
         if self.bot is not None:
             try:
@@ -1050,11 +1070,23 @@ class OrbiRuntimeContainer:
         self._started = False
         log_event(
             _LOGGER,
-            logging.INFO,
-            "app.stopped",
-            "Orbi v0.1 runtime stopped",
+            logging.WARNING if self.last_shutdown_unclean else logging.INFO,
+            "app.stopped_unclean" if self.last_shutdown_unclean else "app.stopped",
+            (
+                "Orbi v0.1 runtime stopped uncleanly (unresponsive MOD-19 thread exceeded shutdown bound)"
+                if self.last_shutdown_unclean
+                else "Orbi v0.1 runtime stopped"
+            ),
             module="APP",
-            metadata={"instance_id": self.settings.instance_id},
+            metadata={
+                "instance_id": self.settings.instance_id,
+                "unclean_shutdown": self.last_shutdown_unclean,
+                "noca_stop_recovery_state": (
+                    self.last_noca_shutdown_state.value
+                    if self.last_noca_shutdown_state is not None
+                    else None
+                ),
+            },
         )
 
     def reconcile_memory_once(self, *, batch_size: int = 10) -> dict[str, Any]:

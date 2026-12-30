@@ -851,7 +851,7 @@ def test_mod08_probe_rejects_non_readonly_and_enforces_authz_and_isolation(
                 parent_action_receipt_id=action_res.receipt_id,
                 logical_step_id="verify:bad-write-1",
                 probe_tool_id=NOTES_ADD_NOTE_ID,
-                probe_tool_version="1.0.0",
+                probe_tool_version=action_res.tool_version,
                 arguments={"title": "Sneaky", "body": "Bypass"},
                 target_resource=v11_env.notes_res,
                 worker_id="worker-v11",

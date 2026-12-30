@@ -11,6 +11,7 @@ Implements v7.2 §3, §4.3, §8.1–§8.2, §13:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 import logging
@@ -126,6 +127,20 @@ class NocaService:
         self._emergency_stop_transport_live = bool(emergency_stop_transport_live)
         self._enforce_least_privilege_db_role = bool(enforce_least_privilege_db_role)
         self._lease_ttl_seconds = float(lease_ttl_seconds)
+        self._orphaned_startup_futures: set[asyncio.Future[Any]] = set()
+        self._startup_unclean_shutdown: bool = False
+
+    @property
+    def unclean_shutdown(self) -> bool:
+        return bool(
+            self._startup_unclean_shutdown
+            or len(self._orphaned_startup_futures) > 0
+            or getattr(self._stop_supervisor, "state", None) == NocaStopRecoveryState.STOPPED_UNCLEAN
+            or (
+                self._privilege_monitor is not None
+                and getattr(self._privilege_monitor, "unclean_shutdown", False)
+            )
+        )
 
     @property
     def noca_enabled(self) -> bool:
@@ -168,21 +183,60 @@ class NocaService:
             )
         return active_or_stopping
 
+    async def _run_startup_thread_bounded(self, fn: Callable[[], Any], *, label: str) -> Any:
+        """Run a blocking Plane 2 startup DB check in an executor and drain its OS thread on cancellation."""
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(None, fn)
+        try:
+            return await asyncio.shield(fut)
+        except BaseException:
+            if not fut.done():
+                join_timeout = getattr(self._stop_supervisor, "shutdown_join_timeout_seconds", 10.0)
+                try:
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=float(join_timeout))
+                except TimeoutError:
+                    self._startup_unclean_shutdown = True
+                    self._orphaned_startup_futures.add(fut)
+
+                    def _cleanup(done_fut: asyncio.Future[Any]) -> None:
+                        self._orphaned_startup_futures.discard(done_fut)
+                        if not done_fut.cancelled():
+                            try:
+                                done_fut.exception()
+                            except Exception:
+                                pass
+
+                    fut.add_done_callback(_cleanup)
+                    logger.error(
+                        "noca.startup.unresponsive_thread",
+                        extra={"step": label, "join_timeout_seconds": float(join_timeout)},
+                    )
+                except Exception:
+                    pass
+            raise
+
     async def start_plane2(self) -> None:
         """Unconditionally initialize Plane 2 privilege audit, drain gate, and stop-recovery supervisor."""
-        if self._privilege_monitor is not None:
-            await asyncio.to_thread(self._privilege_monitor.run_startup_check)
-            await self._privilege_monitor.start()
-        elif not self._enforce_least_privilege_db_role:
-            logger.warning(
-                "noca.security.least_privilege_audit_disabled",
-                extra={"enforce_least_privilege_db_role": False},
-            )
+        self._startup_unclean_shutdown = False
         try:
-            await asyncio.to_thread(self.run_startup_drain_gate)
+            if self._privilege_monitor is not None:
+                await self._run_startup_thread_bounded(
+                    self._privilege_monitor.run_startup_check,
+                    label="privilege_startup_check",
+                )
+                await self._privilege_monitor.start()
+            elif not self._enforce_least_privilege_db_role:
+                logger.warning(
+                    "noca.security.least_privilege_audit_disabled",
+                    extra={"enforce_least_privilege_db_role": False},
+                )
+            await self._run_startup_thread_bounded(
+                self.run_startup_drain_gate,
+                label="startup_drain_gate",
+            )
             await self._stop_supervisor.start()
         except BaseException:
-            # Clean up any already-started Plane 2 background tasks on partial startup failure
+            # Clean up any already-started Plane 2 background tasks on partial startup failure or cancellation
             await self.stop_plane2()
             raise
 
@@ -192,7 +246,12 @@ class NocaService:
             await self._stop_supervisor.stop()
         finally:
             if self._privilege_monitor is not None:
-                await self._privilege_monitor.stop()
+                join_timeout = getattr(self._stop_supervisor, "shutdown_join_timeout_seconds", 10.0)
+                stop_fn = self._privilege_monitor.stop
+                try:
+                    await stop_fn(join_timeout_seconds=float(join_timeout))
+                except TypeError:
+                    await stop_fn()
 
     def get_readiness_snapshot(self, *, db_available: bool = True) -> NocaReadinessSnapshot:
         """Compute dynamic readiness distinguishing §4.3 emergency-control states and F-02 drift."""
@@ -223,12 +282,12 @@ class NocaService:
             degraded.append("noca_stop_recovery")
         elif sup.state in (NocaStopRecoveryState.FAILED, NocaStopRecoveryState.STOPPED_UNCLEAN):
             degraded.append("noca_stop_recovery_failed")
-        if drift_latched or (self._enforce_least_privilege_db_role and not db_priv_verified):
+        if self._enforce_least_privilege_db_role and (drift_latched or not db_priv_verified):
             degraded.append("noca_db_least_privilege")
         if not counts_ok:
             degraded.append("noca_store_unreachable")
 
-        priv_ready = (not self._enforce_least_privilege_db_role and not drift_latched) or db_priv_verified
+        priv_ready = (not self._enforce_least_privilege_db_role) or (db_priv_verified and not drift_latched)
         supervisor_ready = sup.is_ready(stopping_count=stopping_count)
         service_ready = bool(counts_ok and priv_ready and supervisor_ready)
 

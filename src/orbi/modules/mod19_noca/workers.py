@@ -606,6 +606,10 @@ class NocaStopRecoverySupervisor:
         return self._state
 
     @property
+    def shutdown_join_timeout_seconds(self) -> float:
+        return self._shutdown_join_timeout
+
+    @property
     def restart_count(self) -> int:
         return self._restart_count
 

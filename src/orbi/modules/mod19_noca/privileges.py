@@ -522,6 +522,17 @@ class NocaPrivilegeDriftMonitor:
 
         self._stop_event: asyncio.Event | None = None
         self._task: asyncio.Task[None] | None = None
+        self._inflight_future: asyncio.Future[Any] | None = None
+        self._orphaned_thread_futures: set[asyncio.Future[Any]] = set()
+        self._unclean_shutdown: bool = False
+
+    @property
+    def unclean_shutdown(self) -> bool:
+        return self._unclean_shutdown or len(self._orphaned_thread_futures) > 0
+
+    @property
+    def orphaned_thread_count(self) -> int:
+        return len(self._orphaned_thread_futures)
 
     @property
     def is_verified(self) -> bool:
@@ -630,8 +641,8 @@ class NocaPrivilegeDriftMonitor:
         self._stop_event = asyncio.Event()
         self._task = asyncio.create_task(self._loop(), name="noca-privilege-drift-monitor")
 
-    async def stop(self) -> None:
-        """Stop the periodic drift-verification task cleanly."""
+    async def stop(self, *, join_timeout_seconds: float = 10.0) -> None:
+        """Stop the periodic drift-verification task and drain any in-flight DB audit thread."""
         if self._stop_event is not None:
             self._stop_event.set()
         if self._task is not None:
@@ -641,9 +652,34 @@ class NocaPrivilegeDriftMonitor:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        fut = self._inflight_future
+        self._inflight_future = None
+        if fut is not None and not fut.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(fut), timeout=float(join_timeout_seconds))
+            except TimeoutError:
+                self._unclean_shutdown = True
+                self._orphaned_thread_futures.add(fut)
+
+                def _cleanup(done_fut: asyncio.Future[Any]) -> None:
+                    self._orphaned_thread_futures.discard(done_fut)
+                    if not done_fut.cancelled():
+                        try:
+                            done_fut.exception()
+                        except Exception:
+                            pass
+
+                fut.add_done_callback(_cleanup)
+                _LOGGER.error(
+                    "NocaPrivilegeDriftMonitor periodic audit thread exceeded shutdown join timeout (%.2fs)",
+                    float(join_timeout_seconds),
+                )
+            except Exception:
+                pass
 
     async def _loop(self) -> None:
         assert self._stop_event is not None
+        loop = asyncio.get_running_loop()
         while not self._stop_event.is_set():
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self._interval_seconds)
@@ -651,7 +687,13 @@ class NocaPrivilegeDriftMonitor:
             except TimeoutError:
                 pass
             try:
-                await asyncio.to_thread(self.run_once)
+                fut = loop.run_in_executor(None, self.run_once)
+                self._inflight_future = fut
+                try:
+                    await asyncio.shield(fut)
+                finally:
+                    if fut.done():
+                        self._inflight_future = None
             except asyncio.CancelledError:
                 raise
             except Exception:

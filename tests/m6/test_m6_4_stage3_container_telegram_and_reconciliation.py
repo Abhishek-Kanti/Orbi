@@ -207,46 +207,50 @@ def test_m6_4_stage3_disabled_vs_enabled_startup_openfga_resilience_and_shutdown
         m0_settings, suffix=suf_off, tg_owner_id=tg_off, memory_tools_enabled=False
     )
     c_off = OrbiRuntimeContainer(set_off, channel_sender=_FakeTelegramSender())
-    asyncio.run(c_off.start())
-    try:
-        assert c_off.memory_store is None
-        assert c_off.memory_retriever is None
-        assert c_off.embedding_adapter is None
-        assert c_off.owner_bootstrap is not None
-        assert c_off.owner_bootstrap.memory_resource_id is None
-        assert c_off.agent_registry is not None and c_off.discovery_service is not None
-        agent_off = c_off.agent_registry.get_agent_definition(set_off.default_agent_id)
-        assert agent_off is not None
-        assert agent_off.configured_tool_ids == (
-            UTILITY_GET_CURRENT_TIME_ID,
-            NOTES_LIST_NOTES_ID,
-            NOTES_ADD_NOTE_ID,
-        )
-        disc_off = c_off.discovery_service.discover_tools_for_agent(
-            tenant_id=c_off.owner_bootstrap.tenant_id,
-            user_id=c_off.owner_bootstrap.owner_user_id,
-            agent_id=set_off.default_agent_id,
-            instance_id=set_off.instance_id,
-        )
-        assert MEMORY_SEARCH_ID not in {t.tool_id for t in disc_off.authorized_tools}
-        assert c_off.reconcile_memory_once() == {"enabled": False}
-        ready_off = c_off.check_readiness()
-        assert ready_off["ready"] is True
-        assert ready_off["components"]["memory_tools_enabled"] is False
-        assert ready_off["components"]["memory_retriever_ready"] is False
 
-        # Telegram ingress does NOT add memory.search resource when disabled.
-        assert c_off.telegram_ingress is not None and c_off.task_manager is not None
-        ing_off = c_off.telegram_ingress.handle_update(
-            _private_tg_update(update_id=int(suf_off[:6], 16), tg_user_id=tg_off, chat_id=tg_off, text="hi")
-        )
-        assert ing_off.outcome == IngressOutcome.ACCEPTED and ing_off.task_id is not None
-        task_off = c_off.task_manager.require_task(ing_off.task_id)
-        assert MEMORY_SEARCH_ID not in task_off.input_payload["tool_target_resources"]
-        assert c_off.pools is not None
-        _cleanup_tenant(c_off.pools, c_off.owner_bootstrap.tenant_id)
-    finally:
-        asyncio.run(c_off.stop())
+    async def _run_off() -> None:
+        await c_off.start()
+        try:
+            assert c_off.memory_store is None
+            assert c_off.memory_retriever is None
+            assert c_off.embedding_adapter is None
+            assert c_off.owner_bootstrap is not None
+            assert c_off.owner_bootstrap.memory_resource_id is None
+            assert c_off.agent_registry is not None and c_off.discovery_service is not None
+            agent_off = c_off.agent_registry.get_agent_definition(set_off.default_agent_id)
+            assert agent_off is not None
+            assert agent_off.configured_tool_ids == (
+                UTILITY_GET_CURRENT_TIME_ID,
+                NOTES_LIST_NOTES_ID,
+                NOTES_ADD_NOTE_ID,
+            )
+            disc_off = c_off.discovery_service.discover_tools_for_agent(
+                tenant_id=c_off.owner_bootstrap.tenant_id,
+                user_id=c_off.owner_bootstrap.owner_user_id,
+                agent_id=set_off.default_agent_id,
+                instance_id=set_off.instance_id,
+            )
+            assert MEMORY_SEARCH_ID not in {t.tool_id for t in disc_off.authorized_tools}
+            assert c_off.reconcile_memory_once() == {"enabled": False}
+            ready_off = c_off.check_readiness()
+            assert ready_off["ready"] is True
+            assert ready_off["components"]["memory_tools_enabled"] is False
+            assert ready_off["components"]["memory_retriever_ready"] is False
+
+            # Telegram ingress does NOT add memory.search resource when disabled.
+            assert c_off.telegram_ingress is not None and c_off.task_manager is not None
+            ing_off = c_off.telegram_ingress.handle_update(
+                _private_tg_update(update_id=int(suf_off[:6], 16), tg_user_id=tg_off, chat_id=tg_off, text="hi")
+            )
+            assert ing_off.outcome == IngressOutcome.ACCEPTED and ing_off.task_id is not None
+            task_off = c_off.task_manager.require_task(ing_off.task_id)
+            assert MEMORY_SEARCH_ID not in task_off.input_payload["tool_target_resources"]
+            assert c_off.pools is not None
+            _cleanup_tenant(c_off.pools, c_off.owner_bootstrap.tenant_id)
+        finally:
+            await c_off.stop()
+
+    asyncio.run(_run_off())
 
     # 2. Enabled (memory_tools_enabled=True) WITH failing embedding provider & background workers active!
     suf_on = uuid4().hex[:8]

@@ -348,8 +348,13 @@ def test_large_tool_output_preview_and_scoped_chunked_retrieval_postgres() -> No
     assert small.omitted_chars == 0
 
     # Verify PostgreSQL-backed chunked retrieval + strict tenant/task/user isolation.
+    from orbi.modules.mod07_tool_registry import ToolRegistry
+    from orbi.modules.mod14_windows.tools import build_desktop_inspect_controls_definition
+
     pools = DatabasePools(get_settings())
     pools.open()
+    inspect_tool_def = build_desktop_inspect_controls_definition()
+    ToolRegistry(pools).register_tool(inspect_tool_def)
     tenant_a, tenant_b = uuid4(), uuid4()
     user_a, user_b = uuid4(), uuid4()
     task_a, task_other = uuid4(), uuid4()
@@ -386,12 +391,21 @@ def test_large_tool_output_preview_and_scoped_chunked_retrieval_postgres() -> No
                 )
                 VALUES (
                     %s, %s, %s, %s, 'step-1',
-                    'desktop.inspect_controls', '1.0.0', 'hash123', 'resource:desktop',
+                    %s, %s, 'hash123', 'resource:desktop',
                     %s, 'PROVIDER_IDEMPOTENCY_KEY', 'CONFIRMED_SUCCESS',
                     1, 1, %s::jsonb
                 )
                 """,
-                (receipt_id, tenant_a, task_a, exec_a, f"idem-{receipt_id.hex}", json.dumps(big_payload)),
+                (
+                    receipt_id,
+                    tenant_a,
+                    task_a,
+                    exec_a,
+                    inspect_tool_def.tool_id,
+                    inspect_tool_def.tool_version,
+                    f"idem-{receipt_id.hex}",
+                    json.dumps(big_payload),
+                ),
             )
 
         # Paginate full output in 1000-char chunks and reconstruct exact canonical JSON.

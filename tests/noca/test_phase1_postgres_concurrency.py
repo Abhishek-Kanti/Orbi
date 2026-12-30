@@ -143,8 +143,16 @@ def test_postgres_concurrent_same_sandbox_partial_unique_constraint(pg_pools: Da
 
     wins = [r for r in results if not isinstance(r, BaseException)]
     conflicts = [r for r in results if isinstance(r, NocaSandboxBusyError)]
-    assert len(wins) == 1
-    assert len(conflicts) == 1
+    try:
+        assert len(wins) == 1
+        assert len(conflicts) == 1
+    finally:
+        for rec in wins:
+            store.update_execution_state(
+                rec.execution_id,
+                status=NocaExecutionStatus.COMPLETED,
+                completed_at=datetime.now(timezone.utc),
+            )
 
 
 def test_postgres_concurrent_two_sandboxes_one_desktop_target_constraint(
@@ -225,7 +233,14 @@ def test_postgres_concurrent_two_sandboxes_one_desktop_target_constraint(
         completed_at=datetime.now(timezone.utc),
     )
     activated = store.activate_queued_execution(queued.execution_id)
-    assert activated.status == NocaExecutionStatus.STARTING
+    try:
+        assert activated.status == NocaExecutionStatus.STARTING
+    finally:
+        store.update_execution_state(
+            activated.execution_id,
+            status=NocaExecutionStatus.COMPLETED,
+            completed_at=datetime.now(timezone.utc),
+        )
 
 
 def test_postgres_bridge_end_to_end_persistence_and_kill_switch(pg_pools: DatabasePools) -> None:

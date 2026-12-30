@@ -374,3 +374,26 @@ def test_reconcile_noca_once_passthrough_di_secret_redaction_and_unconfigured_ke
             resource_owner_user_id=ctx.user_id,
         )
     assert exc_info.value.code == "grant_keyring_unconfigured"
+
+
+def test_enforce_least_privilege_false_keeps_verified_flag_honest_without_blocking_dev_readiness() -> None:
+    """Explicit local-dev override (enforce=False) reports verified=False honestly while keeping /readyz 200."""
+    container, fake_priv, fake_store = _build_wired_container(
+        priv_verified=False,
+        drift_latched=True,
+        supervisor_state=NocaStopRecoveryState.HEALTHY,
+        supervisor_running=True,
+    )
+    assert container.noca_service is not None
+    # With enforce=True (default), unverified/drifted role MUST fail closed (/readyz 503)
+    enforced_snap = container.noca_service.get_readiness_snapshot()
+    assert enforced_snap.noca_db_least_privilege_verified is False
+    assert enforced_snap.noca_service_ready is False
+    assert "noca_db_least_privilege" in enforced_snap.degraded_components
+
+    # With explicit local-dev override enforce=False, verified stays honestly False while service_ready=True
+    container.noca_service._enforce_least_privilege_db_role = False
+    dev_snap = container.noca_service.get_readiness_snapshot()
+    assert dev_snap.noca_db_least_privilege_verified is False
+    assert dev_snap.noca_service_ready is True
+    assert "noca_db_least_privilege" not in dev_snap.degraded_components

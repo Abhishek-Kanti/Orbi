@@ -1467,15 +1467,19 @@ def test_m6_7_s2_active_acl_lease_quiesce_compensation_and_fair_durable_hygiene(
         }
     )
     container = OrbiRuntimeContainer(c_settings, embedding_adapter=StubEmbeddingAdapter())
-    asyncio.run(container.start())
-    try:
-        readiness = container.check_readiness()
-        assert readiness["ready"] is True
-        assert readiness["components"]["openfga_hygiene_repair_pending_count"] >= 20
-    finally:
-        if container.owner_bootstrap is not None:
-            s2_env.tenant_ids.append(container.owner_bootstrap.tenant_id)
-        asyncio.run(container.stop())
+
+    async def _run_readiness_check() -> None:
+        await container.start()
+        try:
+            readiness = container.check_readiness()
+            assert readiness["ready"] is True
+            assert readiness["components"]["openfga_hygiene_repair_pending_count"] >= 20
+        finally:
+            if container.owner_bootstrap is not None:
+                s2_env.tenant_ids.append(container.owner_bootstrap.tenant_id)
+            await container.stop()
+
+    asyncio.run(_run_readiness_check())
 
 
 # ---------------------------------------------------------------------------
