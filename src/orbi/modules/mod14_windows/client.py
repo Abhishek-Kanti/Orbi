@@ -53,15 +53,37 @@ class WindowsCompanionClient:
         secret: str | bytes,
         timeout_seconds: float = 15.0,
         transport: httpx.BaseTransport | None = None,
+        desktop_ownership: Any | None = None,
+        canonical_desktop_id: str | None = None,
     ) -> None:
         self._base_url = validate_loopback_base_url(base_url)
         self._secret = validate_companion_secret(secret)
         self._timeout_seconds = max(1.0, float(timeout_seconds))
         self._transport = transport
+        self._desktop_ownership: Any | None = desktop_ownership
+        self._canonical_desktop_id: str | None = canonical_desktop_id
 
     @property
     def base_url(self) -> str:
         return self._base_url
+
+    @property
+    def desktop_ownership(self) -> Any | None:
+        return self._desktop_ownership
+
+    @property
+    def canonical_desktop_id(self) -> str | None:
+        return self._canonical_desktop_id
+
+    def configure_desktop_ownership(
+        self,
+        desktop_ownership: Any | None,
+        *,
+        canonical_desktop_id: str | None = None,
+    ) -> None:
+        """Bind or clear shared desktop ownership coordinator (P3-0B MOD-14 <-> MOD-19 fencing)."""
+        self._desktop_ownership = desktop_ownership
+        self._canonical_desktop_id = canonical_desktop_id
 
     def _new_http_client(self) -> httpx.Client:
         return httpx.Client(

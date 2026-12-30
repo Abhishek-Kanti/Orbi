@@ -18,6 +18,7 @@ import logging
 from typing import Any
 from uuid import UUID, uuid4
 
+from orbi.modules.mod15_audit import AuditOutcome
 from orbi.modules.mod19_noca.authz import (
     AuditRecorderPort,
     NocaAuthorizationGrant,
@@ -26,7 +27,17 @@ from orbi.modules.mod19_noca.authz import (
     NocaGrantAction,
     compute_noca_request_fingerprint,
 )
+from orbi.modules.mod19_noca.desktop_ownership import (
+    BreakGlassApprovalProof,
+    DesktopOwnershipPort,
+    ForceCloseDestroyedEvidence,
+    NocaExternalCliMode,
+    RuntimeShutdownFence,
+    canonicalize_desktop_target_identity,
+    verify_break_glass_approval,
+)
 from orbi.modules.mod19_noca.errors import (
+    NocaBreakGlassError,
     NocaDisabledError,
     NocaDrainGateError,
     NocaNotFoundError,
@@ -115,6 +126,10 @@ class NocaService:
         emergency_stop_transport_live: bool = False,
         enforce_least_privilege_db_role: bool = True,
         lease_ttl_seconds: float = 60.0,
+        desktop_ownership: DesktopOwnershipPort | None = None,
+        approval_hmac_secret: str | bytes | None = None,
+        external_cli_mode: NocaExternalCliMode = NocaExternalCliMode.SEPARATE_TARGET_ISOLATED,
+        shutdown_fence: RuntimeShutdownFence | None = None,
     ) -> None:
         self._store = store
         self._authorizer = authorizer
@@ -127,6 +142,10 @@ class NocaService:
         self._emergency_stop_transport_live = bool(emergency_stop_transport_live)
         self._enforce_least_privilege_db_role = bool(enforce_least_privilege_db_role)
         self._lease_ttl_seconds = float(lease_ttl_seconds)
+        self._desktop_ownership = desktop_ownership
+        self._approval_hmac_secret = approval_hmac_secret
+        self._external_cli_mode = external_cli_mode
+        self._shutdown_fence = shutdown_fence
         self._orphaned_startup_futures: set[asyncio.Future[Any]] = set()
         self._startup_unclean_shutdown: bool = False
 
@@ -186,7 +205,18 @@ class NocaService:
     async def _run_startup_thread_bounded(self, fn: Callable[[], Any], *, label: str) -> Any:
         """Run a blocking Plane 2 startup DB check in an executor and drain its OS thread on cancellation."""
         loop = asyncio.get_running_loop()
-        fut = loop.run_in_executor(None, fn)
+
+        def _fenced_fn() -> Any:
+            if self._shutdown_fence is not None and self._shutdown_fence.is_invalidated:
+                return None
+            try:
+                return fn()
+            except Exception:
+                if self._shutdown_fence is not None and self._shutdown_fence.is_invalidated:
+                    return None
+                raise
+
+        fut = loop.run_in_executor(None, _fenced_fn)
         try:
             return await asyncio.shield(fut)
         except BaseException:
@@ -554,6 +584,146 @@ class NocaService:
             execution_id=execution_id,
             tenant_id=ctx.tenant_id,
         )
+
+    def _emit_break_glass_rejected_audit(
+        self,
+        *,
+        ctx: NocaCallerContext,
+        execution_id: UUID,
+        reason_code: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        if self._audit_service is None:
+            return
+        if self._shutdown_fence is not None and self._shutdown_fence.is_invalidated:
+            return
+        try:
+            self._audit_service.record_event(
+                correlation_id=ctx.correlation_id,
+                event_type="noca.break_glass.force_close_rejected",
+                actor=ctx.actor_ref,
+                outcome=AuditOutcome.DENIED,
+                tenant_id=ctx.tenant_id,
+                details={
+                    "execution_id": str(execution_id),
+                    "reason_code": reason_code,
+                    **dict(details or {}),
+                },
+                conn=None,
+            )
+        except Exception:
+            logger.exception("noca.break_glass.rejected_audit_failed")
+
+    def force_close_destroyed_execution(
+        self,
+        ctx: NocaCallerContext,
+        *,
+        execution_id: UUID,
+        sandbox_id: UUID,
+        desktop_target_id: UUID,
+        canonical_desktop_id: str,
+        grant: NocaAuthorizationGrant,
+        approval: BreakGlassApprovalProof,
+        evidence: ForceCloseDestroyedEvidence,
+        idempotency_key: str,
+        reason: str,
+    ) -> tuple[NocaExecutionSummary, bool, bool]:
+        """Plane 2 authorized break-glass ``noca.execution.force_close_destroyed`` (ADR-015 + ADR-004).
+
+        Available even when ``noca_enabled=False``. Never automatic: requires live PG OWNER +
+        OpenFGA ``tenant#admin`` + ``instance#operator``, single-use HKDF grant, explicit human
+        ADR-004 cryptographic approval proof, and fresh independent sandbox-destroyed +
+        desktop-activity-ceased evidence. Returns ``(summary, ownership_released, performed_new_close)``.
+        """
+        if not self._approval_hmac_secret:
+            self._emit_break_glass_rejected_audit(
+                ctx=ctx, execution_id=execution_id, reason_code="approval_hmac_secret_unconfigured"
+            )
+            raise NocaBreakGlassError(
+                "approval_hmac_secret is required for break-glass force_close_destroyed",
+                code="approval_hmac_secret_unconfigured",
+            )
+        if not idempotency_key or not idempotency_key.strip():
+            self._emit_break_glass_rejected_audit(
+                ctx=ctx, execution_id=execution_id, reason_code="missing_idempotency_key"
+            )
+            raise NocaBreakGlassError("idempotency_key must not be blank", code="missing_idempotency_key")
+        if not reason or not reason.strip():
+            self._emit_break_glass_rejected_audit(
+                ctx=ctx, execution_id=execution_id, reason_code="missing_reason"
+            )
+            raise NocaBreakGlassError("reason must not be blank", code="missing_reason")
+
+        canon_id = canonicalize_desktop_target_identity(canonical_desktop_id)
+        fp = compute_noca_request_fingerprint(
+            NocaGrantAction.EXECUTION_FORCE_CLOSE_DESTROYED,
+            {
+                "execution_id": str(execution_id),
+                "sandbox_id": str(sandbox_id),
+                "desktop_target_id": str(desktop_target_id),
+                "canonical_desktop_id": canon_id,
+                "approval_id": str(approval.approval_id),
+                "sandbox_probe_sha256": evidence.sandbox_probe_sha256.strip().lower(),
+                "desktop_probe_sha256": evidence.desktop_probe_sha256.strip().lower(),
+                "idempotency_key": idempotency_key.strip(),
+                "reason": reason.strip(),
+            },
+        )
+        try:
+            # 1. OpenFGA (tenant#admin + instance#operator) + live PG OWNER + single-use grant verification
+            self._authorizer.verify_grant_for_consumption(
+                ctx,
+                grant,
+                expected_action=NocaGrantAction.EXECUTION_FORCE_CLOSE_DESTROYED,
+                expected_resource_id=execution_id,
+                expected_request_fingerprint=fp,
+                expected_idempotency_key=idempotency_key.strip(),
+                resource_tenant_id=ctx.tenant_id,
+            )
+            # 2. Validate independent sandbox-destruction + desktop-halt evidence fail-closed
+            evidence.validate()
+            # 3. Verify explicit human ADR-004 cryptographic approval binding
+            verify_break_glass_approval(
+                approval,
+                expected_approver_user_id=ctx.user_id,
+                expected_tenant_id=ctx.tenant_id,
+                expected_execution_id=execution_id,
+                expected_sandbox_id=sandbox_id,
+                expected_desktop_target_id=desktop_target_id,
+                expected_canonical_desktop_id=canon_id,
+                evidence=evidence,
+                expected_reason=reason,
+                approval_hmac_secret=self._approval_hmac_secret,
+            )
+            # 4. Atomic PostgreSQL transition + desktop ownership release + MOD-15 audit
+            updated, ownership_released, performed_new = self._store.force_close_destroyed_atomic(
+                execution_id=execution_id,
+                tenant_id=ctx.tenant_id,
+                sandbox_id=sandbox_id,
+                desktop_target_id=desktop_target_id,
+                canonical_desktop_id=canon_id,
+                grant=grant,
+                approval=approval,
+                evidence=evidence,
+                idempotency_key=idempotency_key.strip(),
+                request_fingerprint=fp,
+                reason=reason.strip(),
+                audit_service=self._audit_service,
+                correlation_id=ctx.correlation_id,
+            )
+            return NocaExecutionSummary.from_record(updated), ownership_released, performed_new
+        except Exception as exc:
+            self._emit_break_glass_rejected_audit(
+                ctx=ctx,
+                execution_id=execution_id,
+                reason_code=getattr(exc, "code", type(exc).__name__),
+                details={
+                    "approval_id": str(approval.approval_id),
+                    "idempotency_key": idempotency_key.strip(),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise
 
     # ------------------------------------------------------------------
     # Plane 3: Governed Execution Plane (Gated by noca_enabled & F-02)

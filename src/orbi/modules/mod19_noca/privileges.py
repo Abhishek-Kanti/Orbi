@@ -96,6 +96,66 @@ REQUIRED_PRIVILEGE_AUDIT_KEYS: tuple[str, ...] = (
     "legacy_guard_trigger_exact",
 )
 
+P30B_REQUIRED_PRIVILEGE_AUDIT_KEYS: tuple[str, ...] = (
+    "p30b_does_not_own_desktop_control_leases",
+    "p30b_does_not_own_noca_force_close_ops",
+    "p30b_no_leases_delete_or_truncate",
+    "p30b_no_force_close_update_delete_or_truncate",
+    "p30b_public_lacks_p30b_table_privs",
+    "p30b_no_p30b_table_grant_options",
+)
+
+P30B_PRIVILEGE_AUDIT_SQL: str = """
+WITH p30b_tables AS (
+    SELECT c.oid AS tbl_oid, c.relname, c.relacl, pg_catalog.pg_get_userbyid(c.relowner) AS tbl_owner
+    FROM pg_catalog.pg_class AS c
+    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'orbi_app'
+      AND c.relkind = 'r'
+      AND c.relname IN ('desktop_control_leases', 'noca_force_close_ops')
+)
+SELECT
+    COALESCE((SELECT tbl_owner <> current_user FROM p30b_tables WHERE relname = 'desktop_control_leases'), FALSE)
+        AS p30b_does_not_own_desktop_control_leases,
+    COALESCE((SELECT tbl_owner <> current_user FROM p30b_tables WHERE relname = 'noca_force_close_ops'), FALSE)
+        AS p30b_does_not_own_noca_force_close_ops,
+    (
+        pg_catalog.to_regclass('orbi_app.desktop_control_leases') IS NOT NULL
+        AND NOT pg_catalog.has_table_privilege(current_user, 'orbi_app.desktop_control_leases', 'DELETE')
+        AND NOT pg_catalog.has_table_privilege(current_user, 'orbi_app.desktop_control_leases', 'TRUNCATE')
+    ) AS p30b_no_leases_delete_or_truncate,
+    (
+        pg_catalog.to_regclass('orbi_app.noca_force_close_ops') IS NOT NULL
+        AND NOT pg_catalog.has_table_privilege(current_user, 'orbi_app.noca_force_close_ops', 'UPDATE')
+        AND NOT pg_catalog.has_table_privilege(current_user, 'orbi_app.noca_force_close_ops', 'DELETE')
+        AND NOT pg_catalog.has_table_privilege(current_user, 'orbi_app.noca_force_close_ops', 'TRUNCATE')
+    ) AS p30b_no_force_close_update_delete_or_truncate,
+    (
+        (SELECT COUNT(*) FROM p30b_tables) = 2
+        AND NOT EXISTS (
+            SELECT 1
+            FROM p30b_tables AS pt
+            WHERE pg_catalog.has_table_privilege('public', pt.tbl_oid, 'SELECT')
+               OR pg_catalog.has_table_privilege('public', pt.tbl_oid, 'INSERT')
+               OR pg_catalog.has_table_privilege('public', pt.tbl_oid, 'UPDATE')
+               OR pg_catalog.has_table_privilege('public', pt.tbl_oid, 'DELETE')
+               OR pg_catalog.has_table_privilege('public', pt.tbl_oid, 'TRUNCATE')
+               OR pg_catalog.has_table_privilege('public', pt.tbl_oid, 'REFERENCES')
+               OR pg_catalog.has_table_privilege('public', pt.tbl_oid, 'TRIGGER')
+        )
+    ) AS p30b_public_lacks_p30b_table_privs,
+    (
+        (SELECT COUNT(*) FROM p30b_tables) = 2
+        AND NOT EXISTS (
+            SELECT 1
+            FROM p30b_tables AS pt,
+                 LATERAL pg_catalog.aclexplode(COALESCE(pt.relacl, ARRAY[]::aclitem[])) AS acl
+            WHERE (acl.grantee = 0 OR pg_catalog.pg_has_role(current_user, acl.grantee, 'USAGE'))
+              AND acl.is_grantable
+        )
+    ) AS p30b_no_p30b_table_grant_options
+""".strip()
+
 # Exact PostgreSQL 14–17 catalog & ACL verification query (v7.2 §11.5–§11.6).
 # Uses PostgreSQL pg_trigger.tgtype bitmasks (ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16):
 # - BEFORE INSERT OR UPDATE OR DELETE FOR EACH ROW = 1|2|4|8|16 = 31
@@ -441,11 +501,49 @@ def verify_noca_db_privilege_contract(
         with pools.app_connection() as conn:
             with conn.transaction():
                 row = conn.execute(PRIVILEGE_AUDIT_SQL).fetchone()
+                p30b_present_row = conn.execute(
+                    """
+                    SELECT (
+                        pg_catalog.to_regclass('orbi_app.desktop_control_leases') IS NOT NULL
+                        OR pg_catalog.to_regclass('orbi_app.noca_force_close_ops') IS NOT NULL
+                    ) AS has_p30b
+                    """
+                ).fetchone()
+                has_p30b = (
+                    isinstance(p30b_present_row, Mapping)
+                    and p30b_present_row.get("has_p30b") is True
+                )
+                p30b_row = conn.execute(P30B_PRIVILEGE_AUDIT_SQL).fetchone() if has_p30b else None
         result = evaluate_privilege_audit_row(
             row,
             enforced=enforce,
             checked_at=checked_at,
         )
+        if has_p30b:
+            merged_checks = dict(result.checks)
+            merged_failed = list(result.failed_checks)
+            if p30b_row is None:
+                for key in P30B_REQUIRED_PRIVILEGE_AUDIT_KEYS:
+                    merged_checks[key] = False
+                merged_failed.append("p30b_catalog_query_empty_row")
+            else:
+                for key in P30B_REQUIRED_PRIVILEGE_AUDIT_KEYS:
+                    ok = p30b_row.get(key) is True
+                    merged_checks[key] = ok
+                    if not ok:
+                        merged_failed.append(key)
+            result = NocaPrivilegeAuditResult(
+                passed=(len(merged_failed) == 0),
+                checked_at=checked_at,
+                enforced=enforce,
+                checks=merged_checks,
+                failed_checks=tuple(merged_failed),
+                error=(
+                    None
+                    if not merged_failed
+                    else f"Failed privilege checks: {', '.join(merged_failed)}"
+                ),
+            )
     except Exception as exc:
         result = NocaPrivilegeAuditResult(
             passed=False,
@@ -503,6 +601,7 @@ class NocaPrivilegeDriftMonitor:
         interval_seconds: float = 30.0,
         audit_service: Any | None = None,
         on_drift_detected: Callable[[NocaPrivilegeAuditResult], None] | None = None,
+        shutdown_fence: Any | None = None,
     ) -> None:
         if not (10.0 <= interval_seconds <= 60.0):
             raise ValueError("interval_seconds must be between 10.0 and 60.0 seconds")
@@ -511,6 +610,7 @@ class NocaPrivilegeDriftMonitor:
         self._interval_seconds = interval_seconds
         self._audit_service = audit_service
         self._on_drift_detected = on_drift_detected
+        self._shutdown_fence = shutdown_fence
 
         self._lock = threading.Lock()
         self._startup_passed: bool = False
@@ -612,12 +712,28 @@ class NocaPrivilegeDriftMonitor:
 
     def run_once(self) -> NocaPrivilegeAuditResult:
         """Run one periodic 30-second drift audit; latches fail-closed on any failure/incompleteness."""
+        if self._shutdown_fence is not None and self._shutdown_fence.is_invalidated:
+            # Orphaned-thread safety (P3-0B): never touch invalidated pools/audit after shutdown
+            return NocaPrivilegeAuditResult(
+                passed=False,
+                checked_at=datetime.now(timezone.utc),
+                enforced=self._enforce,
+                checks={key: False for key in REQUIRED_PRIVILEGE_AUDIT_KEYS},
+                failed_checks=("runtime_shutdown_invalidated",),
+                error="Runtime shutdown fence invalidated",
+            )
         result = verify_noca_db_privilege_contract(
             self._pools,
             enforce=False,
-            audit_service=self._audit_service,
+            audit_service=(
+                None
+                if (self._shutdown_fence is not None and self._shutdown_fence.is_invalidated)
+                else self._audit_service
+            ),
             context_label="periodic_30s_drift_audit",
         )
+        if self._shutdown_fence is not None and self._shutdown_fence.is_invalidated:
+            return result
         effective_result = NocaPrivilegeAuditResult(
             passed=result.passed,
             checked_at=result.checked_at,

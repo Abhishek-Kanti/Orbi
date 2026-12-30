@@ -30,10 +30,24 @@ from uuid import UUID, uuid4
 
 from orbi.modules.mod15_audit import AuditOutcome
 from orbi.modules.mod19_noca.authz import AuditRecorderPort
+from orbi.modules.mod19_noca.desktop_ownership import (
+    DesktopOwnerBackend,
+    DesktopOwnershipLease,
+    DesktopOwnershipPort,
+    NocaExternalCliMode,
+    RuntimeShutdownFence,
+    build_desktop_release_evidence,
+    canonicalize_desktop_target_identity,
+    detect_external_cli_tasks,
+)
 from orbi.modules.mod19_noca.errors import (
+    DesktopOwnershipConflictError,
+    DesktopOwnershipFencedError,
+    DesktopOwnershipUncertainError,
     NocaAgentError,
     NocaCancelledError,
     NocaEvidenceValidationError,
+    NocaExternalCliConflictError,
     NocaProtocolError,
     NocaStaleLeaseError,
     NocaTransportError,
@@ -80,6 +94,7 @@ class _NocaLeaseHeartbeat:
         lease_ttl_seconds: float,
         cancel_event: threading.Event,
         interval_seconds: float | None = None,
+        shutdown_fence: RuntimeShutdownFence | None = None,
     ) -> None:
         self._store = store
         self._execution_id = execution_id
@@ -87,6 +102,7 @@ class _NocaLeaseHeartbeat:
         self._lease_token = lease_token
         self._lease_ttl_seconds = float(lease_ttl_seconds)
         self._cancel_event = cancel_event
+        self._shutdown_fence = shutdown_fence
         default_interval = min(self._lease_ttl_seconds / 3.0, 20.0)
         self._interval_seconds = (
             max(0.01, float(interval_seconds))
@@ -127,10 +143,16 @@ class _NocaLeaseHeartbeat:
 
     def _run(self) -> None:
         while not self._stop_event.is_set() and not self._cancel_event.is_set():
+            if self._shutdown_fence is not None and self._shutdown_fence.is_invalidated:
+                self._cancel_event.set()
+                return
             if self._stop_event.wait(timeout=self._interval_seconds):
                 break
             if self._cancel_event.is_set():
                 break
+            if self._shutdown_fence is not None and self._shutdown_fence.is_invalidated:
+                self._cancel_event.set()
+                return
             try:
                 renewed = self._store.renew_reconciliation_lease(
                     execution_id=self._execution_id,
@@ -189,6 +211,8 @@ class NocaEmergencyStopRecoveryWorker:
         required_transport_source: TransportSource = TransportSource.SUBPROCESS_NOCA_CLI,
         heartbeat_interval_seconds: float | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        desktop_ownership: DesktopOwnershipPort | None = None,
+        shutdown_fence: RuntimeShutdownFence | None = None,
     ) -> None:
         self._store = store
         self._protocol = protocol
@@ -202,6 +226,11 @@ class NocaEmergencyStopRecoveryWorker:
         self._required_transport_source = required_transport_source
         self._heartbeat_interval = heartbeat_interval_seconds
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self._desktop_ownership = desktop_ownership
+        self._shutdown_fence = shutdown_fence
+
+    def _is_shutdown_invalidated(self) -> bool:
+        return self._shutdown_fence is not None and self._shutdown_fence.is_invalidated
 
     def run_once(
         self,
@@ -210,9 +239,13 @@ class NocaEmergencyStopRecoveryWorker:
         cancel_event: threading.Event | None = None,
     ) -> int:
         """Claim and process up to ``batch_size`` eligible ``STOPPING`` rows."""
+        if self._is_shutdown_invalidated():
+            return 0
         effective_worker_id = worker_id or f"{self._worker_id_prefix}-{uuid4().hex[:8]}"
         processed = 0
         for _ in range(self._batch_size):
+            if self._is_shutdown_invalidated():
+                break
             if cancel_event is not None and cancel_event.is_set():
                 break
             lease_token = uuid4()
@@ -250,8 +283,11 @@ class NocaEmergencyStopRecoveryWorker:
             lease_ttl_seconds=self._lease_ttl_seconds,
             cancel_event=local_cancel,
             interval_seconds=self._heartbeat_interval,
+            shutdown_fence=self._shutdown_fence,
         )
         try:
+            if self._is_shutdown_invalidated():
+                return
             if rec.active_stop_operation_id is None:
                 # Should be impossible post-Migration 0023 (ck_noca_executions_stopping_has_op_id)
                 logger.error(
@@ -410,7 +446,7 @@ class NocaEmergencyStopRecoveryWorker:
                     pass
         finally:
             heartbeat.stop()
-            if not terminal_or_released:
+            if not terminal_or_released and not self._is_shutdown_invalidated():
                 try:
                     self._store.release_reconciliation_lease(
                         execution_id=rec.execution_id,
@@ -418,7 +454,8 @@ class NocaEmergencyStopRecoveryWorker:
                         lease_token=lease_token,
                     )
                 except Exception:
-                    logger.exception("noca.stop_recovery.release_lease_failed")
+                    if not self._is_shutdown_invalidated():
+                        logger.exception("noca.stop_recovery.release_lease_failed")
 
     def _handle_stopping_task_not_found(
         self,
@@ -580,6 +617,7 @@ class NocaStopRecoverySupervisor:
         shutdown_join_timeout_seconds: float = 10.0,
         restart_backoff_base_seconds: float = 1.0,
         audit_service: AuditRecorderPort | None = None,
+        shutdown_fence: RuntimeShutdownFence | None = None,
     ) -> None:
         self._worker = worker
         self._poll_interval = float(poll_interval_seconds)
@@ -587,6 +625,7 @@ class NocaStopRecoverySupervisor:
         self._shutdown_join_timeout = float(shutdown_join_timeout_seconds)
         self._restart_backoff_base = max(0.005, float(restart_backoff_base_seconds))
         self._audit_service = audit_service
+        self._shutdown_fence = shutdown_fence
 
         self._lifecycle_lock = asyncio.Lock()
         self._stop_event: asyncio.Event | None = None
@@ -662,7 +701,9 @@ class NocaStopRecoverySupervisor:
                 "join_timeout_seconds": self._shutdown_join_timeout,
             },
         )
-        if self._audit_service is not None:
+        if self._audit_service is not None and (
+            self._shutdown_fence is None or not self._shutdown_fence.is_invalidated
+        ):
             try:
                 self._audit_service.record_event(
                     correlation_id=uuid4(),
@@ -842,6 +883,8 @@ class NocaStopRecoverySupervisor:
             def _run_in_thread() -> int:
                 if handle.generation_cancel_event.is_set():
                     return 0
+                if self._shutdown_fence is not None and self._shutdown_fence.is_invalidated:
+                    return 0
                 return self._worker.run_once(
                     worker_id=handle.worker_id,
                     cancel_event=handle.generation_cancel_event,
@@ -893,6 +936,7 @@ class NocaReconciler:
         required_transport_source: TransportSource = TransportSource.SUBPROCESS_NOCA_CLI,
         heartbeat_interval_seconds: float | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        shutdown_fence: RuntimeShutdownFence | None = None,
     ) -> None:
         self._store = store
         self._protocol = protocol
@@ -908,6 +952,10 @@ class NocaReconciler:
         self._required_transport_source = required_transport_source
         self._heartbeat_interval = heartbeat_interval_seconds
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self._shutdown_fence = shutdown_fence
+
+    def _is_shutdown_invalidated(self) -> bool:
+        return self._shutdown_fence is not None and self._shutdown_fence.is_invalidated
 
     @property
     def is_ready(self) -> bool:
@@ -969,8 +1017,11 @@ class NocaReconciler:
             lease_ttl_seconds=self._lease_ttl_seconds,
             cancel_event=local_cancel,
             interval_seconds=self._heartbeat_interval,
+            shutdown_fence=self._shutdown_fence,
         )
         try:
+            if self._is_shutdown_invalidated():
+                return
             sandbox = self._store.get_sandbox(rec.sandbox_id)
             if sandbox is None:
                 self._store.update_execution_state_fenced(
@@ -1235,6 +1286,9 @@ class NocaQueueDispatcher:
         observation_ttl_seconds: float = 60.0,
         required_transport_source: TransportSource = TransportSource.SUBPROCESS_NOCA_CLI,
         heartbeat_interval_seconds: float | None = None,
+        desktop_ownership: DesktopOwnershipPort | None = None,
+        external_cli_mode: NocaExternalCliMode = NocaExternalCliMode.SEPARATE_TARGET_ISOLATED,
+        shutdown_fence: RuntimeShutdownFence | None = None,
     ) -> None:
         self._store = store
         self._protocol = protocol
@@ -1249,6 +1303,9 @@ class NocaQueueDispatcher:
         self._observation_ttl = float(observation_ttl_seconds)
         self._required_transport_source = required_transport_source
         self._heartbeat_interval = heartbeat_interval_seconds
+        self._desktop_ownership = desktop_ownership
+        self._external_cli_mode = external_cli_mode
+        self._shutdown_fence = shutdown_fence
 
     @property
     def is_ready(self) -> bool:
@@ -1339,10 +1396,15 @@ class NocaQueueDispatcher:
             lease_ttl_seconds=self._lease_ttl_seconds,
             cancel_event=local_cancel,
             interval_seconds=self._heartbeat_interval,
+            shutdown_fence=self._shutdown_fence,
         )
         launched_rec = rec
         marked_attempted = False
+        desktop_lease: DesktopOwnershipLease | None = None
+        canonical_desktop_id: str | None = None
         try:
+            if self._shutdown_fence is not None and self._shutdown_fence.is_invalidated:
+                return
             # Step 1: Pre-launch local validation BEFORE mark_launch_attempted (§6)
             sandbox = self._store.get_sandbox(rec.sandbox_id)
             if sandbox is None:
@@ -1379,6 +1441,94 @@ class NocaQueueDispatcher:
                 terminal_or_released = True
                 return
 
+            # Step 1b (P3-0B): Shared Desktop Ownership Acquisition (MOD-14 <-> MOD-19)
+            if self._desktop_ownership is not None:
+                target = self._store.get_desktop_target(rec.desktop_target_id)
+                if target is None:
+                    self._fail_pre_launch(
+                        rec,
+                        worker_id=worker_id,
+                        lease_token=lease_token,
+                        error_code="invalid_configuration",
+                        error_message="Desktop target record missing before launch",
+                    )
+                    terminal_or_released = True
+                    return
+                canonical_desktop_id = (
+                    target.canonical_desktop_id
+                    or canonicalize_desktop_target_identity(target.host_identity)
+                )
+                try:
+                    desktop_lease = self._desktop_ownership.acquire_desktop_ownership(
+                        canonical_desktop_id=canonical_desktop_id,
+                        owner_backend=DesktopOwnerBackend.MOD19_NOCA,
+                        owner_worker_id=worker_id,
+                        owner_token=lease_token,
+                        lease_ttl_seconds=self._lease_ttl_seconds,
+                        owner_tenant_id=rec.tenant_id,
+                        owner_user_id=rec.owner_user_id,
+                        owner_execution_id=rec.execution_id,
+                        owner_sandbox_id=rec.sandbox_id,
+                        owner_task_id=rec.orbi_task_id,
+                    )
+                except (DesktopOwnershipConflictError, DesktopOwnershipUncertainError) as exc:
+                    # Fail closed before mark_launch_attempted: NEVER launch over another owner!
+                    self._store.update_execution_state_fenced(
+                        execution_id=rec.execution_id,
+                        expected_version=rec.version,
+                        worker_id=worker_id,
+                        lease_token=lease_token,
+                        worker_mode=WorkerMode.DISPATCHER_START,
+                        new_status=NocaExecutionStatus.INTERRUPTED,
+                        error_code=exc.code,
+                        error_message=str(exc)[:500],
+                        update_next_reconcile=True,
+                        backoff_seconds=_DEFAULT_BACKOFF_SECONDS,
+                    )
+                    return
+
+            # Step 1c (P3-0B): External Native CLI Activity Detection (non-interfering, fail-closed)
+            if self._external_cli_mode == NocaExternalCliMode.SAME_DESKTOP_COOPERATIVE_DETECT:
+                known_task_ids = self._store.list_active_noca_task_ids_for_sandbox(rec.sandbox_id)
+                ext_report = detect_external_cli_tasks(
+                    protocol=self._protocol,
+                    sandbox_name=sandbox_name,
+                    known_orbi_task_ids=known_task_ids,
+                    mode=self._external_cli_mode,
+                    timeout_seconds=self._reconcile_timeout,
+                    cancel_event=local_cancel,
+                )
+                if ext_report.has_external_activity:
+                    if desktop_lease is not None and self._desktop_ownership is not None and canonical_desktop_id is not None:
+                        self._desktop_ownership.mark_desktop_ownership_uncertain(
+                            canonical_desktop_id=canonical_desktop_id,
+                            owner_backend=DesktopOwnerBackend.MOD19_NOCA,
+                            owner_worker_id=worker_id,
+                            owner_token=lease_token,
+                            generation_id=desktop_lease.generation_id,
+                            reason="external_cli_activity_detected",
+                            evidence={
+                                "external_active_task_ids": list(ext_report.external_active_task_ids),
+                                "sandbox_name": sandbox_name,
+                            },
+                        )
+                    self._store.update_execution_state_fenced(
+                        execution_id=rec.execution_id,
+                        expected_version=rec.version,
+                        worker_id=worker_id,
+                        lease_token=lease_token,
+                        worker_mode=WorkerMode.DISPATCHER_START,
+                        new_status=NocaExecutionStatus.INTERRUPTED,
+                        error_code="external_cli_conflict",
+                        error_message=(
+                            f"Refused launch: external standalone NOCA CLI task(s) active in "
+                            f"{sandbox_name}: {', '.join(ext_report.external_active_task_ids)}"
+                        )[:500],
+                        update_next_reconcile=True,
+                        backoff_seconds=_DEFAULT_BACKOFF_SECONDS,
+                    )
+                    return
+
             # Step 2: Start heartbeat + commit TX2 mark_launch_attempted (§12.4 — point of no return)
             launch_deadline_monotonic = time.monotonic() + (self._lease_ttl_seconds * 0.5)
             with heartbeat:
@@ -1390,13 +1540,22 @@ class NocaQueueDispatcher:
                 )
                 marked_attempted = True
 
-                # Pre-Popen deadline & lease guard (F-01)
+                # Pre-Popen deadline, shutdown-fence, and ownership-fencing guard (F-01 + P3-0B)
                 if (
                     local_cancel.is_set()
                     or heartbeat.lease_lost
+                    or (self._shutdown_fence is not None and self._shutdown_fence.is_invalidated)
                     or time.monotonic() >= launch_deadline_monotonic
                 ):
-                    raise NocaCancelledError("Launch aborted before Popen due to deadline or lease loss")
+                    raise NocaCancelledError("Launch aborted before Popen due to deadline, shutdown, or lease loss")
+                if desktop_lease is not None and self._desktop_ownership is not None and canonical_desktop_id is not None:
+                    self._desktop_ownership.verify_desktop_ownership_fenced(
+                        canonical_desktop_id=canonical_desktop_id,
+                        owner_backend=DesktopOwnerBackend.MOD19_NOCA,
+                        owner_worker_id=worker_id,
+                        owner_token=lease_token,
+                        generation_id=desktop_lease.generation_id,
+                    )
 
                 # Step 3: Start task + immediately verify with TASK_STATUS observation
                 self._protocol.start_new_task(
@@ -1408,6 +1567,24 @@ class NocaQueueDispatcher:
                 )
                 if local_cancel.is_set() or heartbeat.lease_lost:
                     raise NocaCancelledError("Lease lost or cancelled after start_new_task")
+
+                # Post-launch check-to-launch race corroboration (P3-0B §4)
+                if self._external_cli_mode == NocaExternalCliMode.SAME_DESKTOP_COOPERATIVE_DETECT:
+                    known_after = self._store.list_active_noca_task_ids_for_sandbox(rec.sandbox_id) | {noca_task_id}
+                    post_report = detect_external_cli_tasks(
+                        protocol=self._protocol,
+                        sandbox_name=sandbox_name,
+                        known_orbi_task_ids=known_after,
+                        mode=self._external_cli_mode,
+                        timeout_seconds=self._reconcile_timeout,
+                        cancel_event=local_cancel,
+                    )
+                    if post_report.has_external_activity:
+                        raise NocaExternalCliConflictError(
+                            f"Check-to-launch race detected: external CLI task(s) "
+                            f"{', '.join(post_report.external_active_task_ids)} appeared during launch",
+                            code="external_cli_race_detected",
+                        )
 
                 obs = self._protocol.observe_task_status(
                     sandbox_name,
@@ -1450,13 +1627,37 @@ class NocaQueueDispatcher:
                         required_transport_source=self._required_transport_source,
                         max_obs_age_seconds=self._observation_ttl,
                     )
-        except NocaStaleLeaseError:
+        except (NocaStaleLeaseError, DesktopOwnershipFencedError):
             return
         except Exception as exc:
-            # Uncertain outcome AFTER mark_launch_attempted (F-01):
-            # Stop CLI work, keep slots HELD in INTERRUPTED (NO replacement assignment!)
+            # Uncertain outcome AFTER acquire/mark_launch_attempted (F-01 + P3-0B):
+            # Hold desktop ownership in UNCERTAIN_HELD (NEVER release!) and keep execution INTERRUPTED.
             local_cancel.set()
-            if marked_attempted and not heartbeat.lease_lost:
+            if (
+                desktop_lease is not None
+                and self._desktop_ownership is not None
+                and canonical_desktop_id is not None
+                and (self._shutdown_fence is None or not self._shutdown_fence.is_invalidated)
+            ):
+                try:
+                    self._desktop_ownership.mark_desktop_ownership_uncertain(
+                        canonical_desktop_id=canonical_desktop_id,
+                        owner_backend=DesktopOwnerBackend.MOD19_NOCA,
+                        owner_worker_id=worker_id,
+                        owner_token=lease_token,
+                        generation_id=desktop_lease.generation_id,
+                        reason=getattr(exc, "code", "launch_uncertain_outcome"),
+                        evidence={"error_type": type(exc).__name__, "execution_id": str(rec.execution_id)},
+                    )
+                except DesktopOwnershipFencedError:
+                    pass
+                except Exception:
+                    logger.exception("noca.dispatcher.mark_desktop_uncertain_failed")
+            if (
+                marked_attempted
+                and not heartbeat.lease_lost
+                and (self._shutdown_fence is None or not self._shutdown_fence.is_invalidated)
+            ):
                 try:
                     self._store.update_execution_state_fenced(
                         execution_id=launched_rec.execution_id,
@@ -1472,9 +1673,32 @@ class NocaQueueDispatcher:
                     )
                 except NocaStaleLeaseError:
                     pass
+            elif (
+                not marked_attempted
+                and isinstance(exc, NocaExternalCliConflictError)
+                and not heartbeat.lease_lost
+                and (self._shutdown_fence is None or not self._shutdown_fence.is_invalidated)
+            ):
+                try:
+                    self._store.update_execution_state_fenced(
+                        execution_id=rec.execution_id,
+                        expected_version=rec.version,
+                        worker_id=worker_id,
+                        lease_token=lease_token,
+                        worker_mode=WorkerMode.DISPATCHER_START,
+                        new_status=NocaExecutionStatus.INTERRUPTED,
+                        error_code=exc.code,
+                        error_message=str(exc)[:500],
+                        update_next_reconcile=True,
+                        backoff_seconds=_DEFAULT_BACKOFF_SECONDS,
+                    )
+                except NocaStaleLeaseError:
+                    pass
         finally:
             heartbeat.stop()
-            if not terminal_or_released:
+            if not terminal_or_released and (
+                self._shutdown_fence is None or not self._shutdown_fence.is_invalidated
+            ):
                 try:
                     self._store.release_reconciliation_lease(
                         execution_id=rec.execution_id,
@@ -1482,4 +1706,5 @@ class NocaQueueDispatcher:
                         lease_token=lease_token,
                     )
                 except Exception:
-                    logger.exception("noca.dispatcher.release_lease_failed")
+                    if self._shutdown_fence is None or not self._shutdown_fence.is_invalidated:
+                        logger.exception("noca.dispatcher.release_lease_failed")

@@ -73,6 +73,7 @@ from orbi.modules.mod19_noca import (
     NocaAuthorizer,
     NocaCommandTransport,
     NocaEmergencyStopRecoveryWorker,
+    NocaExternalCliMode,
     NocaGrantKeyring,
     NocaPrivilegeDriftMonitor,
     NocaProtocolClient,
@@ -81,10 +82,13 @@ from orbi.modules.mod19_noca import (
     NocaService,
     NocaStopRecoveryState,
     NocaStopRecoverySupervisor,
+    PostgresDesktopOwnershipStore,
     PostgresNocaIdentityLookup,
     PostgresNocaStore,
+    RuntimeShutdownFence,
     SubprocessNocaTransport,
     TransportSource,
+    canonicalize_desktop_target_identity,
 )
 
 _LOGGER = logging.getLogger("orbi.app")
@@ -169,6 +173,8 @@ class OrbiRuntimeContainer:
         self.noca_reconciler: NocaReconciler | None = None
         self.noca_queue_dispatcher: NocaQueueDispatcher | None = None
         self.noca_service: NocaService | None = None
+        self.desktop_ownership_store: PostgresDesktopOwnershipStore | None = None
+        self.noca_shutdown_fence: RuntimeShutdownFence | None = None
         self.last_noca_shutdown_state: NocaStopRecoveryState | None = None
         self.last_shutdown_unclean: bool = False
 
@@ -432,6 +438,9 @@ class OrbiRuntimeContainer:
                     screenshot_dir=self.settings.browser_screenshot_dir,
                 )
 
+            self.desktop_ownership_store = PostgresDesktopOwnershipStore(self.pools)
+            self.noca_shutdown_fence = RuntimeShutdownFence()
+
             if self.settings.windows_companion_enabled:
                 if self._injected_windows_companion_client is not None:
                     self.windows_companion_client = self._injected_windows_companion_client
@@ -445,6 +454,16 @@ class OrbiRuntimeContainer:
                         base_url=self.settings.windows_companion_url,
                         secret=comp_secret,
                         timeout_seconds=self.settings.windows_companion_timeout_seconds,
+                    )
+                if getattr(self.windows_companion_client, "desktop_ownership", None) is None and hasattr(
+                    self.windows_companion_client, "configure_desktop_ownership"
+                ):
+                    comp_canonical_id = canonicalize_desktop_target_identity(
+                        self.settings.windows_companion_desktop_id or self.settings.windows_companion_url
+                    )
+                    self.windows_companion_client.configure_desktop_ownership(
+                        self.desktop_ownership_store,
+                        canonical_desktop_id=comp_canonical_id,
                     )
 
             self.binding_repo = ChannelBindingRepository(self.pools)
@@ -733,6 +752,7 @@ class OrbiRuntimeContainer:
                 enforce=self.settings.noca_enforce_least_privilege_db_role,
                 interval_seconds=self.settings.noca_privilege_audit_interval_seconds,
                 audit_service=self.audit_service,
+                shutdown_fence=self.noca_shutdown_fence,
             )
             self.noca_keyring = (
                 NocaGrantKeyring.from_settings(self.settings)
@@ -745,6 +765,7 @@ class OrbiRuntimeContainer:
                 keyring=self.noca_keyring,
                 audit_service=self.audit_service,
             )
+            noca_ext_cli_mode = NocaExternalCliMode(self.settings.noca_external_cli_mode)
             self.noca_stop_recovery_worker = NocaEmergencyStopRecoveryWorker(
                 store=self.noca_store,
                 protocol=self.noca_protocol,
@@ -755,6 +776,8 @@ class OrbiRuntimeContainer:
                 observation_ttl_seconds=self.settings.noca_observation_ttl_seconds,
                 grace_seconds=self.settings.noca_launch_visibility_grace_seconds,
                 required_transport_source=noca_required_source,
+                desktop_ownership=self.desktop_ownership_store,
+                shutdown_fence=self.noca_shutdown_fence,
             )
             self.noca_stop_recovery_supervisor = NocaStopRecoverySupervisor(
                 worker=self.noca_stop_recovery_worker,
@@ -762,6 +785,7 @@ class OrbiRuntimeContainer:
                 max_restarts=self.settings.noca_stop_recovery_max_restarts,
                 shutdown_join_timeout_seconds=self.settings.noca_stop_recovery_shutdown_join_timeout_seconds,
                 audit_service=self.audit_service,
+                shutdown_fence=self.noca_shutdown_fence,
             )
             self.noca_reconciler = NocaReconciler(
                 store=self.noca_store,
@@ -775,6 +799,7 @@ class OrbiRuntimeContainer:
                 grace_seconds=self.settings.noca_launch_visibility_grace_seconds,
                 max_lookup_failures=self.settings.noca_max_lookup_failures,
                 required_transport_source=noca_required_source,
+                shutdown_fence=self.noca_shutdown_fence,
             )
             self.noca_queue_dispatcher = NocaQueueDispatcher(
                 store=self.noca_store,
@@ -788,6 +813,9 @@ class OrbiRuntimeContainer:
                 reconcile_command_timeout_seconds=self.settings.noca_reconcile_command_timeout_seconds,
                 observation_ttl_seconds=self.settings.noca_observation_ttl_seconds,
                 required_transport_source=noca_required_source,
+                desktop_ownership=self.desktop_ownership_store,
+                external_cli_mode=noca_ext_cli_mode,
+                shutdown_fence=self.noca_shutdown_fence,
             )
             self.noca_service = NocaService(
                 store=self.noca_store,
@@ -801,6 +829,10 @@ class OrbiRuntimeContainer:
                 emergency_stop_transport_live=noca_emergency_transport_live,
                 enforce_least_privilege_db_role=self.settings.noca_enforce_least_privilege_db_role,
                 lease_ttl_seconds=float(self.settings.noca_reconcile_lease_ttl_seconds),
+                desktop_ownership=self.desktop_ownership_store,
+                approval_hmac_secret=hmac_secret,
+                external_cli_mode=noca_ext_cli_mode,
+                shutdown_fence=self.noca_shutdown_fence,
             )
             await self.noca_service.start_plane2()
 
@@ -994,6 +1026,13 @@ class OrbiRuntimeContainer:
         self.last_noca_shutdown_state = noca_shutdown_state
         self.last_shutdown_unclean = noca_unclean
 
+        # Invalidate shutdown fence BEFORE closing DB pools so any late-waking orphaned
+        # thread immediately skips pool/audit/desktop-ownership access (P3-0B).
+        if self.noca_shutdown_fence is not None:
+            self.noca_shutdown_fence.invalidate(
+                reason="unclean_shutdown" if noca_unclean else "clean_shutdown"
+            )
+
         if self.bot is not None:
             try:
                 await self.bot.session.close()
@@ -1052,6 +1091,7 @@ class OrbiRuntimeContainer:
         self.noca_store = None
         self.noca_protocol = None
         self.noca_transport = None
+        self.desktop_ownership_store = None
 
         if self.openfga_client is not None:
             try:

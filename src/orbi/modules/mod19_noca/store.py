@@ -24,7 +24,14 @@ from orbi.modules.mod19_noca.authz import (
     NocaAuthorizationGrant,
     NocaGrantAction,
 )
+from orbi.modules.mod19_noca.desktop_ownership import (
+    BreakGlassApprovalProof,
+    DesktopOwnerBackend,
+    ForceCloseDestroyedEvidence,
+    canonicalize_desktop_target_identity,
+)
 from orbi.modules.mod19_noca.errors import (
+    NocaBreakGlassError,
     NocaConcurrencyConflictError,
     NocaDesktopTargetBusyError,
     NocaEvidenceValidationError,
@@ -1196,6 +1203,26 @@ class NocaPhase2StorePort(NocaStorePort, Protocol):
 
     def prune_expired_consumed_grants(self) -> int: ...
 
+    def list_active_noca_task_ids_for_sandbox(self, sandbox_id: UUID) -> frozenset[str]: ...
+
+    def force_close_destroyed_atomic(
+        self,
+        *,
+        execution_id: UUID,
+        tenant_id: UUID,
+        sandbox_id: UUID,
+        desktop_target_id: UUID,
+        canonical_desktop_id: str,
+        grant: NocaAuthorizationGrant,
+        approval: BreakGlassApprovalProof,
+        evidence: ForceCloseDestroyedEvidence,
+        idempotency_key: str,
+        request_fingerprint: str,
+        reason: str,
+        audit_service: AuditRecorderPort | None = None,
+        correlation_id: UUID | None = None,
+    ) -> tuple[NocaExecutionRecord, bool, bool]: ...
+
 
 def validate_kill_switch_transition(
     current: KillSwitchTier,
@@ -1274,6 +1301,11 @@ def _row_to_desktop_target(row: dict[str, Any]) -> NocaDesktopTargetRecord:
         metadata=dict(row["metadata"] or {}),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        canonical_desktop_id=(
+            str(row["canonical_desktop_id"])
+            if row.get("canonical_desktop_id")
+            else canonicalize_desktop_target_identity(str(row["host_identity"]))
+        ),
     )
 
 
@@ -1390,38 +1422,82 @@ class PostgresNocaStore:
     ) -> NocaDesktopTargetRecord:
         target_id = desktop_target_id or uuid4()
         normalized_host = host_identity.strip().lower()
+        canonical_id = canonicalize_desktop_target_identity(normalized_host)
         with self._pools.app_connection() as conn:
             try:
-                row = conn.execute(
+                has_canon_col = conn.execute(
                     """
-                    INSERT INTO orbi_app.noca_desktop_targets (
-                        desktop_target_id,
-                        tenant_id,
-                        owner_user_id,
-                        slug,
-                        display_name,
-                        host_identity,
-                        os_kind,
-                        controller_port,
-                        companion_endpoint,
-                        metadata
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    RETURNING *
-                    """,
-                    (
-                        target_id,
-                        tenant_id,
-                        owner_user_id,
-                        slug.strip(),
-                        display_name.strip(),
-                        normalized_host,
-                        os_kind.strip().lower(),
-                        controller_port,
-                        companion_endpoint,
-                        Jsonb(metadata or {}),
-                    ),
+                    SELECT 1
+                    FROM information_schema.columns
+                    WHERE table_schema = 'orbi_app'
+                      AND table_name = 'noca_desktop_targets'
+                      AND column_name = 'canonical_desktop_id'
+                    """
                 ).fetchone()
+                if has_canon_col is not None:
+                    row = conn.execute(
+                        """
+                        INSERT INTO orbi_app.noca_desktop_targets (
+                            desktop_target_id,
+                            tenant_id,
+                            owner_user_id,
+                            slug,
+                            display_name,
+                            host_identity,
+                            canonical_desktop_id,
+                            os_kind,
+                            controller_port,
+                            companion_endpoint,
+                            metadata
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING *
+                        """,
+                        (
+                            target_id,
+                            tenant_id,
+                            owner_user_id,
+                            slug.strip(),
+                            display_name.strip(),
+                            normalized_host,
+                            canonical_id,
+                            os_kind.strip().lower(),
+                            controller_port,
+                            companion_endpoint,
+                            Jsonb(metadata or {}),
+                        ),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        INSERT INTO orbi_app.noca_desktop_targets (
+                            desktop_target_id,
+                            tenant_id,
+                            owner_user_id,
+                            slug,
+                            display_name,
+                            host_identity,
+                            os_kind,
+                            controller_port,
+                            companion_endpoint,
+                            metadata
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING *
+                        """,
+                        (
+                            target_id,
+                            tenant_id,
+                            owner_user_id,
+                            slug.strip(),
+                            display_name.strip(),
+                            normalized_host,
+                            os_kind.strip().lower(),
+                            controller_port,
+                            companion_endpoint,
+                            Jsonb(metadata or {}),
+                        ),
+                    ).fetchone()
                 conn.commit()
             except psycopg.errors.UniqueViolation as exc:
                 conn.rollback()
@@ -2982,3 +3058,329 @@ class PostgresNocaStore:
             with conn.transaction():
                 cur = conn.execute(SQL_PRUNE_EXPIRED_CONSUMED_GRANTS)
                 return int(cur.rowcount or 0)
+
+    def list_active_noca_task_ids_for_sandbox(self, sandbox_id: UUID) -> frozenset[str]:
+        """Return all Orbi-tracked active/stopping ``noca_task_id`` values for a sandbox."""
+        with self._pools.app_connection() as conn:
+            with conn.transaction():
+                rows = conn.execute(
+                    """
+                    SELECT noca_task_id
+                    FROM orbi_app.noca_executions
+                    WHERE sandbox_id = %(sandbox_id)s
+                      AND status IN (
+                          'QUEUED', 'STARTING', 'RUNNING', 'AWAITING_FEEDBACK',
+                          'PAUSED', 'INTERRUPTED', 'RECOVERY_REQUIRED', 'STOPPING'
+                      )
+                    """,
+                    {"sandbox_id": sandbox_id},
+                ).fetchall()
+        return frozenset(str(r["noca_task_id"]) for r in rows)
+
+    def force_close_destroyed_atomic(
+        self,
+        *,
+        execution_id: UUID,
+        tenant_id: UUID,
+        sandbox_id: UUID,
+        desktop_target_id: UUID,
+        canonical_desktop_id: str,
+        grant: NocaAuthorizationGrant,
+        approval: BreakGlassApprovalProof,
+        evidence: ForceCloseDestroyedEvidence,
+        idempotency_key: str,
+        request_fingerprint: str,
+        reason: str,
+        audit_service: AuditRecorderPort | None = None,
+        correlation_id: UUID | None = None,
+    ) -> tuple[NocaExecutionRecord, bool, bool]:
+        """Atomically execute break-glass ``noca.execution.force_close_destroyed`` (ADR-015).
+
+        Returns ``(execution_record, desktop_ownership_released, performed_new_close)``.
+        NEVER fabricates ``NOCA_TASK_STOP_CONFIRMED``; sets ``noca_stop_confirmed = false``
+        and ``break_glass_force_closed = true``. Releases ``desktop_control_leases`` ONLY when
+        currently held by ``MOD19_NOCA`` for this exact ``execution_id``.
+        """
+        if grant.action != NocaGrantAction.EXECUTION_FORCE_CLOSE_DESTROYED:
+            raise NocaGrantValidationError(
+                f"Expected grant action {NocaGrantAction.EXECUTION_FORCE_CLOSE_DESTROYED.value}, "
+                f"got {grant.action.value}",
+                code="grant_action_mismatch",
+            )
+        if grant.tenant_id != tenant_id or grant.resource_id != execution_id:
+            raise NocaGrantValidationError(
+                "Break-glass grant scope does not match target execution",
+                code="grant_scope_mismatch",
+            )
+        if not idempotency_key or not idempotency_key.strip():
+            raise ValueError("idempotency_key must not be blank")
+        if not request_fingerprint or not request_fingerprint.strip():
+            raise ValueError("request_fingerprint must not be blank")
+        if not reason or not reason.strip():
+            raise ValueError("reason must not be blank")
+
+        evidence.validate()
+        canon_id = canonicalize_desktop_target_identity(canonical_desktop_id)
+        corr = correlation_id or uuid4()
+        fc_id = uuid4()
+
+        try:
+            with self._pools.app_connection() as conn:
+                with conn.transaction():
+                    lock_key = f"noca:force_close:{tenant_id}:{idempotency_key.strip()}"
+                    conn.execute(
+                        "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%(k)s, 0))",
+                        {"k": lock_key},
+                    )
+                    # Check existing idempotent break-glass operation FIRST
+                    # (serialized by pg_advisory_xact_lock above; no FOR UPDATE needed on append-only table)
+                    existing_fc = conn.execute(
+                        """
+                        SELECT *
+                        FROM orbi_app.noca_force_close_ops
+                        WHERE tenant_id = %(tenant_id)s
+                          AND idempotency_key = %(idempotency_key)s
+                        """,
+                        {"tenant_id": tenant_id, "idempotency_key": idempotency_key.strip()},
+                    ).fetchone()
+                    if existing_fc is not None:
+                        if (
+                            existing_fc["request_fingerprint"] != request_fingerprint
+                            or existing_fc["execution_id"] != execution_id
+                        ):
+                            raise NocaIdempotencyConflictError(
+                                "Break-glass idempotency_key reused with different fingerprint or execution"
+                            )
+                        # Single-use grant replay still fails closed via PK constraint on noca_consumed_grants
+                        self._insert_consumed_grant_in_tx(conn, grant)
+                        exec_row = conn.execute(
+                            "SELECT * FROM orbi_app.noca_executions WHERE execution_id = %(eid)s",
+                            {"eid": execution_id},
+                        ).fetchone()
+                        assert exec_row is not None
+                        if audit_service is not None:
+                            audit_service.record_event(
+                                correlation_id=corr,
+                                event_type="noca.break_glass.force_close_idempotent_replay",
+                                actor=f"user:{grant.user_id}",
+                                outcome=AuditOutcome.SUCCESS,
+                                tenant_id=tenant_id,
+                                details={
+                                    "execution_id": str(execution_id),
+                                    "force_close_id": str(existing_fc["force_close_id"]),
+                                    "idempotency_key": idempotency_key.strip(),
+                                    "grant": grant.to_audit_metadata(),
+                                },
+                                conn=conn,
+                            )
+                        return (
+                            _row_to_execution(exec_row),
+                            bool(existing_fc["desktop_ownership_released"]),
+                            False,
+                        )
+
+                    # Lock target execution + verify exact sandbox & canonical desktop target identity
+                    locked = conn.execute(
+                        """
+                        SELECT e.*, dt.canonical_desktop_id AS target_canonical_desktop_id
+                        FROM orbi_app.noca_executions AS e
+                        JOIN orbi_app.noca_desktop_targets AS dt
+                          ON dt.desktop_target_id = e.desktop_target_id
+                        WHERE e.execution_id = %(execution_id)s
+                          AND e.tenant_id = %(tenant_id)s
+                        FOR UPDATE OF e
+                        """,
+                        {"execution_id": execution_id, "tenant_id": tenant_id},
+                    ).fetchone()
+                    if locked is None:
+                        raise NocaNotFoundError(f"Execution {execution_id} not found for tenant")
+                    if locked["sandbox_id"] != sandbox_id or locked["desktop_target_id"] != desktop_target_id:
+                        raise NocaBreakGlassError(
+                            "Break-glass identity mismatch: sandbox_id or desktop_target_id does not match execution",
+                            code="identity_mismatch",
+                        )
+                    target_canon = canonicalize_desktop_target_identity(str(locked["target_canonical_desktop_id"]))
+                    if target_canon != canon_id:
+                        raise NocaBreakGlassError(
+                            f"Break-glass canonical desktop mismatch ({canon_id!r} != {target_canon!r})",
+                            code="canonical_desktop_mismatch",
+                        )
+
+                    cur_status = NocaExecutionStatus(locked["status"])
+                    if cur_status.is_terminal:
+                        raise NocaBreakGlassError(
+                            f"Execution {execution_id} is already terminal ({cur_status.value})",
+                            code="execution_already_terminal",
+                        )
+                    allowed_force_close_states = (
+                        NocaExecutionStatus.RECOVERY_REQUIRED,
+                        NocaExecutionStatus.INTERRUPTED,
+                        NocaExecutionStatus.STOPPING,
+                    )
+                    if cur_status not in allowed_force_close_states:
+                        raise NocaBreakGlassError(
+                            f"Execution {execution_id} in state {cur_status.value} is not eligible for "
+                            "break-glass force-close (allowed states: RECOVERY_REQUIRED, INTERRUPTED, STOPPING)",
+                            code="execution_not_in_recovery_state",
+                        )
+
+                    # Consume single-use grant atomically
+                    self._insert_consumed_grant_in_tx(conn, grant)
+
+                    # Transition execution to FAILED without fabricating NOCA terminal confirmation
+                    updated_exec = conn.execute(
+                        """
+                        UPDATE orbi_app.noca_executions
+                        SET status = 'FAILED',
+                            kill_switch_evidence = kill_switch_evidence || %(bg_ev)s::jsonb,
+                            active_stop_operation_id = NULL,
+                            error_code = 'force_closed_sandbox_destroyed',
+                            error_message = %(reason)s,
+                            queued_query = NULL,
+                            completed_at = COALESCE(completed_at, pg_catalog.clock_timestamp()),
+                            claimed_by_worker_id = NULL,
+                            lease_token = NULL,
+                            lease_expires_at = NULL,
+                            next_reconcile_after = NULL,
+                            version = version + 1,
+                            updated_at = pg_catalog.clock_timestamp()
+                        WHERE execution_id = %(execution_id)s
+                          AND tenant_id = %(tenant_id)s
+                        RETURNING *
+                        """,
+                        {
+                            "execution_id": execution_id,
+                            "tenant_id": tenant_id,
+                            "reason": reason.strip()[:500],
+                            "bg_ev": Jsonb(
+                                {
+                                    "break_glass_force_closed": True,
+                                    "force_close_id": str(fc_id),
+                                    "approval_id": str(approval.approval_id),
+                                    "noca_stop_confirmed": False,
+                                    "sandbox_destroyed_verified": True,
+                                    "sandbox_probe_sha256": evidence.sandbox_probe_sha256.strip().lower(),
+                                    "desktop_activity_ceased_verified": True,
+                                    "desktop_probe_sha256": evidence.desktop_probe_sha256.strip().lower(),
+                                }
+                            ),
+                        },
+                    ).fetchone()
+                    assert updated_exec is not None
+
+                    # Atomically release shared desktop ownership ONLY if held by MOD19_NOCA for THIS execution
+                    rel_row = conn.execute(
+                        """
+                        UPDATE orbi_app.desktop_control_leases
+                        SET status = 'FREE',
+                            owner_backend = NULL,
+                            owner_worker_id = NULL,
+                            owner_token = NULL,
+                            owner_tenant_id = NULL,
+                            owner_user_id = NULL,
+                            owner_execution_id = NULL,
+                            owner_sandbox_id = NULL,
+                            owner_task_id = NULL,
+                            lease_expires_at = NULL,
+                            uncertain_reason = NULL,
+                            acquired_at = NULL,
+                            last_evidence = %(rel_ev)s::jsonb,
+                            updated_at = pg_catalog.clock_timestamp()
+                        WHERE canonical_desktop_id = %(cid)s
+                          AND status IN ('ACTIVE', 'UNCERTAIN_HELD')
+                          AND owner_backend = %(backend)s
+                          AND owner_execution_id = %(execution_id)s
+                        RETURNING canonical_desktop_id
+                        """,
+                        {
+                            "cid": canon_id,
+                            "backend": DesktopOwnerBackend.MOD19_NOCA.value,
+                            "execution_id": execution_id,
+                            "rel_ev": Jsonb(
+                                {
+                                    "execution_terminal": True,
+                                    "desktop_activity_ceased": True,
+                                    "evidence_source": f"break_glass:{evidence.desktop_probe_source.strip()}",
+                                    "evidence_sha256": evidence.desktop_probe_sha256.strip().lower(),
+                                    "verified_at": evidence.desktop_verified_at.astimezone(timezone.utc).isoformat(),
+                                    "force_close_id": str(fc_id),
+                                    "approval_id": str(approval.approval_id),
+                                }
+                            ),
+                        },
+                    ).fetchone()
+                    ownership_released = rel_row is not None
+
+                    # Persist append-only break-glass record (enforces unique approval_id & idempotency_key)
+                    conn.execute(
+                        """
+                        INSERT INTO orbi_app.noca_force_close_ops (
+                            force_close_id, tenant_id, execution_id, sandbox_id, desktop_target_id,
+                            canonical_desktop_id, approver_user_id, approval_id, grant_id,
+                            idempotency_key, request_fingerprint, reason,
+                            sandbox_destroy_evidence, desktop_halt_evidence, desktop_ownership_released
+                        ) VALUES (
+                            %(force_close_id)s, %(tenant_id)s, %(execution_id)s, %(sandbox_id)s, %(desktop_target_id)s,
+                            %(canonical_desktop_id)s, %(approver_user_id)s, %(approval_id)s, %(grant_id)s,
+                            %(idempotency_key)s, %(request_fingerprint)s, %(reason)s,
+                            %(sandbox_destroy_evidence)s::jsonb, %(desktop_halt_evidence)s::jsonb, %(desktop_ownership_released)s
+                        )
+                        """,
+                        {
+                            "force_close_id": fc_id,
+                            "tenant_id": tenant_id,
+                            "execution_id": execution_id,
+                            "sandbox_id": sandbox_id,
+                            "desktop_target_id": desktop_target_id,
+                            "canonical_desktop_id": canon_id,
+                            "approver_user_id": approval.approver_user_id,
+                            "approval_id": approval.approval_id,
+                            "grant_id": grant.grant_id,
+                            "idempotency_key": idempotency_key.strip(),
+                            "request_fingerprint": request_fingerprint,
+                            "reason": reason.strip(),
+                            "sandbox_destroy_evidence": Jsonb(evidence.to_sandbox_json()),
+                            "desktop_halt_evidence": Jsonb(evidence.to_desktop_json()),
+                            "desktop_ownership_released": ownership_released,
+                        },
+                    )
+
+                    if audit_service is not None:
+                        audit_service.record_event(
+                            correlation_id=corr,
+                            event_type="noca.break_glass.force_close_completed",
+                            actor=f"user:{grant.user_id}",
+                            outcome=AuditOutcome.SUCCESS,
+                            tenant_id=tenant_id,
+                            details={
+                                "force_close_id": str(fc_id),
+                                "execution_id": str(execution_id),
+                                "sandbox_id": str(sandbox_id),
+                                "desktop_target_id": str(desktop_target_id),
+                                "canonical_desktop_id": canon_id,
+                                "approval_id": str(approval.approval_id),
+                                "approver_user_id": str(approval.approver_user_id),
+                                "idempotency_key": idempotency_key.strip(),
+                                "desktop_ownership_released": ownership_released,
+                                "noca_stop_confirmed": False,
+                                "grant": grant.to_audit_metadata(),
+                            },
+                            conn=conn,
+                        )
+                    return _row_to_execution(updated_exec), ownership_released, True
+        except psycopg.errors.UniqueViolation as exc:
+            constraint = (exc.diag.constraint_name or "").strip() if exc.diag else ""
+            if constraint == "uq_noca_force_close_ops_approval_id":
+                raise NocaBreakGlassError(
+                    "Break-glass approval_id has already been used (replay rejected)",
+                    code="approval_replayed",
+                ) from exc
+            mapped = _map_unique_violation(exc)
+            if isinstance(mapped, NocaGrantValidationError):
+                self._emit_grant_rejected_independent(
+                    audit_service=audit_service,
+                    grant=grant,
+                    correlation_id=corr,
+                    reason_code=mapped.code,
+                )
+            raise mapped from exc

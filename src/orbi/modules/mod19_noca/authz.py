@@ -43,7 +43,7 @@ MIN_MASTER_SECRET_LENGTH = 16
 
 
 class NocaGrantAction(StrEnum):
-    """Exact 10 grant actions matching ``ck_noca_consumed_grants_action`` (Migration 0023)."""
+    """Grant actions matching ``ck_noca_consumed_grants_action`` (Migrations 0023 & 0024)."""
 
     TARGET_REGISTER = "noca.target.register"
     SANDBOX_REGISTER = "noca.sandbox.register"
@@ -55,12 +55,14 @@ class NocaGrantAction(StrEnum):
     EXECUTION_RECONCILE_RESUME = "noca.execution.reconcile_resume"
     EXECUTION_READ_LIVE = "noca.execution.read_live"
     HIL_RESPOND = "noca.hil.respond"
+    EXECUTION_FORCE_CLOSE_DESTROYED = "noca.execution.force_close_destroyed"
 
 
 ADMIN_GRANT_ACTIONS: frozenset[NocaGrantAction] = frozenset(
     {
         NocaGrantAction.TARGET_REGISTER,
         NocaGrantAction.SANDBOX_REGISTER,
+        NocaGrantAction.EXECUTION_FORCE_CLOSE_DESTROYED,
     }
 )
 

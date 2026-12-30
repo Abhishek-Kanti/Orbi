@@ -822,7 +822,17 @@ class OrbiSettings(BaseSettings):
         description="Local directory where MOD-13 stores owner-scoped browser screenshots.",
     )
 
-    # I4 / MOD-14: Standalone Windows Companion (Zone 3: Native + UIA, opt-in)
+    # Desktop Automation Backend Selection (NOCA default; MOD-14 preserved as opt-in legacy)
+    desktop_automation_backend: Literal["noca", "windows_companion", "none"] = Field(
+        default="noca",
+        description=(
+            "Default desktop automation backend selection ('noca' default, 'windows_companion' "
+            "legacy opt-in, or 'none'). Selecting 'noca' is strictly distinct from permitting "
+            "live execution (ORBI_NOCA_ALLOW_LIVE_EXECUTION remains False by default)."
+        ),
+    )
+
+    # I4 / MOD-14: Standalone Windows Companion (Zone 3: Native + UIA, optional legacy backend; disabled by default)
     windows_companion_enabled: bool = Field(
         default=False,
         description=(
@@ -848,13 +858,30 @@ class OrbiSettings(BaseSettings):
         le=60.0,
         description="HTTP request timeout in seconds for Zone-1 -> Zone-3 companion RPC calls.",
     )
+    windows_companion_desktop_id: str | None = Field(
+        default=None,
+        description=(
+            "Optional canonical desktop target identity override for MOD-14 Windows Companion "
+            "(defaults to canonicalization of windows_companion_url)."
+        ),
+    )
 
-    # MOD-19: NVIDIA NOCA Execution Bridge (ADR-015; live execution hard-disabled in Phase 2)
+    # MOD-19: NVIDIA NOCA Execution Bridge (ADR-015; live execution hard-disabled in Phase 2/P3-0B)
     noca_enabled: bool = Field(
         default=False,
         description=(
             "Opt-in flag (ORBI_NOCA_ENABLED) for the MOD-19 NOCA execution bridge. "
             "Must remain False by default; live new-task execution stays hard-disabled in Phase 2."
+        ),
+    )
+    noca_external_cli_mode: Literal[
+        "separate_target_isolated",
+        "same_desktop_cooperative_detect",
+    ] = Field(
+        default="separate_target_isolated",
+        description=(
+            "Coexistence mode for standalone native NOCA CLI usage: "
+            "'separate_target_isolated' (default/recommended) or 'same_desktop_cooperative_detect'."
         ),
     )
     noca_allow_live_execution: bool = Field(
@@ -1165,6 +1192,13 @@ class OrbiSettings(BaseSettings):
             from orbi.modules.mod13_browser.security import normalize_domain_allowlist
 
             normalize_domain_allowlist(self.browser_allowed_domains)
+        if self.desktop_automation_backend == "none" and (
+            self.windows_companion_enabled or self.noca_enabled
+        ):
+            raise ValueError(
+                "desktop_automation_backend='none' cannot be combined with "
+                "windows_companion_enabled=True or noca_enabled=True"
+            )
         if self.windows_companion_enabled:
             from orbi.modules.mod14_windows.security import (
                 validate_companion_secret,

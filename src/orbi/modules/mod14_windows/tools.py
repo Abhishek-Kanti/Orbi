@@ -1943,23 +1943,183 @@ def build_desktop_kill_switch_definition() -> ToolDefinition:
     )
 
 
+_DESKTOP_MUTATING_TOOL_IDS: frozenset[str] = frozenset(
+    {
+        DESKTOP_LAUNCH_APP_ID,
+        DESKTOP_ACTIVATE_WINDOW_ID,
+        DESKTOP_MINIMIZE_WINDOW_ID,
+        DESKTOP_MAXIMIZE_WINDOW_ID,
+        DESKTOP_RESTORE_WINDOW_ID,
+        DESKTOP_MOVE_WINDOW_ID,
+        DESKTOP_RESIZE_WINDOW_ID,
+        DESKTOP_CLOSE_WINDOW_ID,
+        DESKTOP_CLICK_CONTROL_ID,
+        DESKTOP_FOCUS_CONTROL_ID,
+        DESKTOP_SET_CONTROL_VALUE_ID,
+        DESKTOP_SELECT_ITEM_ID,
+        DESKTOP_CLICK_VISUAL_TARGET_ID,
+        PROCESS_TERMINATE_ID,
+    }
+)
+
+
 def _wrap_companion_call(
     fn: Callable[[ToolExecutionContext, Mapping[str, Any]], dict[str, Any]],
     *,
     allow_retry: bool,
+    tool_id: str | None = None,
+    companion_client: WindowsCompanionClient | None = None,
+    desktop_ownership: Any | None = None,
+    canonical_desktop_id: str | None = None,
 ) -> Callable[[ToolExecutionContext, Mapping[str, Any]], dict[str, Any]]:
     def _adapter(ctx: ToolExecutionContext, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        ownership = desktop_ownership
+        if ownership is None and companion_client is not None:
+            ownership = getattr(companion_client, "desktop_ownership", None)
+
+        requires_lock = bool(
+            ownership is not None
+            and tool_id is not None
+            and tool_id in _DESKTOP_MUTATING_TOOL_IDS
+        )
+
+        lease = None
+        owner_worker_id: str | None = None
+        owner_token: UUID | None = None
+        canon_id: str | None = None
+
+        if requires_lock:
+            from uuid import uuid4 as _uuid4
+
+            from orbi.modules.mod19_noca.desktop_ownership import (
+                DesktopOwnerBackend,
+                build_desktop_release_evidence,
+                canonicalize_desktop_target_identity,
+            )
+            from orbi.modules.mod19_noca.errors import DesktopOwnershipError
+
+            raw_target = (
+                canonical_desktop_id
+                or (getattr(companion_client, "canonical_desktop_id", None) if companion_client is not None else None)
+                or (companion_client.base_url if companion_client is not None else "127.0.0.1")
+            )
+            canon_id = canonicalize_desktop_target_identity(raw_target)
+            owner_worker_id = f"mod14-{ctx.task_id}"
+            owner_token = _uuid4()
+            try:
+                lease = ownership.acquire_desktop_ownership(
+                    canonical_desktop_id=canon_id,
+                    owner_backend=DesktopOwnerBackend.MOD14_COMPANION,
+                    owner_worker_id=owner_worker_id,
+                    owner_token=owner_token,
+                    lease_ttl_seconds=60.0,
+                    owner_tenant_id=ctx.tenant_id,
+                    owner_user_id=ctx.actor_user_id,
+                    owner_task_id=ctx.task_id,
+                )
+                # Immediate pre-dispatch fencing verification before contacting companion
+                ownership.verify_desktop_ownership_fenced(
+                    canonical_desktop_id=canon_id,
+                    owner_backend=DesktopOwnerBackend.MOD14_COMPANION,
+                    owner_worker_id=owner_worker_id,
+                    owner_token=owner_token,
+                    generation_id=lease.generation_id,
+                )
+            except DesktopOwnershipError as exc:
+                raise TerminalToolError(str(exc), error_code=exc.code) from exc
+
         try:
-            return fn(ctx, arguments)
+            result = fn(ctx, arguments)
+            if requires_lock and lease is not None and owner_worker_id is not None and owner_token is not None and canon_id is not None:
+                from orbi.modules.mod19_noca.desktop_ownership import (
+                    DesktopOwnerBackend,
+                    build_desktop_release_evidence,
+                )
+
+                ev = build_desktop_release_evidence(
+                    evidence_source="mod14_companion_tool_completed",
+                    payload={
+                        "tool_id": tool_id,
+                        "task_id": str(ctx.task_id),
+                        "generation_id": lease.generation_id,
+                    },
+                )
+                ownership.release_desktop_ownership_with_evidence(
+                    canonical_desktop_id=canon_id,
+                    owner_backend=DesktopOwnerBackend.MOD14_COMPANION,
+                    owner_worker_id=owner_worker_id,
+                    owner_token=owner_token,
+                    generation_id=lease.generation_id,
+                    evidence=ev,
+                )
+            return result
         except CompanionSecurityError as exc:
+            if requires_lock and lease is not None and owner_worker_id is not None and owner_token is not None and canon_id is not None:
+                from orbi.modules.mod19_noca.desktop_ownership import (
+                    DesktopOwnerBackend,
+                    build_desktop_release_evidence,
+                )
+
+                ev = build_desktop_release_evidence(
+                    evidence_source="mod14_companion_rejected_before_mutation",
+                    payload={"tool_id": tool_id, "error_code": exc.error_code},
+                )
+                try:
+                    ownership.release_desktop_ownership_with_evidence(
+                        canonical_desktop_id=canon_id,
+                        owner_backend=DesktopOwnerBackend.MOD14_COMPANION,
+                        owner_worker_id=owner_worker_id,
+                        owner_token=owner_token,
+                        generation_id=lease.generation_id,
+                        evidence=ev,
+                    )
+                except Exception:
+                    pass
             raise TerminalToolError(str(exc), error_code=exc.error_code) from exc
         except CompanionUncertainOutcomeError as exc:
+            if requires_lock and lease is not None and owner_worker_id is not None and owner_token is not None and canon_id is not None:
+                from orbi.modules.mod19_noca.desktop_ownership import DesktopOwnerBackend
+
+                # Uncertain outcome: NEVER release ownership — hold in UNCERTAIN_HELD!
+                try:
+                    ownership.mark_desktop_ownership_uncertain(
+                        canonical_desktop_id=canon_id,
+                        owner_backend=DesktopOwnerBackend.MOD14_COMPANION,
+                        owner_worker_id=owner_worker_id,
+                        owner_token=owner_token,
+                        generation_id=lease.generation_id,
+                        reason=exc.error_code,
+                        evidence={"tool_id": tool_id, "task_id": str(ctx.task_id)},
+                    )
+                except Exception:
+                    pass
             if allow_retry:
                 raise SafeRetryableToolError(str(exc), error_code=exc.error_code) from exc
             # For non-idempotent desktop writes, propagate to MOD-08 so the receipt is marked
             # UNKNOWN_OUTCOME and escalates cleanly instead of falsely reporting terminal failure.
             raise
         except CompanionOperationError as exc:
+            if requires_lock and lease is not None and owner_worker_id is not None and owner_token is not None and canon_id is not None:
+                from orbi.modules.mod19_noca.desktop_ownership import (
+                    DesktopOwnerBackend,
+                    build_desktop_release_evidence,
+                )
+
+                ev = build_desktop_release_evidence(
+                    evidence_source="mod14_companion_operation_failed_cleanly",
+                    payload={"tool_id": tool_id, "error_code": exc.error_code},
+                )
+                try:
+                    ownership.release_desktop_ownership_with_evidence(
+                        canonical_desktop_id=canon_id,
+                        owner_backend=DesktopOwnerBackend.MOD14_COMPANION,
+                        owner_worker_id=owner_worker_id,
+                        owner_token=owner_token,
+                        generation_id=lease.generation_id,
+                        evidence=ev,
+                    )
+                except Exception:
+                    pass
             if allow_retry and exc.retryable:
                 raise SafeRetryableToolError(str(exc), error_code=exc.error_code) from exc
             raise TerminalToolError(str(exc), error_code=exc.error_code) from exc
@@ -1985,8 +2145,27 @@ def register_windows_companion_tools(
     *,
     actor: str = "system:windows_companion_tools",
     correlation_id: UUID | None = None,
+    desktop_ownership: Any | None = None,
+    canonical_desktop_id: str | None = None,
 ) -> dict[str, ToolDefinition]:
     """Register all 41 MOD-14 desktop, filesystem, process, and screen tools in MOD-07 and bind their HTTP adapters into MOD-08."""
+    def _register(
+        tid: str,
+        fn: Callable[[ToolExecutionContext, Mapping[str, Any]], dict[str, Any]],
+        *,
+        allow_retry: bool,
+    ) -> None:
+        gateway.register_adapter(
+            tid,
+            _wrap_companion_call(
+                fn,
+                allow_retry=allow_retry,
+                tool_id=tid,
+                companion_client=companion_client,
+                desktop_ownership=desktop_ownership,
+                canonical_desktop_id=canonical_desktop_id,
+            ),
+        )
     definitions = (
         build_desktop_list_windows_definition(),
         build_desktop_inspect_window_definition(),
@@ -2064,100 +2243,84 @@ def register_windows_companion_tools(
             allow_retry=True,
         ),
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_LAUNCH_APP_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.launch_app(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                app_name=str(args["app_name"]),
-                file_path=str(args["file_path"]) if args.get("file_path") else None,
-                wait_timeout_seconds=float(args.get("wait_timeout_seconds", 10.0)),
-            ),
-            allow_retry=False,
+        lambda ctx, args: companion_client.launch_app(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            app_name=str(args["app_name"]),
+            file_path=str(args["file_path"]) if args.get("file_path") else None,
+            wait_timeout_seconds=float(args.get("wait_timeout_seconds", 10.0)),
         ),
+        allow_retry=False,
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_ACTIVATE_WINDOW_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.activate_window(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                hwnd=int(args["hwnd"]),
-            ),
-            allow_retry=True,
+        lambda ctx, args: companion_client.activate_window(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            hwnd=int(args["hwnd"]),
         ),
+        allow_retry=True,
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_MINIMIZE_WINDOW_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.minimize_window(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                hwnd=int(args["hwnd"]),
-            ),
-            allow_retry=True,
+        lambda ctx, args: companion_client.minimize_window(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            hwnd=int(args["hwnd"]),
         ),
+        allow_retry=True,
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_MAXIMIZE_WINDOW_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.maximize_window(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                hwnd=int(args["hwnd"]),
-            ),
-            allow_retry=True,
+        lambda ctx, args: companion_client.maximize_window(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            hwnd=int(args["hwnd"]),
         ),
+        allow_retry=True,
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_RESTORE_WINDOW_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.restore_window(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                hwnd=int(args["hwnd"]),
-            ),
-            allow_retry=True,
+        lambda ctx, args: companion_client.restore_window(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            hwnd=int(args["hwnd"]),
         ),
+        allow_retry=True,
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_MOVE_WINDOW_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.move_window(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                hwnd=int(args["hwnd"]),
-                x=int(args["x"]),
-                y=int(args["y"]),
-            ),
-            allow_retry=True,
+        lambda ctx, args: companion_client.move_window(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            hwnd=int(args["hwnd"]),
+            x=int(args["x"]),
+            y=int(args["y"]),
         ),
+        allow_retry=True,
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_RESIZE_WINDOW_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.resize_window(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                hwnd=int(args["hwnd"]),
-                width=int(args["width"]),
-                height=int(args["height"]),
-            ),
-            allow_retry=True,
+        lambda ctx, args: companion_client.resize_window(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            hwnd=int(args["hwnd"]),
+            width=int(args["width"]),
+            height=int(args["height"]),
         ),
+        allow_retry=True,
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_CLOSE_WINDOW_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.close_window(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                hwnd=int(args["hwnd"]),
-                wait_timeout_seconds=float(args.get("wait_timeout_seconds", 3.0)),
-            ),
-            allow_retry=False,
+        lambda ctx, args: companion_client.close_window(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            hwnd=int(args["hwnd"]),
+            wait_timeout_seconds=float(args.get("wait_timeout_seconds", 3.0)),
         ),
+        allow_retry=False,
     )
     gateway.register_adapter(
         DESKTOP_INSPECT_CONTROLS_ID,
@@ -2172,27 +2335,23 @@ def register_windows_companion_tools(
             allow_retry=True,
         ),
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_CLICK_CONTROL_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.click_control(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                **_target_kwargs(args),
-            ),
-            allow_retry=False,
+        lambda ctx, args: companion_client.click_control(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            **_target_kwargs(args),
         ),
+        allow_retry=False,
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_FOCUS_CONTROL_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.focus_control(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                **_target_kwargs(args),
-            ),
-            allow_retry=True,
+        lambda ctx, args: companion_client.focus_control(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            **_target_kwargs(args),
         ),
+        allow_retry=True,
     )
     gateway.register_adapter(
         DESKTOP_READ_CONTROL_ID,
@@ -2205,29 +2364,25 @@ def register_windows_companion_tools(
             allow_retry=True,
         ),
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_SET_CONTROL_VALUE_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.set_control_value(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                value=str(args["value"]),
-                **_target_kwargs(args),
-            ),
-            allow_retry=False,
+        lambda ctx, args: companion_client.set_control_value(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            value=str(args["value"]),
+            **_target_kwargs(args),
         ),
+        allow_retry=False,
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_SELECT_ITEM_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.select_item(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                item_name=str(args["item_name"]) if args.get("item_name") else None,
-                **_target_kwargs(args),
-            ),
-            allow_retry=False,
+        lambda ctx, args: companion_client.select_item(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            item_name=str(args["item_name"]) if args.get("item_name") else None,
+            **_target_kwargs(args),
         ),
+        allow_retry=False,
     )
     gateway.register_adapter(
         DESKTOP_INSPECT_VISUAL_TARGET_ID,
@@ -2244,18 +2399,16 @@ def register_windows_companion_tools(
             allow_retry=True,
         ),
     )
-    gateway.register_adapter(
+    _register(
         DESKTOP_CLICK_VISUAL_TARGET_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.click_visual_target(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                hwnd=int(args["hwnd"]),
-                snapshot_id=str(args["snapshot_id"]),
-                target_id=str(args["target_id"]),
-            ),
-            allow_retry=False,
+        lambda ctx, args: companion_client.click_visual_target(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            hwnd=int(args["hwnd"]),
+            snapshot_id=str(args["snapshot_id"]),
+            target_id=str(args["target_id"]),
         ),
+        allow_retry=False,
     )
     gateway.register_adapter(
         DESKTOP_KILL_SWITCH_ID,
@@ -2585,25 +2738,23 @@ def register_windows_companion_tools(
             allow_retry=True,
         ),
     )
-    gateway.register_adapter(
+    _register(
         PROCESS_TERMINATE_ID,
-        _wrap_companion_call(
-            lambda ctx, args: companion_client.process_terminate(
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.actor_user_id,
-                pid=int(args["pid"]),
-                expected_process_name=str(args["expected_process_name"]),
-                expected_create_time_filetime=(
-                    str(args["expected_create_time_filetime"])
-                    if args.get("expected_create_time_filetime") is not None
-                    else None
-                ),
-                force=bool(args.get("force", False)),
-                confirm_force=bool(args.get("confirm_force", False)),
-                graceful_timeout_seconds=float(args.get("graceful_timeout_seconds", 5.0)),
+        lambda ctx, args: companion_client.process_terminate(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.actor_user_id,
+            pid=int(args["pid"]),
+            expected_process_name=str(args["expected_process_name"]),
+            expected_create_time_filetime=(
+                str(args["expected_create_time_filetime"])
+                if args.get("expected_create_time_filetime") is not None
+                else None
             ),
-            allow_retry=False,
+            force=bool(args.get("force", False)),
+            confirm_force=bool(args.get("confirm_force", False)),
+            graceful_timeout_seconds=float(args.get("graceful_timeout_seconds", 5.0)),
         ),
+        allow_retry=False,
     )
     gateway.register_adapter(
         SCREEN_GET_MONITORS_ID,

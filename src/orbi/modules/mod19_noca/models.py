@@ -422,6 +422,7 @@ class NocaDesktopTargetRecord:
     metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+    canonical_desktop_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

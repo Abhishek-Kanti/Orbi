@@ -535,6 +535,33 @@ class NocaProtocolClient:
         data = _unwrap_agent_or_cli_json(res, command_label="task list")
         return parse_task_list(data)
 
+    def list_tasks_complete(
+        self,
+        sandbox_name: str,
+        *,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[NocaTaskSummary, ...]:
+        """Run ``noca task list`` and fail closed on any pagination or truncation indicator."""
+        target = validate_sandbox_name(sandbox_name)
+        res = self._run(
+            ["task", "list", target],
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        if res.exit_code != 0:
+            raise NocaEvidenceValidationError(
+                f"Complete task list requires exit_code=0, got {res.exit_code}"
+            )
+        raw_obj = _try_parse_json_object(res.stdout)
+        if raw_obj is None:
+            raise NocaEvidenceValidationError(
+                "Complete task list requires valid JSON object output from noca task list"
+            )
+        data = _unwrap_agent_or_cli_json(res, command_label="task list")
+        self._validate_unpaginated_list_payload(raw_obj, data)
+        return parse_task_list(data)
+
     def get_task_status(
         self,
         sandbox_name: str,

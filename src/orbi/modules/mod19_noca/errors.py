@@ -216,3 +216,50 @@ class NocaIdempotencyConflictError(NocaError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, code="idempotency_conflict", retryable=False)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 P3-0B Additive Errors (Shared Desktop Ownership, External CLI, Break-Glass)
+# ---------------------------------------------------------------------------
+
+
+class DesktopOwnershipError(NocaError):
+    """Base error for shared MOD-14 / MOD-19 desktop ownership enforcement."""
+
+    def __init__(self, message: str, *, code: str = "desktop_ownership_error", retryable: bool = False) -> None:
+        super().__init__(message, code=code, retryable=retryable)
+
+
+class DesktopOwnershipConflictError(DesktopOwnershipError):
+    """Raised when another backend, tenant, sandbox, or worker actively owns the desktop."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="desktop_ownership_conflict", retryable=True)
+
+
+class DesktopOwnershipUncertainError(DesktopOwnershipError):
+    """Raised when desktop ownership is durably held in UNCERTAIN_HELD pending verified cessation."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="desktop_ownership_uncertain", retryable=False)
+
+
+class DesktopOwnershipFencedError(DesktopOwnershipError):
+    """Raised when a stale worker/generation/token attempts a fenced desktop operation."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="desktop_ownership_fenced", retryable=False)
+
+
+class NocaExternalCliConflictError(NocaConcurrencyConflictError):
+    """Raised when an externally launched standalone NOCA CLI task conflicts or probe fails closed."""
+
+    def __init__(self, message: str, *, code: str = "external_cli_conflict") -> None:
+        super().__init__(message, code=code)
+
+
+class NocaBreakGlassError(NocaError):
+    """Raised when authorized break-glass force_close_destroyed fails validation, authz, or evidence."""
+
+    def __init__(self, message: str, *, code: str = "break_glass_rejected") -> None:
+        super().__init__(message, code=code, retryable=False)
