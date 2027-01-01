@@ -624,7 +624,7 @@ class VerifiedNocaObservation:
                 raise ValueError("TASK_STATUS observation violates ck_noca_observations_state_by_kind")
         elif self.observation_kind == ObservationKind.DEFENSIVE_ABSENCE:
             if (
-                self.status_exit_code != 4
+                self.status_exit_code not in (1, 4)
                 or self.status_error_code != "task_not_found"
                 or self.reported_state is not None
                 or self.noca_revision is not None
@@ -638,7 +638,7 @@ class VerifiedNocaObservation:
                 )
         elif self.observation_kind == ObservationKind.CORROBORATED_ABSENCE:
             if (
-                self.status_exit_code != 4
+                self.status_exit_code not in (1, 4)
                 or self.status_error_code != "task_not_found"
                 or self.reported_state is not None
                 or self.noca_revision is not None

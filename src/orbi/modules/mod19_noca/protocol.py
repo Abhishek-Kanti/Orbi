@@ -871,6 +871,123 @@ class NocaProtocolClient:
         return outcome if isinstance(outcome, str) else "Injected"
 
     # ------------------------------------------------------------------
+    # P3-0D Read-Only Runtime Diagnostics (Safe with live execution OFF)
+    # ------------------------------------------------------------------
+
+    def get_cli_version(
+        self,
+        *,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run read-only ``noca version`` and parse version string + timing."""
+        res = self._run(
+            ["version"],
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        if res.exit_code != 0:
+            _raise_from_cli_failure(res, command_label="version")
+        return {
+            "raw_version": res.stdout.strip(),
+            "exit_code": res.exit_code,
+            "duration_ms": res.duration_ms,
+        }
+
+    def get_gateway_status(
+        self,
+        *,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run read-only ``noca gateway status`` (non-mutating)."""
+        res = self._run(
+            ["gateway", "status"],
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        fields: dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            if ":" in line:
+                k, _, v = line.partition(":")
+                key = k.strip().lower().replace(" ", "_")
+                if key:
+                    fields[key] = v.strip()
+        return {
+            "exit_code": res.exit_code,
+            "duration_ms": res.duration_ms,
+            "fields": fields,
+            "stdout": res.stdout.strip(),
+            "stderr": res.stderr.strip(),
+        }
+
+    def get_router_status(
+        self,
+        *,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run read-only ``noca router status`` (non-mutating)."""
+        res = self._run(
+            ["router", "status"],
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        raw_status_val = "unknown"
+        status_val = "unknown"
+        for line in res.stdout.splitlines():
+            if line.strip().lower().startswith("status:"):
+                raw_status_val = line.split(":", 1)[1].strip()
+                status_val = raw_status_val.split()[0].lower() if raw_status_val else "unknown"
+                break
+        return {
+            "status": status_val,
+            "raw_status": raw_status_val,
+            "exit_code": res.exit_code,
+            "duration_ms": res.duration_ms,
+            "stdout": res.stdout.strip(),
+            "stderr": res.stderr.strip(),
+        }
+
+    def list_sandboxes(
+        self,
+        *,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run read-only ``noca sandbox list`` (non-mutating)."""
+        res = self._run(
+            ["sandbox", "list"],
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        return {
+            "exit_code": res.exit_code,
+            "duration_ms": res.duration_ms,
+            "stdout": res.stdout.strip(),
+            "stderr": res.stderr.strip(),
+        }
+
+    def list_vms(
+        self,
+        *,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run read-only ``noca vm list`` (non-mutating)."""
+        res = self._run(
+            ["vm", "list"],
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        return {
+            "exit_code": res.exit_code,
+            "duration_ms": res.duration_ms,
+            "stdout": res.stdout.strip(),
+            "stderr": res.stderr.strip(),
+        }
+
+    # ------------------------------------------------------------------
     # Target Controller Service Inspection (Tier 2 Kill-Switch Support)
     # ------------------------------------------------------------------
 
@@ -1157,6 +1274,66 @@ class NocaProtocolClient:
             task_status=parsed,
         )
 
+    @staticmethod
+    def _validate_task_not_found_status(
+        result: NocaCliResult,
+        *,
+        observation_label: str,
+    ) -> tuple[int, str, str, str]:
+        """Validate strict structured ``task_not_found`` status output from either verified wire format.
+
+        Supported verified formats (fail closed on all others):
+        1. Inner ``noca-agent`` JSON envelope (Phase 0 fixtures):
+           ``exit_code == 4`` and JSON object ``{"ok": false, "error": {"code": "task_not_found", ...}}``.
+        2. Outer Go CLI wrapper (``noca v0.0.2`` verified live):
+           ``exit_code in (1, 4)``, empty stdout, and stderr containing the structured
+           ``noca-agent: task_not_found`` marker (e.g. ``Error: noca-agent: task_not_found: ...``).
+
+        Returns ``(verified_exit_code, digest_source, wire_format, raw_for_digest)``.
+        """
+        stdout_text = result.stdout or ""
+        stderr_text = result.stderr or ""
+        parsed = _try_parse_json_object(stdout_text)
+
+        if parsed is not None and isinstance(parsed.get("ok"), bool):
+            err = parsed.get("error")
+            code = (
+                err.get("code").strip()
+                if isinstance(err, dict) and isinstance(err.get("code"), str)
+                else None
+            )
+            if result.exit_code != 4 or parsed["ok"] is not False or code != "task_not_found":
+                raise NocaEvidenceValidationError(
+                    f"{observation_label} JSON envelope requires exit_code=4, ok=false, and "
+                    f"error.code='task_not_found'; got exit_code={result.exit_code}, "
+                    f"ok={parsed.get('ok')!r}, error_code={code!r}"
+                )
+            return 4, "stdout", "agent_json_envelope", stdout_text
+
+        if stdout_text.strip():
+            raise NocaEvidenceValidationError(
+                f"{observation_label} rejected non-empty non-envelope stdout with exit_code={result.exit_code}"
+            )
+
+        error_code, _ = NocaProtocolClient._extract_structured_error_code(result)
+        if result.exit_code not in (1, 4) or error_code != "task_not_found" or not stderr_text.strip():
+            raise NocaEvidenceValidationError(
+                f"{observation_label} requires inner JSON exit_code=4 or outer Go CLI "
+                f"exit_code in (1, 4) with structured 'noca-agent: task_not_found' stderr; "
+                f"got exit_code={result.exit_code}, error_code={error_code!r}"
+            )
+
+        # Ensure the stderr marker explicitly carries the structured `noca-agent:` prefix and
+        # exact `task_not_found` code token (not a substring match inside free-form text).
+        marker_tail = stderr_text.split("noca-agent:", 1)[1].strip() if "noca-agent:" in stderr_text else ""
+        code_token = marker_tail.partition(":")[0].strip()
+        if code_token != "task_not_found":
+            raise NocaEvidenceValidationError(
+                f"{observation_label} stderr lacked exact structured 'noca-agent: task_not_found' "
+                f"token; got {code_token!r}"
+            )
+        return result.exit_code, "stderr", "go_cli_stderr", stderr_text
+
     def observe_defensive_absence(
         self,
         sandbox_name: str,
@@ -1168,8 +1345,9 @@ class NocaProtocolClient:
     ) -> VerifiedNocaObservation:
         """Capture a ``DEFENSIVE_ABSENCE`` observation (solely for ``CLAIMED_NOT_LAUNCHED``).
 
-        Fails closed unless ``noca task status`` returns ``exit_code == 4`` AND structured
-        error ``code == 'task_not_found'`` (v7.2 §5.2).
+        Fails closed unless ``noca task status`` returns either inner JSON ``exit_code == 4``
+        with ``error.code == 'task_not_found'`` or outer Go CLI ``exit_code in (1, 4)`` with
+        structured ``noca-agent: task_not_found`` stderr and empty stdout.
         """
         target = validate_sandbox_name(sandbox_name)
         tid = validate_task_id(task_id)
@@ -1182,14 +1360,10 @@ class NocaProtocolClient:
             cancel_event=cancel_event,
         )
         captured_at = datetime.now(timezone.utc)
-        error_code, digest_source = self._extract_structured_error_code(res)
-        if res.exit_code != 4 or error_code != "task_not_found":
-            raise NocaEvidenceValidationError(
-                "DEFENSIVE_ABSENCE requires exit_code=4 and error.code='task_not_found'; "
-                f"got exit_code={res.exit_code}, error_code={error_code!r}"
-            )
+        verified_exit, digest_source, wire_format, raw_for_digest = (
+            self._validate_task_not_found_status(res, observation_label="DEFENSIVE_ABSENCE")
+        )
 
-        raw_for_digest = res.stdout if digest_source == "stdout" else res.stderr
         status_sha = self._sha256_utf8(raw_for_digest)
         return VerifiedNocaObservation(
             observation_id=uuid4(),
@@ -1198,7 +1372,7 @@ class NocaProtocolClient:
             observation_kind=ObservationKind.DEFENSIVE_ABSENCE,
             reported_state=None,
             noca_revision=None,
-            status_exit_code=4,
+            status_exit_code=verified_exit,
             status_error_code="task_not_found",
             status_response_sha256=status_sha,
             list_corroborated=False,
@@ -1210,6 +1384,7 @@ class NocaProtocolClient:
             expires_at=captured_at + timedelta(seconds=ttl),
             evidence_payload={
                 "status_digest_source": digest_source,
+                "status_wire_format": wire_format,
                 "duration_ms": res.duration_ms,
             },
             task_status=None,
@@ -1224,11 +1399,11 @@ class NocaProtocolClient:
         timeout_seconds: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> VerifiedNocaObservation:
-        """Capture a ``CORROBORATED_ABSENCE`` observation (``status`` exit 4 + complete ``list``).
+        """Capture a ``CORROBORATED_ABSENCE`` observation (strict ``task_not_found`` + complete ``list``).
 
-        Fails closed on any non-4 status, non-``task_not_found`` error, non-zero list exit,
-        malformed JSON, pagination/truncation indicators, missing ``task_id`` entries, or
-        contradictory presence of ``task_id`` in ``task list`` (v7.2 §5.1–§5.2).
+        Fails closed on any ambiguous status failure, non-``task_not_found`` error, non-zero
+        list exit, malformed JSON, pagination/truncation indicators, missing ``task_id`` entries,
+        or contradictory presence of ``task_id`` in ``task list`` (v7.2 §5.1–§5.2, P3-0D).
         """
         target = validate_sandbox_name(sandbox_name)
         tid = validate_task_id(task_id)
@@ -1242,13 +1417,9 @@ class NocaProtocolClient:
         )
         # Anchor captured_at to the earlier status probe so grace_deadline comparisons remain conservative
         captured_at = datetime.now(timezone.utc)
-        error_code, digest_source = self._extract_structured_error_code(status_res)
-        if status_res.exit_code != 4 or error_code != "task_not_found":
-            raise NocaEvidenceValidationError(
-                "CORROBORATED_ABSENCE requires status exit_code=4 and error.code='task_not_found'; "
-                f"got exit_code={status_res.exit_code}, error_code={error_code!r}"
-            )
-        raw_status_for_digest = status_res.stdout if digest_source == "stdout" else status_res.stderr
+        verified_exit, digest_source, wire_format, raw_status_for_digest = (
+            self._validate_task_not_found_status(status_res, observation_label="CORROBORATED_ABSENCE")
+        )
         status_sha = self._sha256_utf8(raw_status_for_digest)
 
         list_res = self._run(
@@ -1292,7 +1463,7 @@ class NocaProtocolClient:
             observation_kind=ObservationKind.CORROBORATED_ABSENCE,
             reported_state=None,
             noca_revision=None,
-            status_exit_code=4,
+            status_exit_code=verified_exit,
             status_error_code="task_not_found",
             status_response_sha256=status_sha,
             list_corroborated=True,
@@ -1304,6 +1475,7 @@ class NocaProtocolClient:
             expires_at=captured_at + timedelta(seconds=ttl),
             evidence_payload={
                 "status_digest_source": digest_source,
+                "status_wire_format": wire_format,
                 "status_duration_ms": status_res.duration_ms,
                 "list_duration_ms": list_res.duration_ms,
                 "list_task_count": len(tasks),

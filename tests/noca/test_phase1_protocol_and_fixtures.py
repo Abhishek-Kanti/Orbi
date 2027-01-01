@@ -430,7 +430,7 @@ def test_subprocess_transport_real_success_timeout_and_cancel() -> None:
 
 def test_config_preserves_existing_defaults_and_detects_local_port_8000_conflict() -> None:
     # Existing defaults MUST stay untouched (api_port=8000, noca_enabled=False)
-    default_cfg = OrbiSettings(model_provider="stub", model_name="stub-v1")
+    default_cfg = OrbiSettings(_env_file=None, model_provider="stub", model_name="stub-v1")
     assert default_cfg.api_port == 8000
     assert default_cfg.noca_enabled is False
     assert default_cfg.noca_target_is_local_host is False
@@ -438,6 +438,7 @@ def test_config_preserves_existing_defaults_and_detects_local_port_8000_conflict
     # Co-hosted NOCA on port 8000 fails closed with actionable ADR-015 error
     with pytest.raises(ValueError, match="ADR-015"):
         OrbiSettings(
+            _env_file=None,
             model_provider="stub",
             model_name="stub-v1",
             noca_enabled=True,
@@ -447,6 +448,7 @@ def test_config_preserves_existing_defaults_and_detects_local_port_8000_conflict
 
     # Moving Orbi API port resolves the conflict cleanly
     moved_cfg = OrbiSettings(
+        _env_file=None,
         model_provider="stub",
         model_name="stub-v1",
         noca_enabled=True,
@@ -457,6 +459,7 @@ def test_config_preserves_existing_defaults_and_detects_local_port_8000_conflict
 
     # Remote VM target does not conflict with localhost port 8000
     remote_cfg = OrbiSettings(
+        _env_file=None,
         model_provider="stub",
         model_name="stub-v1",
         noca_enabled=True,

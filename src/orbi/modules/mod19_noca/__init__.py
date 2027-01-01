@@ -148,7 +148,10 @@ from orbi.modules.mod19_noca.transport import (
     NocaCommandTransport,
     RecordedInvocation,
     SubprocessNocaTransport,
+    redact_noca_secrets,
     validate_emergency_control_argv,
+    validate_readonly_diagnostic_argv,
+    validate_wsl_distro,
 )
 from orbi.modules.mod19_noca.workers import (
     NocaEmergencyStopRecoveryWorker,
@@ -285,13 +288,16 @@ __all__ = [
     "parse_service_lifecycle_status",
     "parse_task_list",
     "parse_task_status",
+    "redact_noca_secrets",
     "sign_break_glass_approval",
     "validate_emergency_control_argv",
     "validate_kill_switch_transition",
+    "validate_readonly_diagnostic_argv",
     "validate_request_id",
     "validate_sandbox_name",
     "validate_search_path_proconfig",
     "validate_task_id",
+    "validate_wsl_distro",
     "verify_break_glass_approval",
     "verify_noca_db_privilege_contract",
 ]

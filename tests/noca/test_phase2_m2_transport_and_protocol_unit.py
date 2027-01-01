@@ -763,3 +763,134 @@ def test_observe_corroborated_absence_rejects_nonzero_list_and_contradictory_pre
             client.observe_corroborated_absence("sbx-demo", "task-contradict")
     assert exc_info.value.code == "contradictory_absence"
     assert any("noca.observation.contradictory_absence" in rec.message for rec in caplog.records)
+
+
+def test_observe_absence_accepts_verified_outer_go_cli_exit1_task_not_found() -> None:
+    """P3-0D regression: pinned outer Go CLI wraps noca-agent task_not_found as exit_code=1."""
+    transport = FakeNocaTransport()
+    client = NocaProtocolClient(transport)
+    go_cli_stderr = "Error: noca-agent: task_not_found: task nonexistent-probe-01 not found\n"
+
+    # 1. DEFENSIVE_ABSENCE with outer Go CLI exit_code=1
+    transport.enqueue(NocaCliResult(argv=(), exit_code=1, stdout="", stderr=go_cli_stderr, duration_ms=11.0))
+    obs_def = client.observe_defensive_absence("noca-smoke-1", "nonexistent-probe-01", ttl_seconds=60.0)
+    assert obs_def.observation_kind == ObservationKind.DEFENSIVE_ABSENCE
+    assert obs_def.status_exit_code == 1
+    assert obs_def.status_error_code == "task_not_found"
+    assert obs_def.status_response_sha256 == _sha256(go_cli_stderr)
+    assert obs_def.evidence_payload["status_digest_source"] == "stderr"
+    assert obs_def.evidence_payload["status_wire_format"] == "go_cli_stderr"
+    assert obs_def.list_corroborated is False
+
+    # 2. CORROBORATED_ABSENCE with outer Go CLI exit_code=1 + clean complete list
+    list_json = json.dumps({"tasks": []})
+    transport.enqueue(NocaCliResult(argv=(), exit_code=1, stdout="", stderr=go_cli_stderr, duration_ms=12.0))
+    transport.enqueue(NocaCliResult(argv=(), exit_code=0, stdout=list_json, stderr="", duration_ms=9.0))
+    obs_cor = client.observe_corroborated_absence("noca-smoke-1", "nonexistent-probe-01", ttl_seconds=60.0)
+    assert obs_cor.observation_kind == ObservationKind.CORROBORATED_ABSENCE
+    assert obs_cor.status_exit_code == 1
+    assert obs_cor.status_error_code == "task_not_found"
+    assert obs_cor.status_response_sha256 == _sha256(go_cli_stderr)
+    assert obs_cor.evidence_payload["status_wire_format"] == "go_cli_stderr"
+    assert obs_cor.list_corroborated is True
+    assert obs_cor.list_complete is True
+    assert obs_cor.list_task_count == 0
+    assert obs_cor.list_response_sha256 == _sha256(list_json)
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "stdout", "stderr"),
+    [
+        # Generic / transport / sandbox failures with exit_code=1 must NEVER count as absence
+        (1, "", "Error: connection refused\n"),
+        (1, "", "Error: sandbox noca-smoke-1 not found\n"),
+        (1, "", "Error: command timed out\n"),
+        (1, "", "Error: task_not_found without structured noca-agent prefix\n"),
+        (1, "", ""),
+        # Other structured noca-agent error codes with exit_code=1
+        (1, "", "Error: noca-agent: storage_busy: sqlite locked\n"),
+        (1, "", "Error: noca-agent: runner_active: already running\n"),
+        (1, "", "Error: noca-agent: invalid_arguments: bad flag\n"),
+        (1, "", "Error: noca-agent: task_not_found_extra: bogus\n"),
+        # Ambiguous non-empty stdout alongside Go CLI stderr
+        (1, "partial stdout", "Error: noca-agent: task_not_found: missing\n"),
+        # JSON envelope with exit_code=1 (inner agent always uses exit_code=4)
+        (1, json.dumps({"ok": False, "error": {"code": "task_not_found", "message": "missing"}}), ""),
+        # Unexpected exit codes even with structured stderr
+        (0, "", "Error: noca-agent: task_not_found: missing\n"),
+        (2, "", "Error: noca-agent: task_not_found: missing\n"),
+        (124, "", "Error: noca-agent: task_not_found: missing\n"),
+        (137, "", "Error: noca-agent: task_not_found: missing\n"),
+    ],
+)
+def test_observe_absence_rejects_ambiguous_outer_cli_failures_fail_closed(
+    exit_code: int,
+    stdout: str,
+    stderr: str,
+) -> None:
+    transport = FakeNocaTransport()
+    client = NocaProtocolClient(transport)
+
+    transport.enqueue(NocaCliResult(argv=(), exit_code=exit_code, stdout=stdout, stderr=stderr, duration_ms=5.0))
+    with pytest.raises(NocaEvidenceValidationError):
+        client.observe_defensive_absence("noca-smoke-1", "task-ambig-1")
+
+    transport.enqueue(NocaCliResult(argv=(), exit_code=exit_code, stdout=stdout, stderr=stderr, duration_ms=5.0))
+    with pytest.raises(NocaEvidenceValidationError):
+        client.observe_corroborated_absence("noca-smoke-1", "task-ambig-1")
+
+
+def test_observe_corroborated_absence_outer_cli_exit1_rejects_contradictory_or_incomplete_list(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transport = FakeNocaTransport()
+    client = NocaProtocolClient(transport)
+    go_cli_stderr = "Error: noca-agent: task_not_found: missing\n"
+
+    # 1. Contradictory presence in task list on exit_code=1 path
+    list_with_target = json.dumps(
+        {"tasks": [{"task_id": "task-contradict-cli1", "status": "running", "query": "active"}]}
+    )
+    transport.enqueue(NocaCliResult(argv=(), exit_code=1, stdout="", stderr=go_cli_stderr, duration_ms=3.0))
+    transport.enqueue(NocaCliResult(argv=(), exit_code=0, stdout=list_with_target, stderr="", duration_ms=3.0))
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(NocaEvidenceValidationError) as exc_info:
+            client.observe_corroborated_absence("noca-smoke-1", "task-contradict-cli1")
+    assert exc_info.value.code == "contradictory_absence"
+
+    # 2. Truncated list still rejected on exit_code=1 path
+    transport.enqueue(NocaCliResult(argv=(), exit_code=1, stdout="", stderr=go_cli_stderr, duration_ms=3.0))
+    transport.enqueue(
+        NocaCliResult(argv=(), exit_code=0, stdout=json.dumps({"tasks": [], "truncated": True}), stderr="", duration_ms=3.0)
+    )
+    with pytest.raises(NocaEvidenceValidationError):
+        client.observe_corroborated_absence("noca-smoke-1", "task-trunc-cli1")
+
+    # 3. Non-zero list exit still rejected on exit_code=1 path
+    transport.enqueue(NocaCliResult(argv=(), exit_code=1, stdout="", stderr=go_cli_stderr, duration_ms=3.0))
+    transport.enqueue(NocaCliResult(argv=(), exit_code=1, stdout="", stderr="Error: gateway down", duration_ms=3.0))
+    with pytest.raises(NocaEvidenceValidationError):
+        client.observe_corroborated_absence("noca-smoke-1", "task-listerr-cli1")
+
+    # 4. Dataclass still rejects non-(1,4) absence exit codes directly
+    now = datetime.now(timezone.utc)
+    for bad_exit in (0, 2, 3, 5, 124):
+        with pytest.raises(ValueError, match="ck_noca_observations_state_by_kind"):
+            VerifiedNocaObservation(
+                observation_id=uuid4(),
+                sandbox_name="noca-smoke-1",
+                noca_task_id="task-bad-exit",
+                observation_kind=ObservationKind.DEFENSIVE_ABSENCE,
+                reported_state=None,
+                noca_revision=None,
+                status_exit_code=bad_exit,
+                status_error_code="task_not_found",
+                status_response_sha256="a" * 64,
+                list_corroborated=False,
+                list_complete=False,
+                list_task_count=None,
+                list_response_sha256=None,
+                transport_source=TransportSource.INJECTED_TEST_TRANSPORT,
+                captured_at=now,
+                expires_at=now + timedelta(seconds=60),
+            )

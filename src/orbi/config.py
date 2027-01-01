@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import re
+import sys
 from typing import Literal, get_args
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
@@ -917,8 +919,11 @@ class OrbiSettings(BaseSettings):
         description="NOCA CLI binary name or path invoked inside WSL2/Linux.",
     )
     noca_wsl_distro: str | None = Field(
-        default=None,
-        description="Optional WSL2 Linux distribution name used when invoking NOCA from Windows.",
+        default="Ubuntu-24.04" if sys.platform == "win32" else None,
+        description=(
+            "WSL2 Linux distribution name used when invoking NOCA from Windows "
+            "(defaults to 'Ubuntu-24.04' on Windows, None on native Linux)."
+        ),
     )
     noca_command_timeout_seconds: float = Field(
         default=30.0,
@@ -1217,6 +1222,16 @@ class OrbiSettings(BaseSettings):
                 "noca_allow_live_execution=True is prohibited in NOCA Phase 2; "
                 "live new-task execution remains hard-disabled"
             )
+        if self.noca_wsl_distro is not None:
+            cleaned_distro = self.noca_wsl_distro.strip()
+            if not cleaned_distro:
+                object.__setattr__(self, "noca_wsl_distro", None)
+            elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", cleaned_distro):
+                raise ValueError(
+                    "noca_wsl_distro must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                )
+            else:
+                object.__setattr__(self, "noca_wsl_distro", cleaned_distro)
         active_noca_kid = self.noca_grant_active_key_id.strip()
         if not active_noca_kid:
             raise ValueError("noca_grant_active_key_id must not be blank")
