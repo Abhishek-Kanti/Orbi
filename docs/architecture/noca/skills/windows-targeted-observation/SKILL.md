@@ -7,15 +7,17 @@ profiles: [computer_use]
 
 Follow this observation and interaction hierarchy on Windows desktops to minimize token overhead and retries while preserving full accuracy, HIL approval gates, and verification rigor:
 
-1. **Targeted Win32 Window Discovery First**
+1. **Targeted Window Discovery First**
    - Always pass `query` and a small `limit` when discovering windows or roots:
      `accessibility(command="windows", query="<app-or-title-fragment>", limit=15)` (or `command="roots"` with `query` and `limit=15`).
    - Do NOT call unfiltered `accessibility(command="roots", limit=100)` unless a targeted `query` returned no matching window.
+   - When multiple roots are returned for the same window, prefer the `provider="windows_uia"` `root_id` (rather than `windows-win32`) when calling `accessibility(command="snapshot", root_id=...)`.
 
 2. **Compact, Scoped UIA Snapshots**
-   - Once you have a target `root_id`, capture a compact scoped actionable snapshot first:
+   - Once you have a target `windows_uia` `root_id`, capture a compact scoped actionable snapshot first:
      `accessibility(command="snapshot", root_id=<root_id>, scope="root", view="actionable", limit=25, fields=["name", "role", "value", "states"])` (or `scope="active_window"` when inspecting the foreground window).
-   - Use `accessibility(command="search", state_id=<state_id>, query="<control-name>", limit=15)` to locate specific buttons, menus, or text editors inside the retained snapshot rather than expanding the entire tree.
+   - Use `accessibility(command="search", state_id=<state_id>, query="<control-name>", limit=15)` to locate specific controls, tabs, or text fields inside the retained snapshot rather than expanding the entire tree.
+   - If the UIA snapshot is sparse, unlabelled, or cannot expose custom-drawn/canvas/GPU-rendered content, do not loop on accessibility retries—proceed directly to screenshot fallback (Rule 5).
 
 3. **Targeted Text and Value Inspection**
    - Read text or control properties directly on specific refs using:
@@ -29,10 +31,12 @@ Follow this observation and interaction hierarchy on Windows desktops to minimiz
 
 5. **Screenshot Fallback Only When Needed (Desktop Visual Root on Windows)**
    - First check whether the window title and targeted `accessibility` snapshot/inspection already answer the query without a screenshot.
-   - When visual confirmation is still needed (e.g., canvas content, diff panes, custom-rendered widgets, or verifying which editor tab/file is open), call `computer(action="screenshot")` **without** passing a `windows-win32`/`windows_uia` window `root_id` (on Windows NOCA `v0.0.2`, `computer` only accepts desktop/display visual roots and rejects Win32/UIA window `root_id`s with `root_not_found`).
+   - When visual confirmation is still needed (e.g., canvas content, diff panes, custom-rendered widgets, background/occluded windows, or verifying which tab/file is visible), call `computer(action="screenshot")` **at most once** and **without** passing a `windows-win32`/`windows_uia` window `root_id` (on Windows NOCA `v0.0.2`, `computer` only accepts desktop/display visual roots and rejects Win32/UIA window `root_id`s with `root_not_found`).
    - Do not call `computer(action="screen")` unless display geometry is explicitly required, and only pass an observation ID containing an actual PNG artifact to `inspect_image` or `zoom_screenshot`.
+   - Do NOT loop on repeated `snapshot` or `zoom_screenshot` calls when a window is minimized, occluded, or exposes a sparse UIA tree—report the actual observed state honestly and terminate.
 
-6. **Avoid Redundant Retrieval and Citation Errors**
+6. **Strict Observation Budget & Clean Citations**
+   - For read-only inspection tasks, stay within a compact budget (typically 1 discovery call + 1 scoped snapshot + at most 1 search/read/screenshot) so cumulative observation payloads remain concise and never bloat completion assessment.
    - Do not repeatedly paginate prior steps with `step_details` when you already hold fresh evidence in the current step.
    - When calling `terminate`, pass ONLY exact observation IDs captured in the current step inside `evidence` (no prose or prior-step IDs); place all summaries and explanations inside `conclusion` and `facts`.
 

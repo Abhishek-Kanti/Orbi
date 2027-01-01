@@ -1,0 +1,105 @@
+"""Standalone Phabric Desktop Companion core (P3-0F read-only).
+
+Operates independently without Orbi or Membri.
+"""
+
+from .errors import (
+    CompanionControllerError,
+    CompanionError,
+    CompanionExternalCliConflictError,
+    CompanionOwnershipConflictError,
+    CompanionOwnershipFencedError,
+    CompanionReadOnlyPolicyError,
+    CompanionRouteError,
+    CompanionShutdownError,
+    CompanionTransportError,
+)
+from .models import (
+    CompanionAuditEntry,
+    ControllerCallResult,
+    DesktopLease,
+    DeviceHealthSnapshot,
+    DeviceRecord,
+    ExecutionLevel,
+    ExternalCliProbe,
+    OwnershipAuthorityMode,
+    OwnershipStatus,
+    RiskTier,
+    RouteSpec,
+    ScreenshotResult,
+    TransportMode,
+    UiaQueryResult,
+    UiaSnapshotResult,
+    WindowInfo,
+)
+from .ownership import (
+    CompanionOwnershipPort,
+    CompanionShutdownFence,
+    CompanionStateStore,
+    canonicalize_desktop_target,
+    redact_audit_value,
+)
+from .routes import (
+    MAX_RESPONSE_BYTES,
+    ROUTES,
+    SAFE_READ_ONLY_OBSERVATION_ROUTES,
+    match_route,
+    route_inventory_summary,
+    validate_call_parameters,
+)
+from .service import CompanionWorkflowHandle, DesktopCompanionService
+from .transport import (
+    DeterministicTransportPort,
+    ExternalCliDetectorPort,
+    ExternalNocaCliDetector,
+    OuterLiteCliFallbackClient,
+    PersistentOpenShellWorkerClient,
+)
+from .worker_script import build_sandbox_worker_script
+
+__all__ = [
+    "CompanionAuditEntry",
+    "CompanionControllerError",
+    "CompanionError",
+    "CompanionExternalCliConflictError",
+    "CompanionOwnershipConflictError",
+    "CompanionOwnershipFencedError",
+    "CompanionOwnershipPort",
+    "CompanionReadOnlyPolicyError",
+    "CompanionRouteError",
+    "CompanionShutdownError",
+    "CompanionShutdownFence",
+    "CompanionStateStore",
+    "CompanionTransportError",
+    "CompanionWorkflowHandle",
+    "ControllerCallResult",
+    "DesktopCompanionService",
+    "DesktopLease",
+    "DeterministicTransportPort",
+    "DeviceHealthSnapshot",
+    "DeviceRecord",
+    "ExecutionLevel",
+    "ExternalCliDetectorPort",
+    "ExternalCliProbe",
+    "ExternalNocaCliDetector",
+    "MAX_RESPONSE_BYTES",
+    "OuterLiteCliFallbackClient",
+    "OwnershipAuthorityMode",
+    "OwnershipStatus",
+    "PersistentOpenShellWorkerClient",
+    "ROUTES",
+    "RiskTier",
+    "RouteSpec",
+    "SAFE_READ_ONLY_OBSERVATION_ROUTES",
+    "ScreenshotResult",
+    "TransportMode",
+    "UiaQueryResult",
+    "UiaSnapshotResult",
+    "WindowInfo",
+    "build_sandbox_worker_script",
+    "canonicalize_desktop_target",
+    "match_route",
+    "redact_audit_value",
+    "route_inventory_summary",
+    "validate_call_parameters",
+]
